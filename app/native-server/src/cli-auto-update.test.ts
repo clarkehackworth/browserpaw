@@ -164,6 +164,7 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     jest.replaceProperty(process, 'env', {
       ...process.env,
       BROWSERPAW_HOME: homeDir,
+      BROWSERPAW_AUTO_UPDATE: '1',
       BROWSERPAW_NO_UPDATE_CHECK: '0',
       BROWSERPAW_NO_AUTO_UPDATE: '0',
       BROWSERPAW_CLI_DELEGATED: '',

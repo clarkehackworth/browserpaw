@@ -242,7 +242,7 @@ try {
     const notice = spawnSync(process.execPath, [cli, 'recipe', 'list', '--json'], {
       encoding: 'utf8',
       cwd: work,
-      env: { ...env, BROWSERPAW_NO_UPDATE_CHECK: '0' },
+      env: { ...env, BROWSERPAW_AUTO_UPDATE: '1', BROWSERPAW_NO_UPDATE_CHECK: '0' },
       timeout: 5000,
     });
     assert.equal(notice.status, 0);

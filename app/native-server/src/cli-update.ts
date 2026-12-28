@@ -591,13 +591,20 @@ async function installManagedRelease(
   }
 }
 
+/**
+ * Fork: self-update installs upstream's npm release, which would silently replace this fork (no /mcp, no URL
+ * policy). Off unless BROWSERPAW_AUTO_UPDATE=1.
+ */
+const updatesDisabled = () =>
+  process.env.BROWSERPAW_AUTO_UPDATE !== '1' || process.env.BROWSERPAW_NO_UPDATE_CHECK === '1';
+
 export async function ensureOnDemandCliUpdate(
   options: { currentVersion?: string } = {},
 ): Promise<{ activeVersion?: string; updated: boolean; latest?: string }> {
   const currentVersion = options.currentVersion ?? CURRENT_VERSION;
   const root = browserPawHome();
   const existingActive = resolveActiveManagedCli(root, currentVersion)?.version;
-  if (process.env.BROWSERPAW_NO_UPDATE_CHECK === '1') {
+  if (updatesDisabled()) {
     return { activeVersion: existingActive, updated: false };
   }
   const statePath = join(root, 'cli-update.json');
@@ -696,7 +703,7 @@ export async function ensureOnDemandCliUpdate(
 export async function checkForCliUpdate(options?: {
   allowNetwork?: boolean;
 }): Promise<string | undefined> {
-  if (process.env.BROWSERPAW_NO_UPDATE_CHECK === '1') return;
+  if (updatesDisabled()) return;
   const allowNetwork = options?.allowNetwork !== false;
   const root = browserPawHome();
   const statePath = join(root, 'cli-update.json');
@@ -779,6 +786,7 @@ export async function maybeDelegateToManagedCli(
   argv: readonly string[],
 ): Promise<number | undefined> {
   if (
+    process.env.BROWSERPAW_AUTO_UPDATE !== '1' ||
     process.env.BROWSERPAW_CLI_DELEGATED === '1' ||
     process.env.BROWSERPAW_NO_MANAGED_DELEGATE === '1'
   ) {

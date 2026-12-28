@@ -184,6 +184,7 @@ describe('Native management backend', () => {
     previousHome = process.env.BROWSERPAW_HOME;
     homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-management-'));
     process.env.BROWSERPAW_HOME = homeDir;
+    process.env.BROWSERPAW_MARKETPLACE = '1';
   });
 
   afterEach(() => {

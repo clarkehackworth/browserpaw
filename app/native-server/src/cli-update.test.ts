@@ -21,6 +21,7 @@ describe('CLI update notices', () => {
     jest.replaceProperty(process, 'env', {
       ...process.env,
       BROWSERPAW_HOME: directory,
+      BROWSERPAW_AUTO_UPDATE: '1',
       BROWSERPAW_NO_UPDATE_CHECK: '0',
     });
   });

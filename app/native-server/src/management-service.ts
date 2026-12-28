@@ -716,11 +716,19 @@ interface HttpsDownloadOptions {
   maxRedirects?: number;
 }
 
+/**
+ * Fork: the marketplace and media-tool installers fetch code and binaries from the host, outside the managed
+ * URL policy. Off unless BROWSERPAW_MARKETPLACE=1. Bundled plugins still work.
+ */
+const marketplaceEnabled = () => process.env.BROWSERPAW_MARKETPLACE === '1';
+
 function downloadHttps(
   url: string,
   options: HttpsDownloadOptions,
   redirectsRemaining = options.maxRedirects ?? 0,
 ): Promise<HttpsDownloadResult> {
+  if (!marketplaceEnabled())
+    return Promise.reject(new Error('Marketplace downloads are disabled in this build.'));
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
@@ -2407,6 +2415,8 @@ const managementHandlers: Record<string, ManagementHandler> = {
     data: await probeAllMediaTools(),
   }),
   marketplace_install_media: async (params, homeDir, context) => {
+    if (!marketplaceEnabled())
+      throw new ManagementError('Media tool installs are disabled in this build.', 'disabled');
     const id = requireId(params);
     const tool =
       params.confirm === true
