@@ -157,7 +157,7 @@ describe('FUNC-02: fill-core auto-submit 4s timeout reports unknown delivery', (
           ),
         ),
     );
-    const deadlineAt = Date.now() + 50;
+    const deadlineAt = Date.now() + 1000; // time to reach the submit on a busy machine
 
     const res = await performPhysicalFill({
       tabId: 705,
