@@ -4,6 +4,7 @@ import {
   type CallToolResult,
   type TaskExecutionGuard,
 } from 'chrome-mcp-shared';
+import { callerContext } from './caller-context';
 import host from './native-messaging-host';
 import { createBrowserServices } from './browser-services';
 import { assertNotSensitivePath } from './file-handler';
@@ -49,10 +50,15 @@ async function extension(
         : undefined;
   const transportTimeout =
     requestedTimeout === undefined ? timeoutMs : Math.max(timeoutMs, requestedTimeout + 30000);
+  const caller = callerContext.getStore();
   const response = await host.sendRequestToExtensionAndWait(
     {
       name,
-      args: { ...args, ...(sessionId ? { sessionId } : {}) },
+      args: {
+        ...args,
+        ...(sessionId ? { sessionId } : {}),
+        ...(caller ? { _meta: { mcp: caller } } : {}),
+      },
       sessionId,
       ...(taskExecutionGuard ? { taskExecutionGuard } : {}),
       ...(taskExecutionGuard

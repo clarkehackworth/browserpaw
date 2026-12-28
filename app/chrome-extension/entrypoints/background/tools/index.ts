@@ -7,6 +7,7 @@ import {
   TOOL_NAMES,
   TOOL_SCHEMAS,
 } from 'chrome-mcp-shared';
+import { beginCall, claimTab, takeCaller } from '../url-policy';
 import * as browserTools from './browser';
 import {
   beginTabAgentActivity,
@@ -535,6 +536,8 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
 
   try {
     const args = { ...(param.args ?? {}) };
+    // Fork: caller identity for URL-policy attribution; removed before the tool sees args.
+    const caller = takeCaller(args);
     // Strict schema-driven argument coercion: only coerce when explicitly declared as boolean or number/integer
     coerceArgsWithSchema(args, schemaProperties);
 
@@ -594,12 +597,14 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       beginTabAgentActivity(initialActivityTabId);
     }
     let result: any;
+    const endCall = beginCall(caller, args.tabId);
     try {
       result = await tool.execute(
         args,
         sitePolicy === undefined ? context : { ...context, agentSitePolicy: sitePolicy },
       );
     } finally {
+      endCall();
       if (initialActivityTabId) {
         endTabAgentActivity(initialActivityTabId);
       }
@@ -633,6 +638,7 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
         } catch {}
       }
     }
+    if (targetTabId) claimTab(targetTabId, caller);
     if (
       targetTabId &&
       sitePolicy === undefined &&

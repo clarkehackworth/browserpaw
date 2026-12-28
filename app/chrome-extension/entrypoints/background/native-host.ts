@@ -14,6 +14,7 @@ import {
 import { readAgentControl } from '@/common/agent-policy';
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
 import { handleCallTool } from './tools';
+import { handleUrlPolicyMessage } from './url-policy';
 import { acquireKeepalive } from './keepalive-manager';
 import {
   applyLearningSettings,
@@ -1023,6 +1024,19 @@ export function connectNativeHost(
               },
             });
           }
+        } else if (typeof message.type === 'string' && message.type.startsWith('url_policy_')) {
+          // Fork: MControlProgram's managed URL policy (native server /url-policy routes).
+          let payload: Record<string, unknown>;
+          try {
+            payload = {
+              status: 'success',
+              ...(await handleUrlPolicyMessage(message.type, message.payload)),
+            };
+          } catch (e) {
+            payload = { status: 'error', error: e instanceof Error ? e.message : String(e) };
+          }
+          if (message.requestId && isCurrentPort())
+            safePostMessage(connectedPort, { responseToRequestId: message.requestId, payload });
         } else if (message.type === 'get_agent_control') {
           try {
             const control = await readAgentControl();

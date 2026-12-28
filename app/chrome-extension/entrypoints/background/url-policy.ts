@@ -205,7 +205,7 @@ async function compile(p: PolicyPush): Promise<{
 }
 
 /**
- * The extension's own health checks to its native server (127.0.0.1:12306-12316) must survive block-all.
+ * The extension's own health checks to its native server (127.0.0.1:12307-12317) must survive block-all.
  * Scoped to requests this extension itself initiates (web pages can't use it) and the bridge ports only;
  * the bridge itself requires its bearer token for everything but /ping. (`tabIds` would be tighter but is
  * only allowed on session rules, and this one must persist.)
@@ -216,7 +216,7 @@ function bridgeRule(): chrome.declarativeNetRequest.Rule {
     priority: PRI.bridge,
     action: { type: ALLOW },
     condition: {
-      regexFilter: '^http://127\\.0\\.0\\.1:123(0[6-9]|1[0-6])/',
+      regexFilter: '^http://127\\.0\\.0\\.1:123(0[7-9]|1[0-7])/',
       initiatorDomains: [chrome.runtime.id],
       resourceTypes: [
         'xmlhttprequest',

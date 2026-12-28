@@ -145,10 +145,10 @@ describe('policy push', () => {
     const b = c.dyn.find((r) => r.id === 2);
     expect(b.condition.initiatorDomains).toEqual(['selfid']);
     const re = new RegExp(b.condition.regexFilter);
-    expect(re.test('http://127.0.0.1:12306/ping')).toBe(true);
-    expect(re.test('http://127.0.0.1:12316/ping')).toBe(true);
+    expect(re.test('http://127.0.0.1:12307/ping')).toBe(true);
+    expect(re.test('http://127.0.0.1:12317/ping')).toBe(true);
     expect(re.test('http://127.0.0.1:8080/')).toBe(false);
-    expect(re.test('http://127.0.0.1:12317/')).toBe(false);
+    expect(re.test('http://127.0.0.1:12318/')).toBe(false);
   });
   it('rejects malformed pushes', async () => {
     await expect(m.setPolicy({ rev: 1, policy: 'maybe' as any, rules: [] })).rejects.toThrow();

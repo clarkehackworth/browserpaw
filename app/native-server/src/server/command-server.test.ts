@@ -49,7 +49,7 @@ describe('CLI host transport', () => {
   });
   afterEach(() => extensionCall.mockReset());
 
-  it('requires the local token and exposes no MCP transport', async () => {
+  it('requires the local token and exposes no legacy MCP transport', async () => {
     const base = `http://127.0.0.1:${server.port}`;
     const ping = await fetch(base + '/ping');
     expect(ping.status).toBe(200);
@@ -61,7 +61,7 @@ describe('CLI host transport', () => {
       instanceId: expect.any(String),
     });
     expect((await fetch(base + '/v1/status')).status).toBe(401);
-    for (const route of ['/mcp', '/sse', '/messages', '/eval', '/call-tool']) {
+    for (const route of ['/sse', '/messages', '/eval', '/call-tool']) {
       expect(
         (await fetch(base + route, { headers: { 'x-browserpaw-token': getBridgeToken() } })).status,
       ).toBe(404);

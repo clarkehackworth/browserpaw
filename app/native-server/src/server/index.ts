@@ -9,6 +9,7 @@ import {
   parseCommand,
   CURRENT_VERSION,
   TOOL_NAMES,
+  DEFAULT_SERVER_PORT,
   type ParsedCommand,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
@@ -22,6 +23,7 @@ import { commandTabReservation } from '../command-tab-reservation';
 import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
+import { McpEndpoint, type McpRunner } from './mcp';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
@@ -40,6 +42,10 @@ class CommandLockError extends Error {
 const EXTENSION_STATUS_TTL_MS = 2000;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const BODY_READ_TIMEOUT_MS = 15_000;
+// Fork: several browser profiles can run at once, each with its own host. A host whose port is taken moves to
+// the next free one in this range (MControlProgram and the URL policy's bridge rule know the range).
+const PORT_SPAN = 10;
+const MCP_LOCK_WAIT_MS = 30_000;
 
 type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 type ServerLifecycle = 'stopped' | 'starting' | 'running' | 'stopping';
@@ -137,6 +143,9 @@ export class Server {
   private extensionStatus?: ExtensionStatusProbe;
   private readonly requests = new Map<string, RequestState>();
   private readonly context = new Set<string>();
+  /** The port last asked for; `port` differs from it when that one was taken. */
+  requestedPort?: number;
+  private readonly mcp = new McpEndpoint((...call) => this.runMcpCall(...call));
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
   private readonly server = createServer((request, reply) => {
     void this.dispatch(request, reply).catch((error: unknown) => {
@@ -198,10 +207,16 @@ export class Server {
   }
 
   private async performStart(port: number, signal: AbortSignal): Promise<void> {
+    this.requestedPort = port;
+    const lastPort =
+      port >= DEFAULT_SERVER_PORT && port < DEFAULT_SERVER_PORT + PORT_SPAN
+        ? DEFAULT_SERVER_PORT + PORT_SPAN
+        : port;
     try {
       await initializeBridgeToken();
       if (signal.aborted) return;
-      const maxAttempts = port > 0 ? 15 : 1;
+      // Wait briefly for a previous host to let go of the port before moving on to the next.
+      const maxAttempts = port > 0 ? (lastPort > port ? 6 : 15) : 1;
       for (let attempt = 1; ; attempt++) {
         try {
           await new Promise<void>((resolve, reject) => {
@@ -217,6 +232,10 @@ export class Server {
           if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && attempt < maxAttempts) {
             await delay(150);
             if (signal.aborted) return;
+            continue;
+          }
+          if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && port < lastPort) {
+            port++;
             continue;
           }
           throw error;
@@ -449,6 +468,8 @@ export class Server {
         extension: connected && this.host === statusHost ? extension : undefined,
       });
     }
+    if (request.url === '/mcp') return this.dispatchMcp(request, reply);
+    if (request.url?.startsWith('/url-policy')) return this.dispatchUrlPolicy(request, reply);
     const requestMatch =
       request.method === 'GET'
         ? /^\/v1\/requests\/([a-f0-9-]{36})$/i.exec(request.url ?? '')
@@ -626,6 +647,111 @@ export class Server {
       reply.removeListener('close', abort);
       this.requests.delete(requestId);
       for (const key of owned) this.context.delete(key);
+    }
+  }
+
+  /** Fork: MCP for MControlProgram (see mcp.ts). */
+  private async dispatchMcp(request: IncomingMessage, reply: ServerResponse) {
+    const sessionId = request.headers['mcp-session-id'];
+    if (request.method === 'DELETE') return send(reply, this.mcp.close(sessionId) ? 200 : 404, {});
+    if (request.method !== 'POST') return send(reply, 405, { code: 'method_not_allowed' });
+    const result = await this.mcp.handle(await readJsonBody(request), sessionId, (abort) =>
+      reply.once('close', abort),
+    );
+    if (result.sessionId) reply.setHeader('mcp-session-id', result.sessionId);
+    if (result.body !== undefined) return send(reply, result.status, result.body);
+    reply.writeHead(result.status).end();
+  }
+
+  /** Runs an MCP tool call under the same tab and task locks as the equivalent CLI command. */
+  private readonly runMcpCall: McpRunner = async (tool, args, controller, operation) => {
+    const ids = (value: unknown) => (Array.isArray(value) ? value : [value]).map(String);
+    const page = tool === TOOL_NAMES.BROWSER.PAGE && args.action === 'window_close';
+    const [name, operands] =
+      tool === TOOL_NAMES.BROWSER.TAB_GROUP_CLOSE
+        ? ['group close', ids(args.groupId)]
+        : tool === TOOL_NAMES.BROWSER.TAB_GROUP_CREATE
+          ? ['group create', ids(args.tabIds)]
+          : tool === TOOL_NAMES.BROWSER.TAB_GROUP_UNGROUP
+            ? ['group ungroup', ids(args.tabIds)]
+            : tool === TOOL_NAMES.BROWSER.CLOSE_TABS && args.tabIds
+              ? ['tab close', ids(args.tabIds)]
+              : page
+                ? ['window close', ids(args.windowId)]
+                : ['mcp', []];
+    // Task control (cancel, status, finish) must get through while a task's own call is running.
+    const task = tool === TOOL_NAMES.NATIVE.TASK ? undefined : args.taskId;
+    const command = {
+      name,
+      operands,
+      options: { task, tab: args.tabId === undefined ? undefined : String(args.tabId) },
+    };
+    const { signal } = controller;
+    const requestId = randomUUID();
+    const now = Date.now();
+    this.requests.set(requestId, {
+      controller,
+      command: tool,
+      startedAt: now,
+      stage: 'dispatching',
+      stageStartedAt: now,
+      stages: [{ stage: 'dispatching', at: now }],
+    });
+    const owned = new Set<string>();
+    let active = true;
+    try {
+      if (this.restarting) throw new CommandError('Native host is restarting.');
+      const keys = await this.resolveCommandLocks([command as unknown as ParsedCommand], signal);
+      // Agents send parallel calls for one tab; queue those here, where the CLI would answer "busy".
+      while ([...keys].some((key) => this.context.has(key))) {
+        if (Date.now() - now > MCP_LOCK_WAIT_MS)
+          throw new CommandError('Another call is still running in this tab or task. Try again.');
+        await delay(25, undefined, { signal });
+      }
+      signal.throwIfAborted();
+      for (const key of keys) {
+        this.context.add(key);
+        owned.add(key);
+      }
+      return await commandTabReservation.run((tabId) => {
+        const key = `tab:${tabId}`;
+        if (!active) return false;
+        if (owned.has(key)) return true;
+        if (this.context.has(key)) return false;
+        this.context.add(key);
+        owned.add(key);
+        return true;
+      }, operation);
+    } finally {
+      active = false;
+      this.requests.delete(requestId);
+      for (const key of owned) this.context.delete(key);
+    }
+  };
+
+  /**
+   * Fork: managed URL policy for MControlProgram. Plain routes behind the bridge token, deliberately not MCP
+   * tools (agents must not be able to change their own rules). Stateless relay to the extension.
+   */
+  private async dispatchUrlPolicy(request: IncomingMessage, reply: ServerResponse) {
+    const url = new URL(request.url!, 'http://127.0.0.1');
+    const query = Object.fromEntries(url.searchParams);
+    const [type, payload] =
+      request.method === 'PUT' && url.pathname === '/url-policy'
+        ? ['url_policy_set', await readJsonBody(request)]
+        : request.method === 'GET' && url.pathname === '/url-policy/state'
+          ? ['url_policy_state', {}]
+          : request.method === 'GET' && url.pathname === '/url-policy/events'
+            ? ['url_policy_events', { after: query.after, epoch: query.epoch, limit: query.limit }]
+            : [];
+    if (!type) return send(reply, 404, { code: 'not_found' });
+    if (!this.host?.isConnected)
+      return send(reply, 503, { status: 'error', error: 'Browser extension is disconnected.' });
+    try {
+      const result = await this.host.sendRequestToExtensionAndWait(payload, type, 20_000);
+      return send(reply, result?.status === 'error' ? 400 : 200, result);
+    } catch (error) {
+      return send(reply, 500, { status: 'error', error: (error as Error).message });
     }
   }
 
