@@ -15,6 +15,7 @@
 - [Versioning policy](VERSIONING.md)
 - [Chrome Web Store listing & review reference](../CHROMEWEBSTORE.md)
 - [Microsoft Edge Add-ons listing & review reference](../EDGEADDONS.md)
+- [Fork notes](FORK.md)
 - [Quality gates](QUALITY.md)
 - [Documentation ownership](DOCUMENTATION.md)
 - [Contributing](CONTRIBUTING.md)

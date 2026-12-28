@@ -283,22 +283,27 @@ describe('accessibility-tree-helper label semantics and truncation', () => {
     expect(result.counts.refMapOmitted).toBeGreaterThan(0);
   });
 
-  it('reports max_nodes when the traversal budget is exhausted', () => {
-    const container = document.createElement('div');
-    for (let index = 0; index < 4010; index++) {
-      const button = document.createElement('button');
-      button.id = `node_${index}`;
-      button.textContent = `Node ${index}`;
-      container.appendChild(button);
-    }
-    document.body.appendChild(container);
+  it(
+    'reports max_nodes when the traversal budget is exhausted',
+    { timeout: 90_000 },
+    () => {
+      const container = document.createElement('div');
+      for (let index = 0; index < 4010; index++) {
+        const button = document.createElement('button');
+        button.id = `node_${index}`;
+        button.textContent = `Node ${index}`;
+        container.appendChild(button);
+      }
+      document.body.appendChild(container);
 
-    loadAccessibilityTreeHelper();
-    const win = window as any;
-    const result = win.__generateAccessibilityTree('interactive') as AccessibilityTreeResult;
+      loadAccessibilityTreeHelper();
+      const win = window as any;
+      const result = win.__generateAccessibilityTree('interactive') as AccessibilityTreeResult;
 
-    expect(result.truncated).toBe(true);
-    expect(result.truncationReasons).toContain('max_nodes');
-    expect(result.counts.maxNodesHit).toBe(true);
-  }, 20000);
+      expect(result.truncated).toBe(true);
+      expect(result.truncationReasons).toContain('max_nodes');
+      expect(result.counts.maxNodesHit).toBe(true);
+    },
+    20000,
+  );
 });

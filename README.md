@@ -37,6 +37,8 @@
 
 BrowserPaw connects any agent that can run commands, including Codex, Claude Code, and Cursor, to your existing desktop browser through a lightweight extension and local CLI.
 
+> This is a fork that serves MControlProgram. See the [fork notes](docs/FORK.md) for what it adds.
+
 ## Why BrowserPaw
 
 - **Keep your current browser session.** Your existing profile, sign-ins, and extensions are available to the agent. No second browser or data migration is required.

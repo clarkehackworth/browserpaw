@@ -37,6 +37,8 @@
 
 BrowserPaw 通过轻量扩展和本地命令行，让任何能够执行命令的 Agent 接入你正在使用的桌面浏览器，包括 Codex、Claude Code 和 Cursor。
 
+> 这是服务于 MControlProgram 的分支。新增内容见[分支说明](docs/FORK.md)。
+
 ## 为什么选择 BrowserPaw
 
 - **沿用你现有的浏览器会话。** Agent 直接使用现有浏览器配置、登录状态和扩展，无需另装浏览器或迁移数据。
