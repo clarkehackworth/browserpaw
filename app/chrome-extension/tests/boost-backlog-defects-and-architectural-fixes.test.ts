@@ -16,7 +16,7 @@ import {
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { inPageCheckOcclusion } from '../entrypoints/background/tools/browser/fast-snapshot';
 import { javascriptTool } from '../entrypoints/background/tools/browser/javascript';
-import { TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared';
+import { INTERNAL_TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared';
 import { scrollUntilFoundTool } from '../entrypoints/background/tools/browser/scroll-until-found';
 
 describe('BrowserPaw Backlog Defects & Universal Architectural Fixes', () => {
@@ -27,14 +27,10 @@ describe('BrowserPaw Backlog Defects & Universal Architectural Fixes', () => {
   });
 
   describe('1. P0: Client-Side Auto-Scroll (inPageScrollUntilFound & scroll_until_found)', () => {
-    it('is registered in TOOL_SCHEMAS and has valid schema definition', () => {
-      const toolSchema = TOOL_SCHEMAS.find((s) => s.name === TOOL_NAMES.BROWSER.SCROLL_UNTIL_FOUND);
-      expect(toolSchema).toBeDefined();
-      expect(toolSchema?.name).toBe('chrome_scroll_until_found');
-      expect(toolSchema?.inputSchema.properties.query).toBeDefined();
-      expect(toolSchema?.inputSchema.properties.maxSteps).toBeDefined();
-      expect(toolSchema?.inputSchema.properties.stepPx).toBeDefined();
-      expect(scrollUntilFoundTool.name).toBe(TOOL_NAMES.BROWSER.SCROLL_UNTIL_FOUND);
+    it('keeps the former standalone scroll operation outside the bridge', () => {
+      expect(
+        TOOL_SCHEMAS.some((schema) => schema.name === INTERNAL_TOOL_NAMES.SCROLL_UNTIL_FOUND),
+      ).toBe(false);
     });
 
     it('immediately finds and centers an element that is already in viewport', async () => {
@@ -63,6 +59,39 @@ describe('BrowserPaw Backlog Defects & Universal Architectural Fixes', () => {
       expect(result.index).toBeGreaterThan(0);
       expect(result.coordinates).toEqual({ x: 140, y: 215 });
       expect(scrollIntoViewSpy).toHaveBeenCalled();
+    });
+
+    it('scrolls to the specific control inside a shadow scroll container', async () => {
+      const host = document.createElement('feed-list');
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = `
+        <div id="feed" style="overflow: auto">
+          <p>Current results</p>
+          <button id="next"><span>Next result</span></button>
+        </div>
+      `;
+      document.body.appendChild(host);
+
+      const elements = Array.from(shadow.querySelectorAll('#feed, #next, #next span'));
+      const scrolls = elements.map((element) => {
+        element.getBoundingClientRect = () => new DOMRect(20, 30, 90, 40);
+        return (element.scrollIntoView = vi.fn());
+      });
+      scrolls[1].mockImplementation(() => {
+        elements[0].scrollTop = 225;
+      });
+
+      const result = await inPageScrollUntilFound({ query: 'Next result' });
+      expect(result).toMatchObject({
+        found: true,
+        tagName: 'button',
+        text: 'Next result',
+        stepsTaken: 0,
+        scrolledPx: 225,
+      });
+      expect(scrolls[0]).not.toHaveBeenCalled();
+      expect(scrolls[1]).toHaveBeenCalledOnce();
+      expect(scrolls[2]).not.toHaveBeenCalled();
     });
 
     it('scrolls step-by-step and finds element that appears during scroll', async () => {

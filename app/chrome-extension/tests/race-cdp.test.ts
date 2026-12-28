@@ -42,7 +42,8 @@ describe('A-14: raceCdp timeout reports an uncertain dispatch', () => {
     expect(payload).toMatchObject({
       success: false,
       status: 'blocked',
-      retry: true,
+      requestDispatched: false,
+      retry: false,
       requiresDialogAction: true,
       dialog,
     });
@@ -76,6 +77,7 @@ describe('A-14: raceCdp timeout reports an uncertain dispatch', () => {
     expect(payload).toMatchObject({
       success: false,
       status: 'unknown',
+      requestDispatched: true,
       retry: false,
       requiresDialogAction: true,
       dialog,
@@ -411,8 +413,29 @@ describe('dialog interrupt production caller', () => {
       defaultPrompt: '',
       sessionId: 'frame-10',
     };
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(new DialogOpenedError(dialog));
-    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(dialog);
+    let dialogOpen = false;
+    const observers = new Set<
+      (tabId: number, method: string, params: any, source?: { sessionId?: string }) => void
+    >();
+    vi.spyOn(cdpSessionManager, 'addCdpEventObserver').mockImplementation((observer) => {
+      observers.add(observer);
+    });
+    vi.spyOn(cdpSessionManager, 'removeCdpEventObserver').mockImplementation((observer) => {
+      observers.delete(observer);
+    });
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockImplementation(() =>
+      dialogOpen ? dialog : undefined,
+    );
+    vi.spyOn(cdpSessionManager, 'getPendingDialogs').mockImplementation(() =>
+      dialogOpen ? [dialog] : [],
+    );
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async () => {
+      dialogOpen = true;
+      for (const observer of [...observers]) {
+        observer(10, 'Page.javascriptDialogOpening', dialog, { sessionId: dialog.sessionId });
+      }
+      throw new DialogOpenedError(dialog);
+    });
 
     const result = await keyboardTool.execute({ tabId: 10, keys: 'Ctrl+A' });
     const payload = JSON.parse((result.content[0] as any).text);

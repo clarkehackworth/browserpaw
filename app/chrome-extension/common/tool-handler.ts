@@ -1,4 +1,11 @@
-import type { CallToolResult, TextContent, ImageContent } from '@modelcontextprotocol/sdk/types.js';
+import type {
+  CallToolResult,
+  TextContent,
+  ImageContent,
+  TaskExecutionGuard,
+  TaskNavigationTarget,
+} from 'chrome-mcp-shared';
+import type { AgentSitePolicy } from './agent-policy';
 
 export interface ToolResult extends CallToolResult {
   content: (TextContent | ImageContent)[];
@@ -8,6 +15,10 @@ export interface ToolResult extends CallToolResult {
 export interface ToolCallContext {
   taskId?: string;
   signal?: AbortSignal;
+  recordLocator?: boolean;
+  agentSitePolicy?: AgentSitePolicy;
+  taskNavigationTarget?: TaskNavigationTarget;
+  taskExecutionGuard?: TaskExecutionGuard;
 }
 
 export interface ToolExecutor {

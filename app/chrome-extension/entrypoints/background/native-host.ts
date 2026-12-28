@@ -1,16 +1,41 @@
-import { formatErrorForAgent, NativeMessageType } from 'chrome-mcp-shared';
-import { BACKGROUND_MESSAGE_TYPES } from '@/common/message-types';
-import { handleUrlPolicyMessage } from './url-policy';
+import {
+  formatErrorForAgent,
+  NativeMessageType,
+  type ManagementAction,
+  type ManagementResponseEnvelope,
+} from 'chrome-mcp-shared';
+import {
+  BACKGROUND_MESSAGE_TYPES,
+  LEARNING_MESSAGE_TYPES,
+  NATIVE_CONNECTION_STATUS_KEY,
+  type NativeConnectionIssue,
+  type NativeConnectionStatus,
+} from '@/common/message-types';
+import { readAgentControl } from '@/common/agent-policy';
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
-import { checkBridgeOwnership } from '@/common/bridge-ownership';
 import { handleCallTool } from './tools';
 import { acquireKeepalive } from './keepalive-manager';
+import {
+  applyLearningSettings,
+  beginAgentActivity,
+  endAgentActivity,
+  handleClickCandidate,
+  initLearningCapture,
+  onNativeHandshake,
+  syncLearningStatus,
+} from './learning-capture';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
+import {
+  safePostMessage,
+  MAX_NATIVE_MESSAGE_BYTES,
+  ChunkReassembler,
+} from '@/utils/safe-post-message';
 
 const LOG_PREFIX = '[NativeHost]';
 
 let nativePort: chrome.runtime.Port | null = null;
 const activeToolCalls = new Map<string, AbortController>();
+const managementCallbacks = new Map<string, (response: any) => void>();
 export const HOST_NAME = NATIVE_HOST.NAME;
 
 // ==================== Reconnect Configuration ====================
@@ -19,6 +44,8 @@ const RECONNECT_BASE_DELAY_MS = 500;
 const RECONNECT_MAX_DELAY_MS = 60_000;
 const RECONNECT_MAX_FAST_ATTEMPTS = 8;
 const RECONNECT_COOLDOWN_DELAY_MS = 5 * 60_000;
+const HANDSHAKE_PROBE_TIMEOUT_MS = 2_000;
+const HANDSHAKE_MAX_RETRIES = 1;
 
 // ==================== Auto-connect State ====================
 
@@ -30,6 +57,22 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
 let manualDisconnect = false;
 let handshakeTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+// True while a verified SERVER_STARTED is being persisted. During this window
+// the port is healthy but `handshakeTimeoutTimer` is already cleared and
+// `currentServerStatus.isRunning` is not set yet, so the wedged-port check in
+// ensureNativeConnected() must treat it as connected.
+let handshakePublishing = false;
+// A host that is missing/forbidden or has exhausted its fast reconnect budget
+// cannot be reached without user or environment intervention. Holding the MV3
+// keepalive in that state prevents the service worker from ever sleeping.
+let hostUnavailable = false;
+// A permanently broken host (missing/forbidden/identity mismatch) must not be
+// retried automatically at all. Only an explicit user/command-triggered connect
+// or re-enabling auto-connect clears this latch.
+let permanentHostFailure = false;
+// Monotonic token that invalidates every in-flight connect/handshake when the
+// user explicitly disconnects. Stale continuations must never restore state.
+let connectionGeneration = 0;
 
 function clearHandshakeTimer(): void {
   if (handshakeTimeoutTimer) {
@@ -38,57 +81,77 @@ function clearHandshakeTimer(): void {
   }
 }
 
-interface BridgeProbe {
-  alive: boolean;
-  origin?: string;
-  instanceName?: string;
+const verifiedServerInstanceIds = new Map<number, string>();
+
+function normalizeInstanceId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-async function probeBridge(port: number): Promise<BridgeProbe> {
+type ServerIdentityFailure =
+  | 'missing-expected-instance'
+  | 'non-ok-response'
+  | 'invalid-response'
+  | 'identity-mismatch'
+  | 'network-error';
+
+interface ServerIdentityProbe {
+  ok: boolean;
+  failure?: ServerIdentityFailure;
+  actualInstanceId?: string;
+}
+
+async function probeServerIdentity(
+  port: number,
+  expectedInstanceId: string,
+): Promise<ServerIdentityProbe> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1200);
-    const res = await fetch(`http://127.0.0.1:${port}/ping`, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      const alive = data.status === 'ok' || data.message === 'pong' || res.status === 200;
-      return {
-        alive,
-        origin: typeof data.bridgeOrigin === 'string' ? data.bridgeOrigin : undefined,
-        instanceName:
-          typeof data.bridgeInstanceName === 'string' ? data.bridgeInstanceName : undefined,
-      };
+    const res = await fetch(`http://127.0.0.1:${port}/ping`, {
+      signal: controller.signal,
+      redirect: 'error',
+    });
+    if (!res.ok) return { ok: false, failure: 'non-ok-response' };
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      return { ok: false, failure: 'invalid-response' };
     }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, failure: 'invalid-response' };
+    }
+    const payload = data as Record<string, unknown>;
+    if (payload.status !== 'ok' || payload.service !== 'browserpaw-native-host') {
+      return { ok: false, failure: 'invalid-response' };
+    }
+    const actualInstanceId = normalizeInstanceId(payload.instanceId);
+    if (actualInstanceId !== expectedInstanceId) {
+      return { ok: false, failure: 'identity-mismatch', actualInstanceId };
+    }
+    return { ok: true, actualInstanceId };
   } catch {
-    // Ignore error
+    return { ok: false, failure: 'network-error' };
+  } finally {
+    clearTimeout(timer);
   }
-  return { alive: false };
 }
 
 /**
- * This extension instance's identity, as reported to the bridge in the START
- * handshake and used to verify bridge ownership before self-heal attach.
+ * Probe /ping and require the BrowserPaw Native Host identity.
+ *
+ * A healthy HTTP service on the port is not enough: another local process may
+ * occupy it (or a non-JSON reply may look like a 200). The handshake only
+ * becomes confirmed for a JSON reply that names both the service and a matching
+ * instance id provided over the Native Messaging connection.
  */
-async function getOwnIdentity(): Promise<{ origin: string; instanceName?: string }> {
-  let instanceName: string | undefined;
-  try {
-    const rawResult = await Promise.resolve(
-      chrome?.storage?.local?.get?.([STORAGE_KEYS.INSTANCE_NAME]),
-    ).catch(() => ({}));
-    const result: Record<string, any> = rawResult || {};
-    const raw = result[STORAGE_KEYS.INSTANCE_NAME];
-    if (typeof raw === 'string' && raw.trim()) instanceName = raw.trim();
-  } catch (error) {
-    console.warn(`${LOG_PREFIX} Failed to load instance name`, error);
-  }
-  let origin = '';
-  try {
-    origin = chrome.runtime.getURL('/');
-  } catch {
-    // chrome.runtime unavailable; ownership check degrades to name-only
-  }
-  return { origin, instanceName };
+export async function verifyServerViaHttp(
+  port: number,
+  expectedInstanceId?: string,
+): Promise<boolean> {
+  const expected = expectedInstanceId ?? verifiedServerInstanceIds.get(port);
+  if (!expected) return false;
+  return (await probeServerIdentity(port, expected)).ok;
 }
 
 /**
@@ -99,6 +162,7 @@ interface ServerStatus {
   port?: number;
   token?: string;
   lastUpdated: number;
+  issue?: NativeConnectionIssue;
 }
 
 let currentServerStatus: ServerStatus = {
@@ -138,15 +202,37 @@ async function loadServerStatus(): Promise<ServerStatus> {
 /**
  * Broadcast server status change to all listeners
  */
-function broadcastServerStatusChange(status: ServerStatus): void {
-  chrome.runtime
-    .sendMessage({
+function publicConnectionStatus(): NativeConnectionStatus {
+  const { isRunning, port, lastUpdated, issue } = currentServerStatus;
+  const connected = nativePort !== null;
+  return {
+    connected,
+    serverStatus: { isRunning: connected && isRunning, port, lastUpdated, issue },
+  };
+}
+
+async function broadcastServerStatusChange(): Promise<void> {
+  const payload = publicConnectionStatus();
+  try {
+    await chrome.storage.session.set({ [NATIVE_CONNECTION_STATUS_KEY]: payload });
+  } catch {}
+  try {
+    await chrome.runtime.sendMessage({
       type: BACKGROUND_MESSAGE_TYPES.SERVER_STATUS_CHANGED,
-      payload: status,
-    })
-    .catch(() => {
-      // Ignore errors if no listeners are present
+      payload,
     });
+  } catch {}
+}
+
+function nativeConnectionIssue(error: unknown): NativeConnectionIssue {
+  const message = error instanceof Error ? error.message : error;
+  if (typeof message !== 'string') return 'native_disconnected';
+  if (/specified native messaging host not found/i.test(message)) return 'host_missing';
+  if (/access to the specified native messaging host is forbidden/i.test(message)) {
+    return 'host_forbidden';
+  }
+  if (/failed to start native messaging host/i.test(message)) return 'host_start_failed';
+  return 'native_disconnected';
 }
 
 // ==================== Port Normalization ====================
@@ -202,14 +288,35 @@ function resetReconnectState(): void {
   clearReconnectTimer();
 }
 
+function isPermanentHostIssue(issue: NativeConnectionIssue): boolean {
+  return (
+    issue === 'host_missing' ||
+    issue === 'host_forbidden' ||
+    issue === 'host_start_failed' ||
+    issue === 'native_messaging_unavailable' ||
+    issue === 'handshake_identity_mismatch'
+  );
+}
+
+/**
+ * Reconnect timers are the only automatic callers of ensureNativeConnected().
+ * Startup/install hooks run on a fresh module instance, so they never observe a
+ * latched permanent failure. Everything else is an explicit user or command
+ * request and is allowed to clear the latch.
+ */
+function isAutomaticConnectTrigger(trigger: string): boolean {
+  return trigger.startsWith('reconnect:');
+}
+
 // ==================== Keepalive Management ====================
 
 /**
- * Sync keepalive hold based on autoConnectEnabled state.
- * When auto-connect is enabled, we hold a keepalive reference to keep SW alive.
+ * Sync keepalive hold based on autoConnectEnabled and host availability.
+ * We only hold a reference while a connection is being attempted or is alive;
+ * a permanently unavailable host must not keep the service worker awake.
  */
 function syncKeepaliveHold(): void {
-  if (autoConnectEnabled) {
+  if (autoConnectEnabled && !hostUnavailable) {
     if (!keepaliveRelease) {
       keepaliveRelease = acquireKeepalive('native-host');
       console.debug(`${LOG_PREFIX} Acquired keepalive`);
@@ -225,6 +332,15 @@ function syncKeepaliveHold(): void {
     }
     keepaliveRelease = null;
   }
+}
+
+function setHostUnavailable(unavailable: boolean): void {
+  if (hostUnavailable === unavailable) return;
+  hostUnavailable = unavailable;
+  console.debug(
+    `${LOG_PREFIX} Host ${unavailable ? 'unavailable; releasing keepalive' : 'recovery attempt; holding keepalive'}`,
+  );
+  syncKeepaliveHold();
 }
 
 // ==================== Auto-connect Settings ====================
@@ -252,6 +368,11 @@ async function loadNativeAutoConnectEnabled(): Promise<boolean> {
 async function setNativeAutoConnectEnabled(enabled: boolean): Promise<void> {
   autoConnectEnabled = enabled;
   autoConnectLoaded = true;
+  if (enabled) {
+    // An explicit enable is an intentional recovery attempt.
+    hostUnavailable = false;
+    permanentHostFailure = false;
+  }
   try {
     await chrome.storage.local.set({ [STORAGE_KEYS.NATIVE_AUTO_CONNECT_ENABLED]: enabled });
     console.debug(`${LOG_PREFIX} Set nativeAutoConnectEnabled=${enabled}`);
@@ -302,8 +423,14 @@ function scheduleReconnect(reason: string): void {
   if (nativePort) return;
   if (manualDisconnect) return;
   if (!autoConnectEnabled) return;
+  if (permanentHostFailure) return;
   if (reconnectTimer) return;
 
+  if (reconnectAttempts >= RECONNECT_MAX_FAST_ATTEMPTS) {
+    // The fast reconnect budget is exhausted; only a slow cooldown retry
+    // remains, so stop pinning the service worker awake between attempts.
+    setHostUnavailable(true);
+  }
   const delay = getReconnectDelayMs(reconnectAttempts);
   console.debug(
     `${LOG_PREFIX} Reconnect scheduled in ${delay}ms (attempt=${reconnectAttempts}, reason=${reason})`,
@@ -324,19 +451,27 @@ function scheduleReconnect(reason: string): void {
 /**
  * Mark server as stopped and broadcast the change.
  */
-async function markServerStopped(reason: string): Promise<void> {
+async function markServerStopped(issue: NativeConnectionIssue): Promise<void> {
+  if (isPermanentHostIssue(issue)) {
+    // A missing/forbidden host or a broken handshake identity cannot heal on
+    // its own. Cancel any queued retry and stop holding the service worker.
+    permanentHostFailure = true;
+    clearReconnectTimer();
+    setHostUnavailable(true);
+  }
   currentServerStatus = {
     isRunning: false,
     port: currentServerStatus.port,
     lastUpdated: Date.now(),
+    issue,
   };
   try {
     await saveServerStatus(currentServerStatus);
   } catch {
     // Ignore
   }
-  broadcastServerStatusChange(currentServerStatus);
-  console.debug(`${LOG_PREFIX} Server marked stopped (${reason})`);
+  void broadcastServerStatusChange();
+  console.debug(`${LOG_PREFIX} Server marked stopped (${issue})`);
 }
 
 // ==================== Core Ensure Function ====================
@@ -353,15 +488,35 @@ export async function ensureNativeConnected(
   trigger: string,
   portOverride?: unknown,
 ): Promise<boolean> {
+  // Only an explicit user/command-triggered connect may retry a host that was
+  // diagnosed as permanently broken. Reconnect timers never reach this path.
+  if (!isAutomaticConnectTrigger(trigger)) {
+    permanentHostFailure = false;
+  }
   // Concurrency protection: only one ensure flow at a time
   if (ensurePromise) return ensurePromise;
 
-  ensurePromise = (async () => {
+  const generation = connectionGeneration;
+  const task = (async () => {
     // Load auto-connect setting if not yet loaded
     if (!autoConnectLoaded) {
-      autoConnectEnabled = await loadNativeAutoConnectEnabled();
+      const loadedAutoConnect = await loadNativeAutoConnectEnabled();
+      // A manual disconnect that lands during the storage read must win. Do not
+      // clobber the disabled preference or re-acquire the keepalive, otherwise
+      // a stale read would pin the service worker awake after a user disconnect.
+      if (generation !== connectionGeneration) {
+        console.debug(`${LOG_PREFIX} Ensure cancelled by manual disconnect (trigger=${trigger})`);
+        return false;
+      }
+      autoConnectEnabled = loadedAutoConnect;
       autoConnectLoaded = true;
       syncKeepaliveHold();
+    }
+
+    // A manual disconnect during the storage read must win over this attempt.
+    if (generation !== connectionGeneration) {
+      console.debug(`${LOG_PREFIX} Ensure cancelled by manual disconnect (trigger=${trigger})`);
+      return false;
     }
 
     // If auto-connect is disabled, do nothing
@@ -370,21 +525,37 @@ export async function ensureNativeConnected(
       return false;
     }
 
-    // Sync keepalive hold
+    // This is an intentional connection attempt: clear the unavailable
+    // suppression and hold the keepalive for the duration of the attempt.
+    hostUnavailable = false;
     syncKeepaliveHold();
 
-    // Already connected
     if (nativePort) {
-      console.debug(`${LOG_PREFIX} Already connected (trigger=${trigger})`);
-      return true;
+      if (currentServerStatus.isRunning || handshakeTimeoutTimer || handshakePublishing) {
+        console.debug(`${LOG_PREFIX} Already connected (trigger=${trigger})`);
+        return true;
+      }
+
+      // A port without SERVER_STARTED and without a live watchdog is wedged.
+      const wedgedPort = nativePort;
+      teardownNativePort('Native host port was replaced after a wedged handshake');
+      nativePort = null;
+      try {
+        wedgedPort.disconnect();
+      } catch {}
+      await markServerStopped('handshake_timeout');
     }
 
     // Get the port to use
     const port = await getPreferredPort(portOverride);
+    if (generation !== connectionGeneration || !autoConnectEnabled || manualDisconnect) {
+      console.debug(`${LOG_PREFIX} Ensure cancelled before connect (trigger=${trigger})`);
+      return false;
+    }
     console.debug(`${LOG_PREFIX} Attempting connection on port ${port} (trigger=${trigger})`);
 
     // Attempt connection
-    const ok = connectNativeHost(port);
+    const ok = connectNativeHost(port, generation);
     if (!ok) {
       console.warn(`${LOG_PREFIX} Connection failed (trigger=${trigger})`);
       scheduleReconnect(`connect_failed:${trigger}`);
@@ -395,22 +566,136 @@ export async function ensureNativeConnected(
     // Note: Don't reset reconnect state here. Wait for SERVER_STARTED confirmation.
     // Chrome may return a Port but disconnect immediately if native host is missing.
     return true;
-  })().finally(() => {
-    ensurePromise = null;
-  });
+  })();
+  ensurePromise = task;
 
-  return ensurePromise;
+  return task.finally(() => {
+    if (ensurePromise === task) {
+      ensurePromise = null;
+    }
+  });
 }
 
-import {
-  safePostMessage,
-  MAX_NATIVE_MESSAGE_BYTES,
-  ChunkReassembler,
-} from '@/utils/safe-post-message';
 export { safePostMessage, MAX_NATIVE_MESSAGE_BYTES, ChunkReassembler };
+
+/**
+ * Sends a management operation to the native host over the existing port and
+ * invokes `onResponse` directly on reply, timeout, or port disconnect so
+ * message-channel responders receive synchronous disconnect notifications.
+ */
+function dispatchManagementOperation(
+  action: ManagementAction,
+  params?: Record<string, unknown>,
+  timeoutMs = 15_000,
+  onResponse: (response: ManagementResponseEnvelope) => void = () => {},
+): void {
+  (async () => {
+    if (!nativePort) await ensureNativeConnected('management_operation');
+    if (!nativePort) {
+      onResponse({
+        ok: false,
+        code: 'native_disconnected',
+        error: 'BrowserPaw Native Host is disconnected.',
+      });
+      return;
+    }
+    const requestId = `management-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const timer = setTimeout(() => {
+      if (!managementCallbacks.delete(requestId)) return;
+      onResponse({
+        ok: false,
+        code: 'native_timeout',
+        error: 'BrowserPaw Native Host did not respond in time.',
+      });
+    }, timeoutMs);
+    managementCallbacks.set(requestId, (response: ManagementResponseEnvelope) => {
+      clearTimeout(timer);
+      onResponse(response);
+    });
+    const posted = safePostMessage(
+      nativePort,
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        requestId,
+        payload: { action, params },
+      },
+      requestId,
+    );
+    if (!posted) {
+      managementCallbacks.delete(requestId);
+      clearTimeout(timer);
+      onResponse({
+        ok: false,
+        code: 'native_send_failed',
+        error: 'BrowserPaw Native Host could not accept the management request.',
+      });
+    }
+  })().catch((error) => {
+    onResponse({
+      ok: false,
+      code: 'management_failed',
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+/**
+ * Promise wrapper around `dispatchManagementOperation` for internal callers
+ * such as the opt-in learning capture worker.
+ */
+export function requestManagementOperation(
+  action: ManagementAction,
+  params?: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<ManagementResponseEnvelope> {
+  return new Promise<ManagementResponseEnvelope>((resolve) => {
+    dispatchManagementOperation(action, params, timeoutMs, resolve);
+  });
+}
 
 export type FileOperationResponseCallback = (response: any) => void;
 const fileOperationCallbacks = new Map<string, FileOperationResponseCallback>();
+
+function rejectManagementCallbacks(response: Record<string, unknown>): void {
+  for (const callback of [...managementCallbacks.values()]) {
+    try {
+      callback(response);
+    } catch {}
+  }
+  managementCallbacks.clear();
+}
+
+/**
+ * Reject/abort everything that was waiting on the native port before that port
+ * is replaced or disconnected. The old port's onDisconnect listener is gated by
+ * isCurrentPort(), so replacement paths must clean pending work themselves or
+ * callers hang until the transport timeout.
+ */
+function teardownNativePort(reason: string): void {
+  for (const controller of activeToolCalls.values()) {
+    try {
+      controller.abort();
+    } catch {}
+  }
+  activeToolCalls.clear();
+
+  for (const [requestId, callback] of fileOperationCallbacks.entries()) {
+    try {
+      callback({
+        type: 'file_operation_response',
+        responseToRequestId: requestId,
+        payload: { success: false, error: reason },
+      });
+    } catch {}
+  }
+  fileOperationCallbacks.clear();
+
+  rejectManagementCallbacks({
+    ok: false,
+    code: 'native_disconnected',
+    error: reason,
+  });
+}
 
 export function sendFileOperationToNative(
   message: { type: string; requestId: string; payload: any },
@@ -431,124 +716,213 @@ export function cancelFileOperation(requestId: string): void {
   fileOperationCallbacks.delete(requestId);
 }
 
-let lastSeenModeRevision = -1;
-interface MirroredJevMode {
-  activeMode?: string;
-  requestedMode?: string;
-  retryAfter?: number | null;
-}
-let confirmedJevState: MirroredJevMode | undefined;
-
-function canUseJev(state?: MirroredJevMode): boolean {
-  return (
-    state?.activeMode === 'local' ||
-    state?.activeMode === 'remote' ||
-    Boolean(
-      state?.activeMode === 'off' &&
-      ['local', 'remote'].includes(state.requestedMode || '') &&
-      typeof state.retryAfter === 'number' &&
-      Number.isFinite(state.retryAfter) &&
-      Date.now() >= state.retryAfter,
-    )
-  );
-}
-
-export function isJevSemanticEnabled(): boolean {
-  return canUseJev(confirmedJevState);
-}
-
-/** Sends one bounded semantic request; cancellation never replays an action. */
-export async function sendJevMatchToNative(
-  payload: any,
-  timeoutMs = 1500,
-  options: { signal?: AbortSignal; deadlineAt?: number } = {},
-): Promise<{
-  success: boolean;
-  status?: 'matched' | 'none' | 'ambiguous' | 'unavailable' | 'cancelled';
-  matchedId?: string | number;
-  confidence?: number;
-  probabilities?: Record<string, number>;
-  model?: string;
-  engine?: string;
-  reason?: string;
-} | null> {
-  const deadlineAt = Math.min(
-    options.deadlineAt ?? Infinity,
-    payload?.deadlineAt ?? Infinity,
-    Date.now() + timeoutMs,
-  );
-  if (options.signal?.aborted || Date.now() >= deadlineAt)
-    return { success: false, status: 'cancelled' };
-  // Deterministic callers must not open a connection just to discover that Jev is off.
-  const stored = await chrome.storage.local.get(['jevModeState', 'jevEngineMode']);
-  if (!canUseJev(stored.jevModeState || { activeMode: stored.jevEngineMode })) {
-    return { success: false, status: 'unavailable', reason: 'jev_disabled' };
-  }
-  if (!nativePort || Date.now() >= deadlineAt) return { success: false, status: 'unavailable' };
-  const requestId = `jev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (result: any) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fileOperationCallbacks.delete(requestId);
-      options.signal?.removeEventListener('abort', abort);
-      resolve(result);
-    };
-    const abort = () => {
-      sendFileOperationToNative({ type: 'cancel_jev_semantic_match', requestId, payload: {} });
-      finish({ success: false, status: 'cancelled' });
-    };
-    const timer = setTimeout(
-      () => {
-        sendFileOperationToNative({
-          type: 'cancel_jev_semantic_match',
-          requestId,
-          payload: { reason: 'timeout' },
-        });
-        finish({ success: false, status: 'unavailable', reason: 'deadline_exceeded' });
-      },
-      Math.max(0, deadlineAt - Date.now()),
-    );
-    options.signal?.addEventListener('abort', abort, { once: true });
-    if (options.signal?.aborted) {
-      abort();
-      return;
-    }
-    const ok = sendFileOperationToNative(
-      { type: 'jev_semantic_match', requestId, payload: { ...payload, deadlineAt } },
-      (response: any) => finish(response?.payload ?? { success: false, status: 'unavailable' }),
-    );
-    if (!ok) finish({ success: false, status: 'unavailable' });
-  });
-}
-
 /**
  * Connect to the native messaging host
  * @returns Whether the connection was initiated successfully
  */
-export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): boolean {
+export function connectNativeHost(
+  port: number = NATIVE_HOST.DEFAULT_PORT,
+  expectedGeneration: number = connectionGeneration,
+): boolean {
   if (nativePort) {
     return true;
   }
-
-  if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
+  if (expectedGeneration !== connectionGeneration) {
     return false;
   }
 
-  try {
-    nativePort = chrome.runtime.connectNative(HOST_NAME);
-    const chunkReassembler = new ChunkReassembler();
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
+    if (typeof chrome !== 'undefined') void markServerStopped('native_messaging_unavailable');
+    return false;
+  }
 
-    nativePort.onMessage.addListener(async (rawMessage) => {
+  let createdPort: chrome.runtime.Port | null = null;
+  try {
+    // An intentional connect is a recovery attempt; hold keepalive until the
+    // port either handshakes or reports a permanent failure.
+    hostUnavailable = false;
+    syncKeepaliveHold();
+    const connectedPort = chrome.runtime.connectNative(HOST_NAME);
+    createdPort = connectedPort;
+    if (expectedGeneration !== connectionGeneration) {
+      try {
+        connectedPort.disconnect();
+      } catch {}
+      return false;
+    }
+    nativePort = connectedPort;
+    const chunkReassembler = new ChunkReassembler();
+    let handshakeConfirmed = false;
+    let handshakeProbeInFlight = false;
+    let handshakeRetryCount = 0;
+    let handshakeInfoRequestId: string | null = null;
+    let probeRound = 0;
+    const probedCandidates = new Set<string>();
+    const isCurrentPort = () => nativePort === connectedPort;
+
+    const requestServerInfoOnce = () => {
+      if (!isCurrentPort() || handshakeInfoRequestId) return;
+      const requestId = `handshake-info-${Date.now()}-${probeRound}`;
+      handshakeInfoRequestId = requestId;
+      if (
+        !safePostMessage(connectedPort, {
+          type: 'get_server_info',
+          requestId,
+          payload: {},
+        })
+      ) {
+        handshakeInfoRequestId = null;
+      }
+    };
+
+    const publishVerifiedServerStatus = async (targetPort: number, token?: string) => {
+      if (!isCurrentPort()) return;
+      const nextStatus = {
+        isRunning: true,
+        port: targetPort,
+        token: token || currentServerStatus.token,
+        lastUpdated: Date.now(),
+      };
+      await saveServerStatus(nextStatus);
+      if (!isCurrentPort()) {
+        // A manual disconnect or port replacement happened while persisting.
+        // Never let a stale "running" snapshot survive in storage.
+        if (!currentServerStatus.isRunning) {
+          void saveServerStatus(currentServerStatus);
+        }
+        return;
+      }
+      currentServerStatus = nextStatus;
+      void broadcastServerStatusChange();
+      resetReconnectState();
+      permanentHostFailure = false;
+    };
+
+    const confirmHandshake = async (
+      targetPort: number,
+      instanceId: string,
+      token: string | undefined,
+      source: string,
+    ) => {
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      handshakeConfirmed = true;
+      handshakeInfoRequestId = null;
+      clearHandshakeTimer();
+      verifiedServerInstanceIds.set(targetPort, instanceId);
+      // Persisting status awaits chrome.storage. During that window the timer is
+      // already cleared and isRunning is not set yet, so a concurrent
+      // ensureNativeConnected() would otherwise replace a healthy port.
+      handshakePublishing = true;
+      try {
+        await publishVerifiedServerStatus(targetPort, token);
+      } finally {
+        handshakePublishing = false;
+      }
+      if (!isCurrentPort()) return;
+      // Sync learning settings and fire any catch-up scheduled run / prune now
+      // that the native host is verified.
+      void onNativeHandshake();
+      void import('./tools/browser/file-upload')
+        .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
+        .catch((error) =>
+          console.warn('Upload lease reconciliation after reconnect failed:', error),
+        );
+      console.log(
+        `${SUCCESS_MESSAGES.SERVER_STARTED} on port ${targetPort} (verified via /ping from ${source})`,
+      );
+    };
+
+    const rejectHandshake = async (reason: string, permanent: boolean) => {
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      clearHandshakeTimer();
+
+      if (!permanent && handshakeRetryCount < HANDSHAKE_MAX_RETRIES) {
+        handshakeRetryCount += 1;
+        probeRound += 1;
+        probedCandidates.clear();
+        console.warn(
+          `${LOG_PREFIX} Handshake verification failed (${reason}); retrying ${handshakeRetryCount}/${HANDSHAKE_MAX_RETRIES}...`,
+        );
+        // A failed probe invalidates any in-flight server_info lookup; ask
+        // again with a fresh request id for this bounded retry.
+        handshakeInfoRequestId = null;
+        requestServerInfoOnce();
+        safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
+        scheduleHandshakeWatchdog();
+        return;
+      }
+
+      const failure = permanent ? 'handshake_identity_mismatch' : 'handshake_timeout';
+      console.error(`${LOG_PREFIX} Handshake rejected (${reason}); replacing native port`);
+      teardownNativePort('Native host handshake was rejected');
+      nativePort = null;
+      try {
+        connectedPort.disconnect();
+      } catch {}
+      await markServerStopped(failure);
+      if (!manualDisconnect && autoConnectEnabled) {
+        scheduleReconnect(failure);
+      }
+    };
+
+    const verifyHandshakeCandidate = async (
+      targetPort: number,
+      instanceId: string,
+      source: string,
+      token?: string,
+    ) => {
+      if (handshakeConfirmed || !isCurrentPort() || handshakeProbeInFlight) return;
+      const candidateKey = `${probeRound}:${targetPort}:${instanceId}`;
+      if (probedCandidates.has(candidateKey)) return;
+      probedCandidates.add(candidateKey);
+      handshakeProbeInFlight = true;
+      try {
+        const result = await probeServerIdentity(targetPort, instanceId);
+        if (handshakeConfirmed || !isCurrentPort()) return;
+        if (result.ok) {
+          await confirmHandshake(targetPort, instanceId, token, source);
+          return;
+        }
+        const detail = result.actualInstanceId
+          ? `${result.failure} (expected ${instanceId}, got ${result.actualInstanceId})`
+          : result.failure;
+        console.warn(
+          `${LOG_PREFIX} /ping verification failed for ${source} on port ${targetPort}: ${detail}`,
+        );
+        await rejectHandshake(detail || 'probe-failed', result.failure === 'identity-mismatch');
+      } finally {
+        handshakeProbeInFlight = false;
+      }
+    };
+
+    const handleHandshakeTimeout = async () => {
+      handshakeTimeoutTimer = null;
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      if (handshakeProbeInFlight) {
+        scheduleHandshakeWatchdog();
+        return;
+      }
+      await rejectHandshake('timeout waiting for SERVER_STARTED or server_info_response', false);
+    };
+
+    const scheduleHandshakeWatchdog = () => {
+      clearHandshakeTimer();
+      handshakeTimeoutTimer = setTimeout(
+        () => void handleHandshakeTimeout(),
+        HANDSHAKE_PROBE_TIMEOUT_MS,
+      );
+    };
+
+    connectedPort.onMessage.addListener(async (rawMessage) => {
+      if (!isCurrentPort()) return;
       const handleMessage = async (message: any) => {
-        if (!message) return;
+        if (!message || !isCurrentPort()) return;
         if (message.type === NativeMessageType.PROCESS_DATA && message.requestId) {
           const requestId = message.requestId;
           const requestPayload = message.payload;
 
-          safePostMessage(nativePort, {
+          if (!isCurrentPort()) return;
+          safePostMessage(connectedPort, {
             responseToRequestId: requestId,
             payload: {
               status: 'success',
@@ -565,16 +939,24 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           const requestId = message.requestId;
           const controller = new AbortController();
           activeToolCalls.set(requestId, controller);
+          // Suppress human-learning capture for the entire agent tool call (not
+          // just a fixed window), so a CDP-dispatched click after a long settle
+          // is never mistaken for user activity.
+          beginAgentActivity();
           try {
             const result = await handleCallTool(message.payload, {
               signal: controller.signal,
+              taskNavigationTarget: message.payload?.taskNavigationTarget,
+              taskExecutionGuard: message.payload?.taskExecutionGuard,
+              ...(message.payload?.args?._recordLocator === true ? { recordLocator: true } : {}),
               taskId:
                 typeof message.payload?.args?._taskId === 'string'
                   ? message.payload.args._taskId
                   : undefined,
             });
+            if (!isCurrentPort()) return;
             safePostMessage(
-              nativePort,
+              connectedPort,
               {
                 responseToRequestId: requestId,
                 payload: {
@@ -586,7 +968,8 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
               requestId,
             );
           } catch (error) {
-            safePostMessage(nativePort, {
+            if (!isCurrentPort()) return;
+            safePostMessage(connectedPort, {
               responseToRequestId: requestId,
               payload: {
                 status: 'error',
@@ -595,13 +978,17 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
               },
             });
           } finally {
-            activeToolCalls.delete(requestId);
+            if (activeToolCalls.get(requestId) === controller) {
+              activeToolCalls.delete(requestId);
+            }
+            endAgentActivity();
           }
         } else if (message.type === NativeMessageType.TASK_PAGE_CONTROL && message.requestId) {
           try {
             const { handleTaskPageControl } = await import('@/utils/task-page-control');
             const data = await handleTaskPageControl(message.payload);
-            safePostMessage(nativePort, {
+            if (!isCurrentPort()) return;
+            safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
               payload:
                 data.success === false
@@ -609,7 +996,8 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
                   : { status: 'success', data },
             });
           } catch (error) {
-            safePostMessage(nativePort, {
+            if (!isCurrentPort()) return;
+            safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
               payload: { status: 'error', error: formatErrorForAgent(error) },
             });
@@ -618,93 +1006,159 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           const sessionId = message.payload?.sessionId;
           if (typeof sessionId === 'string' && sessionId)
             sessionTabAffinity.removeAffinity(sessionId);
-          if (message.requestId)
-            safePostMessage(nativePort, {
+          if (message.requestId && isCurrentPort())
+            safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
               payload: { status: 'success' },
             });
         } else if (message.type === 'set_agent_control') {
-          const raw = message.payload?.enabled;
-          const enabled = raw === true || raw === 'true' || raw === 1 || raw === '1';
-          await chrome.storage.session.set({ agentControlEnabled: enabled });
-          if (message.requestId) {
-            safePostMessage(nativePort, {
+          if (message.requestId && isCurrentPort()) {
+            safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
-              payload: { status: 'success', agentControlEnabled: enabled },
+              payload: {
+                status: 'error',
+                code: 'native_agent_control_forbidden',
+                error:
+                  'The BrowserPaw Native Host cannot modify or resume agent control. Use the BrowserPaw extension settings to pause or resume agent control.',
+              },
             });
           }
-        } else if (typeof message.type === 'string' && message.type.startsWith('url_policy_')) {
-          // Fork: MControlProgram's managed URL policy (native server /url-policy routes).
-          let payload: any;
-          try {
-            payload = {
-              status: 'success',
-              ...(await handleUrlPolicyMessage(message.type, message.payload)),
-            };
-          } catch (e) {
-            payload = { status: 'error', error: e instanceof Error ? e.message : String(e) };
-          }
-          if (message.requestId)
-            safePostMessage(nativePort, { responseToRequestId: message.requestId, payload });
         } else if (message.type === 'get_agent_control') {
-          const session = await chrome.storage.session.get('agentControlEnabled');
-          const enabled = session.agentControlEnabled !== false;
-          if (message.requestId) {
-            safePostMessage(nativePort, {
-              responseToRequestId: message.requestId,
-              payload: { status: 'success', agentControlEnabled: enabled },
-            });
+          try {
+            const control = await readAgentControl();
+            if (message.requestId && isCurrentPort()) {
+              safePostMessage(connectedPort, {
+                responseToRequestId: message.requestId,
+                payload: {
+                  status: 'success',
+                  agentControlEnabled: !control.persistentPaused && !control.sessionPaused,
+                  persistentPaused: control.persistentPaused,
+                  sessionPaused: control.sessionPaused,
+                },
+              });
+            }
+          } catch (error) {
+            if (message.requestId && isCurrentPort()) {
+              safePostMessage(connectedPort, {
+                responseToRequestId: message.requestId,
+                payload: {
+                  status: 'error',
+                  code: 'agent_control_unavailable',
+                  error: formatErrorForAgent(error),
+                },
+              });
+            }
           }
         } else if (message.type === 'reload_extension') {
-          if (message.requestId) {
-            safePostMessage(nativePort, {
+          if (message.requestId && isCurrentPort()) {
+            safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
               payload: { status: 'success', message: 'Reloading extension' },
             });
           }
           setTimeout(() => {
-            chrome.runtime.reload();
+            if (isCurrentPort()) chrome.runtime.reload();
           }, 100);
+        } else if (message.type === NativeMessageType.MEDIA_INSTALL_PROGRESS) {
+          if (managementCallbacks.has(message.responseToRequestId)) {
+            void chrome.runtime
+              .sendMessage({ type: message.type, payload: message.payload })
+              .catch(() => {});
+          }
+        } else if (message.type === NativeMessageType.MANAGEMENT_OPERATION_RESPONSE) {
+          const requestId = message.responseToRequestId;
+          if (typeof requestId === 'string') {
+            const callback = managementCallbacks.get(requestId);
+            if (callback) {
+              managementCallbacks.delete(requestId);
+              callback(
+                message.payload ?? {
+                  ok: false,
+                  code: 'native_no_response',
+                  error: 'BrowserPaw Native Host returned no management response.',
+                },
+              );
+            }
+          }
         } else if (message.type === NativeMessageType.SERVER_STARTED) {
-          clearHandshakeTimer();
-          const port = message.payload?.port;
+          const reportedPort = normalizePort(message.payload?.port);
+          const reportedInstanceId = normalizeInstanceId(message.payload?.instanceId);
           const token = message.payload?.token;
-          currentServerStatus = {
-            isRunning: true,
-            port: port,
-            token: token || currentServerStatus.token,
-            lastUpdated: Date.now(),
-          };
-          await saveServerStatus(currentServerStatus);
-          broadcastServerStatusChange(currentServerStatus);
-          // Server is confirmed running - now we can reset reconnect state
-          resetReconnectState();
-          void import('./tools/browser/file-upload')
-            .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
-            .catch((error) =>
-              console.warn('Upload lease reconciliation after reconnect failed:', error),
+          if (reportedPort && reportedInstanceId) {
+            const confirmedInstanceId = verifiedServerInstanceIds.get(reportedPort);
+            if (handshakeConfirmed && confirmedInstanceId === reportedInstanceId) {
+              await publishVerifiedServerStatus(reportedPort, token);
+              return;
+            }
+            if (handshakeConfirmed) {
+              handshakeConfirmed = false;
+              probeRound += 1;
+              probedCandidates.clear();
+            }
+            await verifyHandshakeCandidate(
+              reportedPort,
+              reportedInstanceId,
+              'SERVER_STARTED',
+              token,
             );
-          console.log(`${SUCCESS_MESSAGES.SERVER_STARTED} on port ${port}`);
+          } else {
+            console.warn(
+              `${LOG_PREFIX} SERVER_STARTED did not include a usable instanceId; requesting server_info`,
+            );
+            requestServerInfoOnce();
+            if (!handshakeTimeoutTimer) scheduleHandshakeWatchdog();
+          }
         } else if (message.type === 'server_info_response') {
           if (message.payload) {
-            currentServerStatus = {
+            const infoPort = normalizePort(message.payload.port);
+            const infoInstanceId = normalizeInstanceId(message.payload.instanceId);
+            const isRunning = message.payload.isRunning === true;
+            if (message.responseToRequestId === handshakeInfoRequestId) {
+              handshakeInfoRequestId = null;
+            }
+            if (isRunning && infoPort && infoInstanceId) {
+              const confirmedInstanceId = verifiedServerInstanceIds.get(infoPort);
+              if (!handshakeConfirmed || confirmedInstanceId !== infoInstanceId) {
+                if (handshakeConfirmed) {
+                  handshakeConfirmed = false;
+                  probeRound += 1;
+                  probedCandidates.clear();
+                }
+                await verifyHandshakeCandidate(
+                  infoPort,
+                  infoInstanceId,
+                  'server_info_response',
+                  message.payload.token,
+                );
+                return;
+              }
+              await publishVerifiedServerStatus(infoPort, message.payload.token);
+              return;
+            }
+            if (!handshakeConfirmed) return;
+            const nextStatus = {
               isRunning: message.payload.isRunning ?? currentServerStatus.isRunning,
               port: message.payload.port ?? currentServerStatus.port,
               token: message.payload.token ?? currentServerStatus.token,
               lastUpdated: Date.now(),
             };
-            await saveServerStatus(currentServerStatus);
-            broadcastServerStatusChange(currentServerStatus);
+            await saveServerStatus(nextStatus);
+            if (!isCurrentPort()) return;
+            currentServerStatus = nextStatus;
+            void broadcastServerStatusChange();
           }
         } else if (message.type === NativeMessageType.SERVER_STOPPED) {
           clearHandshakeTimer();
-          currentServerStatus = {
+          const nextStatus: ServerStatus = {
             isRunning: false,
             port: currentServerStatus.port, // Keep last known port for reconnection
             lastUpdated: Date.now(),
+            issue: 'server_stopped',
           };
-          await saveServerStatus(currentServerStatus);
-          broadcastServerStatusChange(currentServerStatus);
+          await saveServerStatus(nextStatus);
+          if (!isCurrentPort()) return;
+          currentServerStatus = nextStatus;
+          void broadcastServerStatusChange();
           console.log(SUCCESS_MESSAGES.SERVER_STOPPED);
         } else if (
           message.type === NativeMessageType.ERROR_FROM_NATIVE_HOST ||
@@ -719,58 +1173,28 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           } else {
             console.error('Error from native host:', errorMsg);
           }
-          // If error indicates already running or port occupied, self-heal via HTTP /ping probe
-          // immediately — but only after verifying the bridge on that port belongs to THIS
-          // extension instance (multi-instance safety).
+          // If error indicates already running or port occupied, self-heal via HTTP /ping probe immediately
           if (isBenign) {
             const targetPort = port || currentServerStatus.port || NATIVE_HOST.DEFAULT_PORT;
-            void (async () => {
-              const probe = await probeBridge(targetPort);
-              if (!probe.alive) return;
-              const own = await getOwnIdentity();
-              const verdict = checkBridgeOwnership(probe, own.origin, own.instanceName);
-              if (verdict === 'foreign') {
+            if (!handshakeConfirmed) {
+              requestServerInfoOnce();
+              if (!handshakeTimeoutTimer) scheduleHandshakeWatchdog();
+            } else {
+              try {
+                const isAlive = await verifyServerViaHttp(targetPort);
+                if (isAlive && isCurrentPort()) {
+                  await publishVerifiedServerStatus(targetPort);
+                  console.log(
+                    `${LOG_PREFIX} Self-healed existing running server via HTTP /ping on port ${targetPort}`,
+                  );
+                }
+              } catch (err) {
                 console.error(
-                  `${LOG_PREFIX} Refusing to attach: port ${targetPort} is held by a different BrowserPaw instance${
-                    probe.instanceName ? ` ("${probe.instanceName}")` : ''
-                  }. Give this profile its own port: chrome.storage.local.set({nativeServerPort: <port>}).`,
-                );
-                await markServerStopped(`foreign_bridge_on_port_${targetPort}`);
-                return;
-              }
-              if (verdict === 'ambiguous' && !own.instanceName) {
-                console.warn(
-                  `${LOG_PREFIX} Attached to a bridge on a busy port without verified ownership (no instance name set). Set one per profile: chrome.storage.local.set({instanceName: "name"}).`,
+                  `${LOG_PREFIX} Failed HTTP /ping self-heal probe on port ${targetPort}:`,
+                  err,
                 );
               }
-              clearHandshakeTimer();
-              currentServerStatus = {
-                isRunning: true,
-                port: targetPort,
-                lastUpdated: Date.now(),
-              };
-              await saveServerStatus(currentServerStatus);
-              broadcastServerStatusChange(currentServerStatus);
-              resetReconnectState();
-              console.log(
-                `${LOG_PREFIX} Self-healed existing running server via HTTP /ping on port ${targetPort}`,
-              );
-            })();
-          }
-        } else if (message.type === 'jev_mode_state') {
-          const state = message.payload;
-          if (
-            state &&
-            ['off', 'local', 'remote'].includes(state.activeMode) &&
-            Number.isFinite(state.revision) &&
-            state.revision >= lastSeenModeRevision
-          ) {
-            lastSeenModeRevision = state.revision;
-            confirmedJevState = state;
-            await chrome.storage.local.set({
-              jevModeState: state,
-              jevEngineMode: state.activeMode,
-            });
+            }
           }
         } else if (message.type === 'file_operation_response') {
           const reqId = message.responseToRequestId;
@@ -792,35 +1216,30 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
 
       if (
         chunkReassembler.processMessage(rawMessage, (fullMessage) => {
-          void handleMessage(fullMessage);
+          void handleMessage(fullMessage).catch((err) => {
+            console.error(`${LOG_PREFIX} Error handling reassembled native message:`, err);
+          });
         })
       ) {
         return;
       }
-      await handleMessage(rawMessage);
+      try {
+        await handleMessage(rawMessage);
+      } catch (err) {
+        console.error(`${LOG_PREFIX} Error handling native message:`, err);
+      }
     });
 
-    nativePort.onDisconnect.addListener(() => {
-      confirmedJevState = undefined;
-      lastSeenModeRevision = -1;
+    connectedPort.onDisconnect.addListener(() => {
+      if (!isCurrentPort()) return;
       clearHandshakeTimer();
-      console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, chrome.runtime.lastError);
+      const issue = nativeConnectionIssue(chrome.runtime.lastError?.message);
+      console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, issue);
       nativePort = null;
-
-      // Fail and clean up all pending file operations immediately
-      for (const [reqId, cb] of fileOperationCallbacks.entries()) {
-        try {
-          cb({
-            type: 'file_operation_response',
-            responseToRequestId: reqId,
-            payload: { success: false, error: 'Native host disconnected' },
-          });
-        } catch {}
-      }
-      fileOperationCallbacks.clear();
+      teardownNativePort('Native host disconnected');
 
       // Mark server as stopped since native host disconnection means server is down
-      void markServerStopped('native_port_disconnected');
+      void markServerStopped(issue);
 
       // Handle reconnection based on disconnect reason
       if (manualDisconnect) {
@@ -832,55 +1251,30 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     });
 
     clearHandshakeTimer();
-    void (async () => {
-      const own = await getOwnIdentity();
-      safePostMessage(nativePort, {
-        type: NativeMessageType.START,
-        payload: { port, origin: own.origin, instanceName: own.instanceName },
-      });
-    })();
+    safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
 
-    // Self-healing handshake watchdog: If SERVER_STARTED is not received within 2s, verify via /ping
-    handshakeTimeoutTimer = setTimeout(async () => {
-      if (!currentServerStatus.isRunning && nativePort) {
-        console.warn(
-          `${LOG_PREFIX} Handshake timeout waiting for SERVER_STARTED on port ${port}, probing /ping...`,
-        );
-        const probe = await probeBridge(port);
-        if (probe.alive) {
-          const own = await getOwnIdentity();
-          if (checkBridgeOwnership(probe, own.origin, own.instanceName) === 'foreign') {
-            // A different instance's bridge holds this port; the error path
-            // surfaces the actionable message. Do not attach.
-            return;
-          }
-          currentServerStatus = {
-            isRunning: true,
-            port: port,
-            lastUpdated: Date.now(),
-          };
-          await saveServerStatus(currentServerStatus);
-          broadcastServerStatusChange(currentServerStatus);
-          resetReconnectState();
-          console.log(
-            `${LOG_PREFIX} Successfully self-healed connection status via HTTP /ping on port ${port}`,
-          );
-        } else {
-          // Re-send start message once before disconnecting
-          const own = await getOwnIdentity();
-          safePostMessage(nativePort, {
-            type: NativeMessageType.START,
-            payload: { port, origin: own.origin, instanceName: own.instanceName },
-          });
-        }
-      }
-    }, 2000);
+    // A native port that never delivers a verifiable server identity is
+    // unusable. One bounded retry asks for server_info/START, then the port is
+    // replaced so ensure/reconnect logic cannot remain permanently wedged.
+    scheduleHandshakeWatchdog();
     // Note: Don't reset reconnect state here. Wait for SERVER_STARTED confirmation.
     // Chrome may return a Port but disconnect immediately if native host is missing.
     return true;
   } catch (error) {
-    console.warn(ERROR_MESSAGES.NATIVE_CONNECTION_FAILED, error);
-    nativePort = null;
+    const detectedIssue = nativeConnectionIssue(error);
+    const issue = detectedIssue === 'native_disconnected' ? 'host_start_failed' : detectedIssue;
+    console.warn(ERROR_MESSAGES.NATIVE_CONNECTION_FAILED, issue);
+    if (createdPort) {
+      if (nativePort === createdPort) {
+        nativePort = null;
+      }
+      try {
+        createdPort.disconnect();
+      } catch {}
+    } else {
+      nativePort = null;
+    }
+    void markServerStopped(issue);
     return false;
   }
 }
@@ -889,10 +1283,13 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
  * Initialize native host listeners and load initial state
  */
 export const initNativeHostListener = () => {
+  const initialStatus = currentServerStatus;
   // Initialize server status from storage
   loadServerStatus()
     .then((status) => {
-      currentServerStatus = status;
+      if (currentServerStatus !== initialStatus) return;
+      currentServerStatus = { ...status, isRunning: false };
+      void broadcastServerStatusChange();
     })
     .catch((error) => {
       console.error(ERROR_MESSAGES.SERVER_STATUS_LOAD_FAILED, error);
@@ -901,29 +1298,87 @@ export const initNativeHostListener = () => {
   // Auto-connect on SW activation (covers SW restart after idle termination)
   void ensureNativeConnected('sw_startup').catch(() => {});
 
+  // Opt-in local learning: restore cached settings, reconcile the tick alarm and
+  // runtime content-script registration (no global script, capture is off by default).
+  initLearningCapture(requestManagementOperation);
+
   // Auto-connect on Chrome browser startup
   chrome.runtime.onStartup.addListener(() => {
     void ensureNativeConnected('onStartup').catch(() => {});
   });
 
   // Auto-connect on extension install/update
-  chrome.runtime.onInstalled.addListener(() => {
+  chrome.runtime.onInstalled.addListener((details) => {
     void ensureNativeConnected('onInstalled').catch(() => {});
+    if (details?.reason !== 'install') return;
+    void (async () => {
+      try {
+        const values = await chrome.storage.local.get(['welcomeCompleted', 'welcomeAutoOpened']);
+        if (values.welcomeCompleted || values.welcomeAutoOpened) return;
+        await chrome.storage.local.set({ welcomeAutoOpened: true });
+        await chrome.tabs?.create?.({ url: chrome.runtime.getURL('options.html?welcome=1') });
+      } catch {
+        // The setup page is optional; installation must still succeed.
+      }
+    })();
   });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    // Validate sender: strictly reject messages from content scripts (which have _sender.tab) or external extensions
-    if (_sender.id !== chrome.runtime.id || _sender.tab) {
+    if (_sender.id !== chrome.runtime.id) return false;
+
+    // Opt-in human learning capture. The claimed origin is ignored here: the host
+    // is derived from the verified sender tab and gated again inside the native host.
+    if (message?.type === LEARNING_MESSAGE_TYPES.CLICK_CANDIDATE) {
+      handleClickCandidate(_sender, message);
+      return false;
+    }
+    if (message?.type === LEARNING_MESSAGE_TYPES.SYNC) {
+      const senderPage = _sender.url?.split(/[?#]/, 1)[0];
+      if (_sender.frameId !== 0 || senderPage !== chrome.runtime.getURL('options.html')) {
+        return false;
+      }
+      void syncLearningStatus();
       return false;
     }
 
+    if (message?.type === NativeMessageType.MANAGEMENT_OPERATION) {
+      const senderPage = _sender.url?.split(/[?#]/, 1)[0];
+      if (_sender.frameId !== 0 || senderPage !== chrome.runtime.getURL('options.html')) {
+        return false;
+      }
+
+      const action = message.payload?.action;
+      const timeout =
+        action === 'marketplace_install_media'
+          ? 300_000
+          : action === 'marketplace_install'
+            ? 30_000
+            : 15_000;
+      dispatchManagementOperation(action, message.payload?.params, timeout, (response) => {
+        if (response?.ok && typeof action === 'string' && action.startsWith('learning.')) {
+          const updatedSettings = (response.data as { settings?: unknown } | undefined)?.settings;
+          if (updatedSettings) {
+            applyLearningSettings(updatedSettings);
+          } else {
+            void syncLearningStatus();
+          }
+        }
+        sendResponse(response);
+      });
+      return true;
+    }
+
+    if (_sender.tab) return false;
+
     // Allow UI to call tools directly
     if (message && message.type === 'call_tool' && message.name) {
+      beginAgentActivity();
       handleCallTool({ name: message.name, args: message.args, sessionId: message.sessionId })
         .then((res) => sendResponse({ success: true, result: res }))
         .catch((err) =>
           sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) }),
-        );
+        )
+        .finally(() => endAgentActivity());
       return true;
     }
 
@@ -980,22 +1435,27 @@ export const initNativeHostListener = () => {
     // DISCONNECT_NATIVE: Explicit user disconnect, disables auto-connect
     if (msgType === NativeMessageType.DISCONNECT_NATIVE) {
       (async () => {
+        // Invalidate any in-flight ensure/handshake before awaiting storage so a
+        // stale connect can never restore the port after this point.
+        connectionGeneration += 1;
+        ensurePromise = null;
         // Explicit user disconnect: disable auto-connect and stop reconnect loop
         await setNativeAutoConnectEnabled(false);
         clearReconnectTimer();
+        clearHandshakeTimer();
         reconnectAttempts = 0;
         syncKeepaliveHold();
 
         if (nativePort) {
-          // Only set manualDisconnect if we actually have a port to disconnect.
-          // This prevents the flag from persisting when there's no active connection.
-          manualDisconnect = true;
+          const portToClose = nativePort;
+          teardownNativePort('Native host disconnected');
+          nativePort = null;
+          manualDisconnect = false;
           try {
-            nativePort.disconnect();
+            portToClose.disconnect();
           } catch {
             // Ignore
           }
-          nativePort = null;
         }
         await markServerStopped('manual_disconnect');
       })()
@@ -1011,8 +1471,7 @@ export const initNativeHostListener = () => {
     if (message.type === BACKGROUND_MESSAGE_TYPES.GET_SERVER_STATUS) {
       sendResponse({
         success: true,
-        serverStatus: currentServerStatus,
-        connected: nativePort !== null,
+        ...publicConnectionStatus(),
       });
       return true;
     }
@@ -1023,24 +1482,20 @@ export const initNativeHostListener = () => {
           currentServerStatus = storedStatus;
           if (!currentServerStatus.isRunning && nativePort) {
             const probePort = currentServerStatus.port || NATIVE_HOST.DEFAULT_PORT;
-            const probe = await probeBridge(probePort);
-            if (probe.alive) {
-              const own = await getOwnIdentity();
-              if (checkBridgeOwnership(probe, own.origin, own.instanceName) !== 'foreign') {
-                currentServerStatus = {
-                  isRunning: true,
-                  port: probePort,
-                  lastUpdated: Date.now(),
-                };
-                await saveServerStatus(currentServerStatus);
-                broadcastServerStatusChange(currentServerStatus);
-              }
+            const isAlive = await verifyServerViaHttp(probePort);
+            if (isAlive) {
+              currentServerStatus = {
+                isRunning: true,
+                port: probePort,
+                lastUpdated: Date.now(),
+              };
+              await saveServerStatus(currentServerStatus);
+              void broadcastServerStatusChange();
             }
           }
           sendResponse({
             success: true,
-            serverStatus: currentServerStatus,
-            connected: nativePort !== null,
+            ...publicConnectionStatus(),
           });
         })
         .catch((error) => {
@@ -1048,8 +1503,7 @@ export const initNativeHostListener = () => {
           sendResponse({
             success: false,
             error: ERROR_MESSAGES.SERVER_STATUS_LOAD_FAILED,
-            serverStatus: currentServerStatus,
-            connected: nativePort !== null,
+            ...publicConnectionStatus(),
           });
         });
       return true;

@@ -2,7 +2,7 @@ import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolCallContext, ToolResult } from '@/common/tool-handler';
 import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, resolveToolName } from 'chrome-mcp-shared';
+import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { TIMEOUTS, ERROR_MESSAGES } from '@/common/constants';
 import { executeInPage } from './in-page-engine';
@@ -21,6 +21,7 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
+import { ACCESSIBILITY_HELPER_FILE } from '@/common/accessibility-helper';
 
 function createUnknownOutcomeResponse(error: unknown, acknowledgedEvents?: number): ToolResult {
   return {
@@ -316,8 +317,7 @@ function cdpKeyDefinition(token: string, modifiers: number): CdpKeyDef | undefin
 
 /**
  * The content-script simulator separates key combinations with ','; accept the
- * space-separated form too so "ArrowDown ArrowDown Enter" works like it does
- * on chrome_computer, and collapse two-word spellings such as "Page Down".
+ * space-separated form too, and collapse two-word spellings such as "Page Down".
  */
 export function normalizeKeySequence(keys: string): string {
   const raw = keys.trim();
@@ -499,6 +499,10 @@ class KeyboardTool extends BaseBrowserToolExecutor {
           'no_active_tab',
         );
       }
+      const existingDialog = cdpSessionManager.getPendingDialog(tab.id);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
       tabFaviconManager.markTabActive(tab.id);
       let cursorTarget:
         | {
@@ -571,12 +575,12 @@ class KeyboardTool extends BaseBrowserToolExecutor {
         if (!focusTarget?.success) {
           return createErrorResponse(
             focusTarget?.error ||
-              `Failed to resolve index [${args.index}] for ${resolveToolName('keyboard')}. Call ${resolveToolName('read_dom')} to refresh the index tree.`,
+              `Failed to resolve index [${args.index}] for browserpaw press. Call browserpaw observe to refresh the index tree.`,
           );
         }
         if (focusTarget.focused === false) {
           return createErrorResponse(
-            `Index [${args.index}] resolved to <${focusTarget.tagName}> but could not take focus; refusing to type into an unknown element. Focus it explicitly (${resolveToolName('interact_index')}) or pass a selector.`,
+            `Index [${args.index}] resolved to <${focusTarget.tagName}> but could not take focus; refusing to type into an unknown element. Focus it explicitly (browserpaw click) or pass a selector.`,
           );
         }
         if (!cursorTarget && focusTarget.tagName) {
@@ -593,7 +597,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
         // Ensure accessibility-tree-helper is loaded for selector/XPath resolution and focus
         await this.injectContentScript(
           tab.id,
-          ['inject-scripts/accessibility-tree-helper.js'],
+          [ACCESSIBILITY_HELPER_FILE],
           false,
           'ISOLATED',
           false,
@@ -674,7 +678,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
             const modifierMask = modStr === 'cmd' || modStr === 'meta' ? 4 : 2;
 
             await cdpSessionManager.withSession(tab.id, 'keyboard-edit-chord', async () => {
-              await cdpSessionManager.sendCommand(tab.id!, 'Input.dispatchKeyEvent', {
+              await raceCdp(tab.id!, 'Input.dispatchKeyEvent', {
                 type: 'rawKeyDown',
                 key: chordDef.key,
                 code: chordDef.code,
@@ -683,7 +687,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
                 modifiers: modifierMask,
                 commands: [chordDef.command],
               });
-              await cdpSessionManager.sendCommand(tab.id!, 'Input.dispatchKeyEvent', {
+              await raceCdp(tab.id!, 'Input.dispatchKeyEvent', {
                 type: 'keyUp',
                 key: chordDef.key,
                 code: chordDef.code,
@@ -731,7 +735,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
             : 'Typing';
           await setAgentCursorNote(tab.id, typeNote);
           await cdpSessionManager.withSession(tab.id, 'keyboard-type', async () => {
-            await cdpSessionManager.sendCommand(tab.id!, 'Input.insertText', { text: keys });
+            await raceCdp(tab.id!, 'Input.insertText', { text: keys });
           });
           return {
             content: [
@@ -773,7 +777,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
               throwIfAborted(context?.signal, 'before dispatching key event');
               const def = combo.def;
               const suppressText = (combo.modifiers & (1 | 2 | 4)) !== 0;
-              await cdpSessionManager.sendCommand(tab.id!, 'Input.dispatchKeyEvent', {
+              await raceCdp(tab.id!, 'Input.dispatchKeyEvent', {
                 type: 'keyDown',
                 key: def.key,
                 code: def.code,
@@ -784,7 +788,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
                 modifiers: combo.modifiers || undefined,
               });
               acknowledgedEvents++;
-              await cdpSessionManager.sendCommand(tab.id!, 'Input.dispatchKeyEvent', {
+              await raceCdp(tab.id!, 'Input.dispatchKeyEvent', {
                 type: 'keyUp',
                 key: def.key,
                 code: def.code,
@@ -938,7 +942,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
       return withKeyboardInteraction(await withActionReceipt(tab.id, run));
     } catch (error) {
       if (error instanceof DialogOpenedError) {
-        return createDialogInterruptResponse(error);
+        return attachActionReceipt(createDialogInterruptResponse(error), (error as any)?.receipt);
       }
       logUnexpectedToolError('Error in keyboard operation:', error);
       if (isCdpOutcomeUncertainError(error)) {

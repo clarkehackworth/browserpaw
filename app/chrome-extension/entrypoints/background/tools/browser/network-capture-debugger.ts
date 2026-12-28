@@ -4,12 +4,22 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { NETWORK_FILTERS } from '@/common/constants';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import { truncateDiagnosticText, utf8Bytes } from '@/utils/diagnostic-budget';
+import { assertAgentSiteUrl, readAgentControl } from '@/common/agent-policy';
+import { matchesExcludedNetworkUrl, matchesRequestUrlPattern } from './network-url-matcher';
+import {
+  captureHeaders,
+  MAX_NETWORK_TEXT_BYTES,
+  MAX_REQUEST_BODY_BYTES,
+  NetworkTerminalResults,
+} from './network-capture-budget';
 
 interface NetworkDebuggerStartToolParams {
   url?: string; // URL to navigate to or focus. If not provided, uses active tab.
   maxCaptureTime?: number;
   inactivityTimeout?: number; // Inactivity timeout (milliseconds)
   includeStatic?: boolean; // if include static resources
+  requestUrlPattern?: string;
 }
 
 // Network request object interface
@@ -26,7 +36,11 @@ interface NetworkRequestInfo {
   statusCode?: number;
   statusText?: string;
   requestBody?: string;
+  requestBodyTruncated?: true;
+  requestHeadersTruncated?: true;
+  responseHeadersTruncated?: true;
   responseBody?: string;
+  responseBodyTruncated?: true;
   base64Encoded?: boolean; // For responseBody
   encodedDataLength?: number; // Actual bytes received
   errorText?: string; // If loading failed
@@ -37,17 +51,41 @@ interface NetworkRequestInfo {
   [key: string]: any; // Allow other properties from debugger events
 }
 
-const DEBUGGER_PROTOCOL_VERSION = '1.3';
 const MAX_RESPONSE_BODY_SIZE_BYTES = 1 * 1024 * 1024; // 1MB
+const MAX_AGGREGATE_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TIME_MS = 3 * 60 * 1000; // 3 minutes
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 60 * 1000; // 1 minute
 
 // WebSocket capture: frames are high-volume (a busy page can emit thousands),
 // so cap per connection and per frame. Text frames are kept verbatim up to
-// MAX_WS_FRAME_CHARS; binary payloads are recorded by size only — the base64
+// MAX_WS_FRAME_BYTES; binary payloads are recorded by size only — the base64
 // blob would dominate the capture and is rarely useful to an agent.
 const MAX_WS_FRAMES_PER_CONNECTION = 200;
-const MAX_WS_FRAME_CHARS = 4000;
+const MAX_WS_FRAME_BYTES = 4000;
+const MAX_WS_PAYLOAD_BYTES = 1024 * 1024;
+const MAX_WS_CONNECTIONS = 100;
+const MAX_TOTAL_WS_FRAMES = 2000;
+
+function decodeTextBody(body: string, base64Encoded: boolean): string | undefined {
+  if (!base64Encoded) return body;
+  try {
+    const binary = typeof Buffer !== 'undefined' ? Buffer.from(body, 'base64') : atob(body);
+    const bytes =
+      typeof binary === 'string' ? Uint8Array.from(binary, (c) => c.charCodeAt(0)) : binary;
+    if (bytes.includes(0)) return undefined;
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function boundedNetworkText(value: string | undefined): string {
+  return truncateDiagnosticText(value ?? '', MAX_NETWORK_TEXT_BYTES);
+}
+
+function captureDebuggerHeaders(headers: Record<string, string> | undefined) {
+  return captureHeaders(Object.entries(headers ?? {}).map(([name, value]) => ({ name, value })));
+}
 
 interface WebSocketFrameInfo {
   requestId: string;
@@ -67,6 +105,7 @@ interface WebSocketConnectionInfo {
   receivedCount: number;
   frames: WebSocketFrameInfo[];
   framesTruncated?: boolean;
+  framesTruncatedCount?: number;
   closed?: boolean;
 }
 
@@ -92,15 +131,26 @@ function wsFrameType(opcode: number): WebSocketFrameInfo['type'] {
  */
 class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   name = 'chrome_network_debugger_start';
-  private captureData: Map<number, any> = new Map(); // tabId -> capture data
+  public captureData: Map<number, any> = new Map(); // tabId -> capture data
+  public readonly terminalResults = new NetworkTerminalResults(
+    'browserpaw-network-debugger-expiry',
+  );
+
+  public getTerminalResult(tabId: number) {
+    return this.terminalResults.get(tabId);
+  }
   private captureTimers: Map<number, NodeJS.Timeout> = new Map(); // tabId -> max capture timer
   private inactivityTimers: Map<number, NodeJS.Timeout> = new Map(); // tabId -> inactivity timer
   private lastActivityTime: Map<number, number> = new Map(); // tabId -> timestamp of last network activity
   private pendingResponseBodies: Map<string, Promise<any>> = new Map(); // requestId -> promise for getResponseBody
-  private requestCounters: Map<number, number> = new Map(); // tabId -> count of captured requests (after filtering)
+  public requestCounters: Map<number, number> = new Map(); // tabId -> count of captured requests (after filtering)
   private static MAX_REQUESTS_PER_CAPTURE = 100; // Max requests to store to prevent memory issues
   public static instance: NetworkDebuggerStartTool | null = null;
   public static listenersInitialized = false;
+
+  public getRemainingCaptureTabIds(): number[] {
+    return Array.from(this.captureData.keys());
+  }
 
   constructor() {
     super();
@@ -114,6 +164,9 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       chrome.debugger.onEvent.addListener(this.handleDebuggerEvent.bind(this));
       chrome.debugger.onDetach.addListener(this.handleDebuggerDetach.bind(this));
       chrome.tabs.onRemoved.addListener(this.handleTabRemoved.bind(this));
+      chrome.tabs.onReplaced?.addListener((_addedTabId, removedTabId) => {
+        this.handleTabRemoved(removedTabId);
+      });
       chrome.tabs.onCreated.addListener(this.handleTabCreated.bind(this));
     }
   }
@@ -122,6 +175,40 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     if (this.captureData.has(tabId)) {
       console.log(`NetworkDebuggerStartTool: Tab ${tabId} was closed, cleaning up resources.`);
       this.cleanupCapture(tabId);
+      void cdpSessionManager.detach(tabId, 'network-capture').catch(() => {});
+    }
+    this.terminalResults.delete(tabId);
+  }
+
+  /**
+   * Auto-capture extends the opener's capture to a newly created child tab.
+   * Respect the current BrowserPaw site policy so a blocked popup is never
+   * attached to the debugger. Empty/about:blank creation URLs are allowed to
+   * proceed because there is nothing to classify yet.
+   */
+  private async isChildTabAllowedBySitePolicy(tab: chrome.tabs.Tab): Promise<boolean> {
+    let sitePolicy;
+    try {
+      sitePolicy = (await readAgentControl()).sitePolicy;
+    } catch {
+      console.warn(
+        `NetworkDebuggerStartTool: Site policy could not be verified; skipping auto-capture for tab ${tab.id}.`,
+      );
+      return false;
+    }
+    if (!sitePolicy) return true;
+
+    const urls = [tab.pendingUrl, tab.url].filter(
+      (url): url is string => typeof url === 'string' && url.length > 0 && url !== 'about:blank',
+    );
+    try {
+      for (const url of urls) assertAgentSiteUrl(sitePolicy, url);
+      return true;
+    } catch {
+      console.log(
+        `NetworkDebuggerStartTool: Tab ${tab.id} is blocked by the BrowserPaw site policy; skipping auto-capture.`,
+      );
+      return false;
     }
   }
 
@@ -156,11 +243,20 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       // Wait a short time to ensure the tab is ready
       await new Promise((resolve) => setTimeout(resolve, 500));
 
+      // The opener may have stopped or been removed during the wait. Re-read its
+      // capture info so we never start an orphan child capture that outlives it.
+      const latestOpenerInfo = this.captureData.get(openerTabId);
+      if (!latestOpenerInfo) return;
+
+      const childTab = await chrome.tabs.get(newTabId).catch(() => tab);
+      if (!(await this.isChildTabAllowedBySitePolicy(childTab ?? tab))) return;
+
       // Start capturing requests for the new tab
       await this.startCaptureForTab(newTabId, {
-        maxCaptureTime: openerCaptureInfo.maxCaptureTime,
-        inactivityTimeout: openerCaptureInfo.inactivityTimeout,
-        includeStatic: openerCaptureInfo.includeStatic,
+        maxCaptureTime: latestOpenerInfo.maxCaptureTime,
+        inactivityTimeout: latestOpenerInfo.inactivityTimeout,
+        includeStatic: latestOpenerInfo.includeStatic,
+        requestUrlPattern: latestOpenerInfo.requestUrlPattern,
       });
 
       console.log(`NetworkDebuggerStartTool: Successfully extended capture to new tab ${newTabId}`);
@@ -180,9 +276,10 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       maxCaptureTime: number;
       inactivityTimeout: number;
       includeStatic: boolean;
+      requestUrlPattern?: string;
     },
   ): Promise<void> {
-    const { maxCaptureTime, inactivityTimeout, includeStatic } = options;
+    const { maxCaptureTime, inactivityTimeout, includeStatic, requestUrlPattern } = options;
 
     // If already capturing, stop first
     if (this.captureData.has(tabId)) {
@@ -195,6 +292,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     try {
       // Get tab information
       const tab = await chrome.tabs.get(tabId);
+      this.terminalResults.delete(tabId);
 
       // Attach via shared manager (handles conflicts and refcount)
       await cdpSessionManager.attach(tabId, 'network-capture');
@@ -212,14 +310,22 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       // Initialize capture data
       this.captureData.set(tabId, {
         startTime: Date.now(),
-        tabUrl: scrubUrl(tab.url),
-        tabTitle: tab.title,
+        tabUrl: boundedNetworkText(scrubUrl(tab.url)),
+        tabTitle: boundedNetworkText(tab.title),
         maxCaptureTime,
         inactivityTimeout,
         includeStatic,
-        requests: {},
-        webSockets: {},
+        requestUrlPattern,
+        requests: Object.create(null),
+        webSockets: Object.create(null),
+        webSocketFrameCount: 0,
+        webSocketFramesTruncated: 0,
+        webSocketConnectionsTruncated: 0,
+        responseBodyBytes: 0,
         limitReached: false,
+        capturedCount: 0,
+        filteredOutCount: 0,
+        limitDroppedCount: 0,
       });
 
       // Initialize request counter
@@ -240,7 +346,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
             console.log(
               `NetworkDebuggerStartTool: Max capture time (${maxCaptureTime}ms) reached for tab ${tabId}.`,
             );
-            await this.stopCapture(tabId, true); // Auto-stop due to max time
+            await this.stopCapture(tabId, true, 'max_capture_time');
           }, maxCaptureTime),
         );
       }
@@ -309,10 +415,16 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     const { requestId, url } = params || {};
     if (!requestId) return;
 
-    if (!captureInfo.webSockets) captureInfo.webSockets = {};
+    if (!captureInfo.webSockets) captureInfo.webSockets = Object.create(null);
+    if (captureInfo.webSockets[requestId]) return;
+    if (Object.keys(captureInfo.webSockets).length >= MAX_WS_CONNECTIONS) {
+      captureInfo.webSocketConnectionsTruncated =
+        (captureInfo.webSocketConnectionsTruncated || 0) + 1;
+      return;
+    }
     captureInfo.webSockets[requestId] = {
       requestId,
-      url: url || '',
+      url: boundedNetworkText(scrubUrl(url)),
       sentCount: 0,
       receivedCount: 0,
       frames: [],
@@ -329,34 +441,41 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     if (!connection) return;
 
     const opcode = typeof response?.opcode === 'number' ? response.opcode : -1;
-    const rawPayload = typeof response?.payloadData === 'string' ? response.payloadData : '';
-    const frame: WebSocketFrameInfo = {
-      requestId,
-      direction,
-      opcode,
-      type: wsFrameType(opcode),
-      timestamp: typeof timestamp === 'number' ? Math.round(timestamp * 1000) : Date.now(),
-      payloadLength: rawPayload.length,
-    };
-
-    // Text frames are the useful ones; binary arrives base64-encoded and would
-    // swamp the capture, so only its size is reported.
-    if (opcode === 1 && rawPayload) {
-      if (rawPayload.length > MAX_WS_FRAME_CHARS) {
-        frame.payload = rawPayload.slice(0, MAX_WS_FRAME_CHARS);
-        frame.truncated = true;
-      } else {
-        frame.payload = rawPayload;
-      }
-    }
-
     if (direction === 'sent') connection.sentCount += 1;
     else connection.receivedCount += 1;
 
-    if (connection.frames.length < MAX_WS_FRAMES_PER_CONNECTION) {
+    const totalFrames = captureInfo.webSocketFrameCount || 0;
+    if (
+      connection.frames.length < MAX_WS_FRAMES_PER_CONNECTION &&
+      totalFrames < MAX_TOTAL_WS_FRAMES
+    ) {
+      const rawPayload = typeof response?.payloadData === 'string' ? response.payloadData : '';
+      const frame: WebSocketFrameInfo = {
+        requestId,
+        direction,
+        opcode,
+        type: wsFrameType(opcode),
+        timestamp: typeof timestamp === 'number' ? Math.round(timestamp * 1000) : Date.now(),
+        payloadLength: rawPayload.length,
+      };
+      if (opcode === 1 && rawPayload) {
+        const used = captureInfo.webSocketPayloadBytes ?? 0;
+        const available = Math.min(MAX_WS_FRAME_BYTES, MAX_WS_PAYLOAD_BYTES - used);
+        const payload = truncateDiagnosticText(rawPayload, available);
+        if (payload) frame.payload = payload;
+        captureInfo.webSocketPayloadBytes = used + utf8Bytes(payload);
+        if (payload !== rawPayload) {
+          frame.truncated = true;
+          captureInfo.webSocketPayloadsTruncated =
+            (captureInfo.webSocketPayloadsTruncated ?? 0) + 1;
+        }
+      }
       connection.frames.push(frame);
+      captureInfo.webSocketFrameCount = totalFrames + 1;
     } else {
       connection.framesTruncated = true;
+      connection.framesTruncatedCount = (connection.framesTruncatedCount || 0) + 1;
+      captureInfo.webSocketFramesTruncated = (captureInfo.webSocketFramesTruncated || 0) + 1;
     }
   }
 
@@ -369,13 +488,21 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   }
 
   private handleDebuggerDetach(source: chrome.debugger.Debuggee, reason: string) {
-    if (source.tabId && this.captureData.has(source.tabId)) {
-      console.log(
-        `NetworkDebuggerStartTool: Debugger detached from tab ${source.tabId}, reason: ${reason}. Cleaning up.`,
-      );
-      // Potentially inform the user or log the result if the detachment was unexpected
-      this.cleanupCapture(source.tabId); // Ensure cleanup happens
-    }
+    if (typeof source.tabId !== 'number') return;
+    const captureInfo = this.captureData.get(source.tabId);
+    if (!captureInfo) return;
+    console.log(
+      `NetworkDebuggerStartTool: Debugger detached from tab ${source.tabId}, reason: ${reason}. Retaining captured data.`,
+    );
+    // Chrome can detach the debugger (navigation, DevTools, target crash)
+    // while a capture is active. Finalize the data already collected exactly
+    // like an auto-stop so a later stop/list call can still inspect it.
+    const resultData = this.buildCaptureResult(captureInfo, true, 'debugger_detached');
+    const retainedForInspection = this.terminalResults.set(source.tabId, resultData);
+    console.log(
+      `NetworkDebuggerStartTool: Retained ${resultData.requestCount} requests after detach (retained=${retainedForInspection}).`,
+    );
+    this.cleanupCapture(source.tabId);
   }
 
   private updateLastActivityTime(tabId: number) {
@@ -423,17 +550,13 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     console.log(`NetworkDebuggerStartTool: Stopping capture due to inactivity for tab ${tabId}.`);
     // Potentially, we might want to notify the client/user that this happened.
     // For now, just stop and make the results available if StopTool is called.
-    await this.stopCapture(tabId, true); // Pass a flag indicating it's an auto-stop
+    await this.stopCapture(tabId, true, 'inactivity_timeout');
   }
 
-  /**
-   * Check if URL should be filtered based on EXCLUDED_DOMAINS patterns.
-   * Uses full URL substring match to support patterns like 'facebook.com/tr'.
-   */
+  /** Check if the parsed URL host/path matches EXCLUDED_DOMAINS patterns. */
   private shouldFilterRequestByUrl(url: string): boolean {
-    const normalizedUrl = String(url || '').toLowerCase();
-    if (!normalizedUrl) return false;
-    return NETWORK_FILTERS.EXCLUDED_DOMAINS.some((pattern) => normalizedUrl.includes(pattern));
+    if (!String(url || '').trim()) return false;
+    return matchesExcludedNetworkUrl(url);
   }
 
   private shouldFilterRequestByExtension(url: string, includeStatic: boolean): boolean {
@@ -472,30 +595,42 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
 
     const { requestId, request, timestamp, type, loaderId, frameId } = params;
 
-    // Initial filtering by URL (ads, analytics) and extension (if !includeStatic)
+    const hasPositiveFilter = Boolean(captureInfo.requestUrlPattern?.trim());
     if (
-      this.shouldFilterRequestByUrl(request.url) ||
+      hasPositiveFilter &&
+      !matchesRequestUrlPattern(request.url, captureInfo.requestUrlPattern)
+    ) {
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
+      return;
+    }
+
+    // A positive user filter wins over the default ad/analytics denylist.
+    const blockedByUrl = !hasPositiveFilter && this.shouldFilterRequestByUrl(request.url);
+    if (
+      blockedByUrl ||
       this.shouldFilterRequestByExtension(request.url, captureInfo.includeStatic)
     ) {
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
       return;
     }
 
     const currentCount = this.requestCounters.get(tabId) || 0;
-    if (currentCount >= NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE) {
+    const existingRequest: NetworkRequestInfo | undefined = captureInfo.requests[requestId];
+    if (!existingRequest && currentCount >= NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE) {
       // console.log(`NetworkDebuggerStartTool: Request limit (${NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE}) reached for tab ${tabId}. Ignoring: ${request.url}`);
       captureInfo.limitReached = true; // Mark that limit was hit
+      captureInfo.limitDroppedCount = (captureInfo.limitDroppedCount ?? 0) + 1;
       return;
     }
 
     // Store initial request info
     // Ensure we don't overwrite if a redirect (same requestId) occurred, though usually loaderId changes
-    if (!captureInfo.requests[requestId]) {
+    if (!existingRequest) {
       // Or check based on loaderId as well if needed
       captureInfo.requests[requestId] = {
         requestId,
-        url: scrubUrl(request.url),
+        url: boundedNetworkText(scrubUrl(request.url)),
         method: request.method,
-        requestHeaders: request.headers, // Temporary, will be processed
         requestTime: timestamp * 1000, // Convert seconds to milliseconds
         type: type || 'Other',
         status: 'pending', // Initial status
@@ -503,21 +638,25 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
         frameId, // Useful for context
       };
 
-      if (request.postData) {
-        captureInfo.requests[requestId].requestBody = request.postData;
-      }
+      this.requestCounters.set(tabId, currentCount + 1);
+      captureInfo.capturedCount = (captureInfo.capturedCount ?? 0) + 1;
       // console.log(`NetworkDebuggerStartTool: Captured request for tab ${tabId}: ${request.method} ${request.url}`);
     } else {
       // This could be a redirect. Update URL and other relevant fields.
       // Chrome often issues a new `requestWillBeSent` for redirects with the same `requestId` but a new `loaderId`.
       // console.log(`NetworkDebuggerStartTool: Request ${requestId} updated (likely redirect) for tab ${tabId} to URL: ${request.url}`);
-      const existingRequest = captureInfo.requests[requestId];
-      existingRequest.url = scrubUrl(request.url); // Update URL due to redirect
+      existingRequest.url = boundedNetworkText(scrubUrl(request.url));
       existingRequest.requestTime = timestamp * 1000; // Update time for the redirected request
-      if (request.headers) existingRequest.requestHeaders = request.headers;
-      if (request.postData) existingRequest.requestBody = request.postData;
-      else delete existingRequest.requestBody;
     }
+    const requestInfo: NetworkRequestInfo = captureInfo.requests[requestId];
+    const { headers, truncated } = captureDebuggerHeaders(request.headers);
+    requestInfo.requestHeaders = headers;
+    requestInfo.requestHeadersTruncated = truncated || undefined;
+    requestInfo.requestBody =
+      typeof request.postData === 'string'
+        ? truncateDiagnosticText(request.postData, MAX_REQUEST_BODY_BYTES)
+        : undefined;
+    requestInfo.requestBodyTruncated = requestInfo.requestBody !== request.postData || undefined;
   }
 
   private handleResponseReceived(tabId: number, params: any) {
@@ -536,22 +675,18 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     if (this.shouldFilterByMimeType(response.mimeType, captureInfo.includeStatic)) {
       // console.log(`NetworkDebuggerStartTool: Filtering request by MIME type (${response.mimeType}): ${requestInfo.url}`);
       delete captureInfo.requests[requestId]; // Remove from captured data
-      // Note: We don't decrement requestCounter here as it's meant to track how many *potential* requests were processed up to MAX_REQUESTS.
-      // Or, if MAX_REQUESTS is strictly for *stored* requests, then decrement. For now, let's assume it's for stored.
-      // const currentCount = this.requestCounters.get(tabId) || 0;
-      // if (currentCount > 0) this.requestCounters.set(tabId, currentCount -1);
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
+      this.requestCounters.set(tabId, Math.max(0, (this.requestCounters.get(tabId) ?? 0) - 1));
       return;
     }
 
-    // If not filtered by MIME, then increment actual stored request counter
-    const currentStoredCount = Object.keys(captureInfo.requests).length; // A bit inefficient but accurate
-    this.requestCounters.set(tabId, currentStoredCount);
-
     requestInfo.status = response.status === 0 ? 'pending' : 'complete'; // status 0 can mean pending or blocked
     requestInfo.statusCode = response.status;
-    requestInfo.statusText = response.statusText;
-    requestInfo.responseHeaders = response.headers; // Temporary
-    requestInfo.mimeType = response.mimeType;
+    requestInfo.statusText = boundedNetworkText(response.statusText);
+    const { headers, truncated } = captureDebuggerHeaders(response.headers);
+    requestInfo.responseHeaders = headers;
+    requestInfo.responseHeadersTruncated = truncated || undefined;
+    requestInfo.mimeType = boundedNetworkText(response.mimeType);
     requestInfo.responseTime = timestamp * 1000; // Convert seconds to milliseconds
     if (type) requestInfo.type = type; // Update resource type if provided by this event
 
@@ -577,27 +712,43 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
 
     if (this.shouldCaptureResponseBody(requestInfo)) {
       try {
+        if (requestInfo.responseBody !== undefined) return;
+        if ((captureInfo.responseBodyBytes ?? 0) >= MAX_AGGREGATE_RESPONSE_BODY_BYTES) {
+          requestInfo.bodyOmitted = 'aggregate response body limit reached';
+          return;
+        }
         // console.log(`NetworkDebuggerStartTool: Attempting to get response body for ${requestId} (${requestInfo.url})`);
         const responseBodyData = await this.getResponseBody(tabId, requestId);
+        if (
+          this.captureData.get(tabId) !== captureInfo ||
+          captureInfo.requests[requestId] !== requestInfo
+        )
+          return;
         if (responseBodyData) {
-          if (
-            responseBodyData.body &&
-            responseBodyData.body.length > MAX_RESPONSE_BODY_SIZE_BYTES
-          ) {
-            requestInfo.responseBody =
-              responseBodyData.body.substring(0, MAX_RESPONSE_BODY_SIZE_BYTES) +
-              `\n\n... [Response truncated, total size: ${responseBodyData.body.length} bytes] ...`;
+          const text = decodeTextBody(responseBodyData.body, responseBodyData.base64Encoded);
+          const used = captureInfo.responseBodyBytes ?? 0;
+          if (text === undefined) {
+            requestInfo.bodyOmitted = 'binary body omitted';
+          } else if (used >= MAX_AGGREGATE_RESPONSE_BODY_BYTES) {
+            requestInfo.bodyOmitted = 'aggregate response body limit reached';
           } else {
-            requestInfo.responseBody = responseBodyData.body;
+            const available = Math.min(
+              MAX_RESPONSE_BODY_SIZE_BYTES,
+              MAX_AGGREGATE_RESPONSE_BODY_BYTES - used,
+            );
+            const body = truncateDiagnosticText(text, available);
+            requestInfo.responseBody = body;
+            requestInfo.responseBodyTruncated = body !== text || undefined;
+            captureInfo.responseBodyBytes = used + utf8Bytes(body);
           }
-          requestInfo.base64Encoded = responseBodyData.base64Encoded;
           // console.log(`NetworkDebuggerStartTool: Successfully got response body for ${requestId}, size: ${requestInfo.responseBody?.length || 0} bytes`);
         }
       } catch (error) {
         // console.warn(`NetworkDebuggerStartTool: Failed to get response body for ${requestId}:`, error);
-        requestInfo.errorText =
+        requestInfo.errorText = boundedNetworkText(
           (requestInfo.errorText || '') +
-          ` Failed to get body: ${error instanceof Error ? error.message : String(error)}`;
+            ` Failed to get body: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     }
   }
@@ -647,14 +798,14 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     }
 
     requestInfo.status = 'error';
-    requestInfo.errorText = errorText;
+    requestInfo.errorText = boundedNetworkText(errorText);
     requestInfo.canceled = canceled;
     if (type) requestInfo.type = type;
     // timestamp here is when loading failed.
     // console.log(`NetworkDebuggerStartTool: Loading failed for ${requestId} on tab ${tabId}: ${errorText}`);
   }
 
-  private async getResponseBody(
+  public async getResponseBody(
     tabId: number,
     requestId: string,
   ): Promise<{ body: string; base64Encoded: boolean } | null> {
@@ -709,7 +860,11 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   }
 
   // isAutoStop is true if stop was triggered by timeout, false if by user/explicit call
-  async stopCapture(tabId: number, isAutoStop: boolean = false): Promise<any> {
+  async stopCapture(
+    tabId: number,
+    isAutoStop: boolean = false,
+    autoStopReason?: 'max_capture_time' | 'inactivity_timeout' | 'debugger_detached',
+  ): Promise<any> {
     const captureInfo = this.captureData.get(tabId);
     if (!captureInfo) {
       return { success: false, message: 'No capture in progress for this tab.' };
@@ -747,6 +902,22 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     }
 
     // Process data even if detach/disable failed, as some data might have been captured.
+    const resultData = this.buildCaptureResult(captureInfo, isAutoStop, autoStopReason);
+    const retainedForInspection = this.terminalResults.set(tabId, resultData);
+    this.cleanupCapture(tabId); // Final cleanup of all internal states for this tab
+
+    return {
+      success: true,
+      message: `Capture stopped. ${resultData.requestCount} requests.`,
+      data: { ...resultData, retainedForInspection },
+    };
+  }
+
+  private buildCaptureResult(
+    captureInfo: any,
+    isAutoStop: boolean,
+    autoStopReason?: 'max_capture_time' | 'inactivity_timeout' | 'debugger_detached',
+  ): any {
     const allRequests = Object.values(captureInfo.requests) as NetworkRequestInfo[];
     const commonRequestHeaders = this.analyzeCommonHeaders(allRequests, 'requestHeaders');
     const commonResponseHeaders = this.analyzeCommonHeaders(allRequests, 'responseHeaders');
@@ -796,31 +967,29 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       webSockets: webSocketConnections,
       webSocketCount: webSocketConnections.length,
       webSocketFrameCount,
+      webSocketFramesTruncated: captureInfo.webSocketFramesTruncated || 0,
+      webSocketConnectionsTruncated: captureInfo.webSocketConnectionsTruncated || 0,
+      webSocketPayloadsTruncated: captureInfo.webSocketPayloadsTruncated || 0,
       requestCount: processedRequests.length, // Actual stored requests
+      capturedCount: processedRequests.length,
+      filteredOutCount: captureInfo.filteredOutCount ?? 0,
+      limitDroppedCount: captureInfo.limitDroppedCount ?? 0,
       totalRequestsReceivedBeforeLimit: captureInfo.limitReached
         ? NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE
         : processedRequests.length,
       requestLimitReached: !!captureInfo.limitReached,
-      stoppedBy: isAutoStop
-        ? this.lastActivityTime.get(tabId)
-          ? 'inactivity_timeout'
-          : 'max_capture_time'
-        : 'user_request',
+      stoppedBy: isAutoStop ? autoStopReason || 'max_capture_time' : 'user_request',
+      ...(isAutoStop
+        ? {
+            autoStopped: true,
+            stoppedReason: autoStopReason || 'max_capture_time',
+          }
+        : {}),
       tabUrl: captureInfo.tabUrl,
       tabTitle: captureInfo.tabTitle,
     };
 
-    console.log(
-      `NetworkDebuggerStartTool: Capture stopped for tab ${tabId}. ${resultData.requestCount} requests processed. Limit reached: ${resultData.requestLimitReached}. Stopped by: ${resultData.stoppedBy}`,
-    );
-
-    this.cleanupCapture(tabId); // Final cleanup of all internal states for this tab
-
-    return {
-      success: true,
-      message: `Capture stopped. ${resultData.requestCount} requests.`,
-      data: resultData,
-    };
+    return resultData;
   }
 
   private analyzeCommonHeaders(
@@ -912,6 +1081,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       maxCaptureTime = DEFAULT_MAX_CAPTURE_TIME_MS,
       inactivityTimeout = DEFAULT_INACTIVITY_TIMEOUT_MS,
       includeStatic = false,
+      requestUrlPattern,
     } = args;
 
     console.log(
@@ -972,6 +1142,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
           maxCaptureTime,
           inactivityTimeout,
           includeStatic,
+          requestUrlPattern,
         });
       } catch (error: any) {
         return createErrorResponse(
@@ -991,6 +1162,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
               maxCaptureTime,
               inactivityTimeout,
               includeStatic,
+              requestUrlPattern,
               maxRequests: NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE,
             }),
           },
@@ -1029,7 +1201,7 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
     NetworkDebuggerStopTool.instance = this;
   }
 
-  async execute(args?: { tabId?: number }): Promise<ToolResult> {
+  async execute(args?: { tabId?: number; keepResult?: boolean }): Promise<ToolResult> {
     console.log(`NetworkDebuggerStopTool: Executing command.`);
 
     const startTool = NetworkDebuggerStartTool.instance;
@@ -1045,14 +1217,14 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
       `NetworkDebuggerStopTool: Found ${ongoingCaptures.length} ongoing captures: ${ongoingCaptures.join(', ')}`,
     );
 
-    if (ongoingCaptures.length === 0) {
-      return createErrorResponse('No active network captures found in any tab.');
-    }
-
     let primaryTabId: number;
 
     if (typeof args?.tabId === 'number') {
       if (!startTool['captureData'].has(args.tabId)) {
+        const retained = args.keepResult
+          ? startTool.terminalResults.get(args.tabId)
+          : startTool.terminalResults.take(args.tabId);
+        if (retained) return this.makeStopResponse(startTool, args.tabId, retained);
         return createErrorResponse(`No active network captures found on tab ${args.tabId}.`);
       }
       primaryTabId = args.tabId;
@@ -1061,10 +1233,26 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
       const activeTabId = activeTabs[0]?.id;
       if (activeTabId && startTool['captureData'].has(activeTabId)) {
         primaryTabId = activeTabId;
+      } else if (activeTabId && startTool.terminalResults.get(activeTabId)) {
+        return this.makeStopResponse(
+          startTool,
+          activeTabId,
+          startTool.terminalResults.take(activeTabId)!,
+        );
       } else if (ongoingCaptures.length === 1) {
         primaryTabId = ongoingCaptures[0];
-      } else {
+      } else if (ongoingCaptures.length > 1) {
         primaryTabId = ongoingCaptures[0];
+      } else {
+        const retainedTabId = Array.from(startTool.terminalResults.keys()).at(-1);
+        if (retainedTabId === undefined) {
+          return createErrorResponse('No active network captures found in any tab.');
+        }
+        return this.makeStopResponse(
+          startTool,
+          retainedTabId,
+          startTool.terminalResults.take(retainedTabId)!,
+        );
       }
     }
 
@@ -1090,9 +1278,6 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
 
     const resultData = stopResult.data || {};
 
-    // Get all tabs still capturing (there might be other tabs still capturing after stopping)
-    const remainingCaptures = Array.from(startTool['captureData'].keys());
-
     // Sort requests by time
     if (resultData.requests && Array.isArray(resultData.requests)) {
       resultData.requests.sort(
@@ -1101,6 +1286,15 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
       );
     }
 
+    return this.makeStopResponse(startTool, tabId, resultData);
+  }
+
+  private makeStopResponse(
+    startTool: NetworkDebuggerStartTool,
+    tabId: number,
+    resultData: any,
+  ): ToolResult {
+    const remainingCaptures = startTool.getRemainingCaptureTabIds();
     return {
       content: [
         {
@@ -1112,9 +1306,18 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
             tabUrl: resultData.tabUrl || 'N/A',
             tabTitle: resultData.tabTitle || 'Unknown Tab',
             requestCount: resultData.requestCount || 0,
+            capturedCount: resultData.capturedCount ?? resultData.requestCount ?? 0,
+            filteredOutCount: resultData.filteredOutCount ?? 0,
+            limitDroppedCount: resultData.limitDroppedCount ?? 0,
             commonRequestHeaders: resultData.commonRequestHeaders || {},
             commonResponseHeaders: resultData.commonResponseHeaders || {},
             requests: resultData.requests || [],
+            webSockets: resultData.webSockets || [],
+            webSocketCount: resultData.webSocketCount || 0,
+            webSocketFrameCount: resultData.webSocketFrameCount || 0,
+            webSocketFramesTruncated: resultData.webSocketFramesTruncated || 0,
+            webSocketConnectionsTruncated: resultData.webSocketConnectionsTruncated || 0,
+            webSocketPayloadsTruncated: resultData.webSocketPayloadsTruncated || 0,
             captureStartTime: resultData.captureStartTime,
             captureEndTime: resultData.captureEndTime,
             totalDurationMs: resultData.totalDurationMs,
@@ -1122,6 +1325,9 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
             remainingCaptures: remainingCaptures,
             totalRequestsReceived: resultData.totalRequestsReceived || resultData.requestCount || 0,
             requestLimitReached: resultData.requestLimitReached || false,
+            autoStopped: resultData.autoStopped === true,
+            stoppedReason: resultData.stoppedReason,
+            retainedForInspection: resultData.retainedForInspection ?? true,
           }),
         },
       ],

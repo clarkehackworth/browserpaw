@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { BACKGROUND_MESSAGE_TYPES, NATIVE_CONNECTION_STATUS_KEY } from '../common/message-types';
 
 /**
  * E-14: the `forward_to_native` handler must surface safePostMessage's boolean
@@ -30,7 +31,6 @@ async function loadListener(port: any, connect: boolean): Promise<MessageListene
   runtime.connectNative = vi.fn().mockReturnValue(port);
   if (connect) {
     nativeHost.connectNativeHost(12345);
-    await vi.advanceTimersByTimeAsync(0); // START is sent after an async identity lookup
     port.postMessage.mockClear(); // Drop the START handshake sent on connect
   }
   (chrome.runtime.onMessage.addListener as any).mockClear();
@@ -74,91 +74,6 @@ describe('E-14: forward_to_native reports the real delivery outcome', () => {
     expect(returned).toBe(true);
     expect(port.postMessage).toHaveBeenCalledTimes(1);
     expect(sendResponse).toHaveBeenCalledWith({ success: true });
-  });
-
-  it('does not dispatch a semantic request when the mirrored mode is off', async () => {
-    const port = makePort();
-    await loadListener(port, true);
-    vi.spyOn(chrome.storage.local, 'get').mockResolvedValue({ jevEngineMode: 'off' });
-    const result = await nativeHost.sendJevMatchToNative({ query: 'Email', candidates: [] });
-    expect(result).toMatchObject({ success: false, reason: 'jev_disabled' });
-    expect(port.postMessage).not.toHaveBeenCalled();
-  });
-
-  it('mirrors an authoritative automatic-off notification into extension storage', async () => {
-    const port = makePort();
-    await loadListener(port, true);
-    const set = vi.spyOn(chrome.storage.local, 'set').mockResolvedValue();
-    const listener = port.onMessage.addListener.mock.calls[0][0];
-    const state = {
-      activeMode: 'off',
-      revision: 8,
-      disabledReason: 'network_error',
-      changedAt: 100,
-    };
-    await listener({ type: 'jev_mode_state', payload: state });
-    expect(set).toHaveBeenCalledWith({ jevModeState: state, jevEngineMode: 'off' });
-  });
-
-  it('allows a new semantic request after cooldown but never overrides manual off', async () => {
-    vi.setSystemTime(1000);
-    const port = makePort();
-    await loadListener(port, true);
-    const listener = port.onMessage.addListener.mock.calls[0][0];
-    const state = { activeMode: 'off', requestedMode: 'remote', retryAfter: 1100, revision: 8 };
-    vi.spyOn(chrome.storage.local, 'get').mockResolvedValue({ jevModeState: state });
-    await listener({ type: 'jev_mode_state', payload: state });
-    expect(nativeHost.isJevSemanticEnabled()).toBe(false);
-    vi.advanceTimersByTime(100);
-    expect(nativeHost.isJevSemanticEnabled()).toBe(true);
-    const controller = new AbortController();
-    const pending = nativeHost.sendJevMatchToNative(
-      { query: 'Email', candidates: [{ id: 'a', text: 'Email' }] },
-      1500,
-      { signal: controller.signal },
-    );
-    await Promise.resolve();
-    expect(port.postMessage.mock.calls.some(([m]: any[]) => m.type === 'jev_semantic_match')).toBe(
-      true,
-    );
-    controller.abort();
-    await pending;
-    await listener({
-      type: 'jev_mode_state',
-      payload: { ...state, requestedMode: 'off', revision: 9 },
-    });
-    expect(nativeHost.isJevSemanticEnabled()).toBe(false);
-  });
-
-  it('cancels a semantic request once and ignores its late successful reply', async () => {
-    const port = makePort();
-    await loadListener(port, true);
-    vi.spyOn(chrome.storage.local, 'get').mockResolvedValue({ jevEngineMode: 'remote' });
-    const controller = new AbortController();
-    const pending = nativeHost.sendJevMatchToNative(
-      { query: 'Email', candidates: [{ id: 'a', text: 'Email' }] },
-      1500,
-      { signal: controller.signal },
-    );
-    await Promise.resolve();
-    const request = port.postMessage.mock.calls.find(
-      ([msg]: any[]) => msg.type === 'jev_semantic_match',
-    )?.[0];
-    expect(request).toBeTruthy();
-    controller.abort();
-    expect(await pending).toMatchObject({ status: 'cancelled', success: false });
-    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue(undefined);
-    const listener = port.onMessage.addListener.mock.calls[0][0];
-    await listener({
-      type: 'file_operation_response',
-      responseToRequestId: request.requestId,
-      payload: { success: true, matchedId: 'a' },
-    });
-    expect(
-      port.postMessage.mock.calls.filter(
-        ([msg]: any[]) => msg.type === 'cancel_jev_semantic_match',
-      ),
-    ).toHaveLength(1);
   });
 
   it('reports success: false when the port is disconnected (postMessage throws)', async () => {
@@ -235,5 +150,82 @@ describe('E-14: forward_to_native reports the real delivery outcome', () => {
     ).toBe(false);
     expect(fromForeignExtension).not.toHaveBeenCalled();
     expect(port.postMessage).not.toHaveBeenCalled();
+  });
+
+  it('publishes a classified disconnect to extension UI without copying native error details', async () => {
+    const port = makePort();
+    const listener = await loadListener(port, true);
+    const disconnect = port.onDisconnect.addListener.mock.calls[0][0];
+    const runtime = chrome.runtime as any;
+    runtime.lastError = { message: 'Specified native messaging host not found. private-detail' };
+    try {
+      disconnect();
+    } finally {
+      delete runtime.lastError;
+    }
+    const sendResponse = vi.fn();
+    listener({ type: BACKGROUND_MESSAGE_TYPES.GET_SERVER_STATUS }, trustedSender(), sendResponse);
+    const expected = {
+      connected: false,
+      serverStatus: expect.objectContaining({ isRunning: false, issue: 'host_missing' }),
+    };
+    expect(sendResponse).toHaveBeenCalledWith({ success: true, ...expected });
+    expect(JSON.stringify(sendResponse.mock.calls)).not.toContain('private-detail');
+    await vi.waitFor(() => {
+      expect(chrome.storage.session.set).toHaveBeenCalledWith({
+        [NATIVE_CONNECTION_STATUS_KEY]: expected,
+      });
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+        type: BACKGROUND_MESSAGE_TYPES.SERVER_STATUS_CHANGED,
+        payload: expected,
+      });
+    });
+  });
+
+  describe('native agent control', () => {
+    it('reports persistent pause state through get_agent_control', async () => {
+      vi.mocked(chrome.storage.local.get).mockResolvedValue({ agentPausePersistent: true });
+      vi.mocked(chrome.storage.session.get).mockResolvedValue({ agentControlEnabled: true });
+      const port = makePort();
+      await loadListener(port, true);
+      const onMessage = port.onMessage.addListener.mock.calls[0][0];
+
+      await onMessage({ type: 'get_agent_control', requestId: 'control-1' });
+
+      expect(port.postMessage).toHaveBeenCalledWith({
+        responseToRequestId: 'control-1',
+        payload: {
+          status: 'success',
+          agentControlEnabled: false,
+          persistentPaused: true,
+          sessionPaused: false,
+        },
+      });
+    });
+
+    it('rejects native-initiated unpause through set_agent_control', async () => {
+      const port = makePort();
+      await loadListener(port, true);
+      const onMessage = port.onMessage.addListener.mock.calls[0][0];
+      vi.mocked(chrome.storage.session.set).mockClear();
+
+      await onMessage({
+        type: 'set_agent_control',
+        requestId: 'control-2',
+        payload: { enabled: true },
+      });
+
+      expect(port.postMessage).toHaveBeenCalledWith({
+        responseToRequestId: 'control-2',
+        payload: expect.objectContaining({
+          status: 'error',
+          code: 'native_agent_control_forbidden',
+          error: expect.stringMatching(/cannot modify or resume agent control/i),
+        }),
+      });
+      expect(chrome.storage.session.set).not.toHaveBeenCalledWith({
+        agentControlEnabled: true,
+      });
+    });
   });
 });

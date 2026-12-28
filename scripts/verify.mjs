@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const repoRoot = path.resolve(__dirname, '..');
+const DEFAULT_MAX_BUFFER = 50 * 1024 * 1024;
 
 // Fixed complete required step names exported for artifacts agent evidence checking
 export const REQUIRED_STEP_NAMES = Object.freeze([
@@ -17,12 +18,13 @@ export const REQUIRED_STEP_NAMES = Object.freeze([
   'typecheck-root',
   'typecheck-extension',
   'lint',
+  'invariants-check',
   'root-script-tests',
   'extension-vitest',
   'native-jest',
+  'hermes-pytest',
   'build',
-  'simulated-e2e',
-  'plugin-pytest',
+  'package-smoke',
   'validate-docs',
   'extension-artifacts-check',
 ]);
@@ -134,29 +136,27 @@ export function sourceFingerprint(root = repoRoot) {
 export function runPnpm(args, options = {}) {
   const isWin = process.platform === 'win32';
   const npmExecPath = process.env.npm_execpath;
+  const spawnOptions = {
+    maxBuffer: DEFAULT_MAX_BUFFER,
+    ...options,
+    encoding: 'utf-8',
+  };
   if (npmExecPath && fs.existsSync(npmExecPath)) {
     if (npmExecPath.endsWith('.exe')) {
-      return spawnSync(npmExecPath, args, {
-        ...options,
-        encoding: 'utf-8',
-      });
+      return spawnSync(npmExecPath, args, spawnOptions);
     }
     if (
       npmExecPath.endsWith('.js') ||
       npmExecPath.endsWith('.mjs') ||
       npmExecPath.endsWith('.cjs')
     ) {
-      return spawnSync(process.execPath, [npmExecPath, ...args], {
-        ...options,
-        encoding: 'utf-8',
-      });
+      return spawnSync(process.execPath, [npmExecPath, ...args], spawnOptions);
     }
   }
   const cmd = isWin ? 'pnpm.cmd' : 'pnpm';
   return spawnSync(cmd, args, {
-    ...options,
+    ...spawnOptions,
     shell: isWin,
-    encoding: 'utf-8',
   });
 }
 
@@ -184,22 +184,36 @@ export function findScriptsForSyntaxCheck(root = repoRoot) {
     };
     walk(scriptsDir);
   }
-  const binCli = path.resolve(root, 'bin/browserpaw.cjs');
-  if (fs.existsSync(binCli)) {
-    files.push(binCli);
+  for (const relative of [
+    'app/native-server/scripts/bundled-recipes.cjs',
+    'app/native-server/scripts/pack-assets.cjs',
+    'test/package-smoke.mjs',
+    'test/live/chrome-cli.mjs',
+  ]) {
+    const file = path.resolve(root, relative);
+    if (fs.existsSync(file)) files.push(file);
   }
   return files.sort();
 }
 
-// 7. Find root test scripts (*.test.{mjs,cjs})
+// 7. Find root test scripts (*.test.{mjs,cjs}) recursively under scripts/
 export function findScriptTestFiles(root = repoRoot) {
-  const scriptsDir = path.resolve(root, 'scripts');
-  if (!fs.existsSync(scriptsDir)) return [];
-  return fs
-    .readdirSync(scriptsDir)
-    .filter((f) => /\.test\.(mjs|cjs)$/.test(f))
-    .map((f) => path.resolve(scriptsDir, f))
-    .sort();
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!['node_modules', '.artifacts', '.output', 'dist'].includes(entry.name)) walk(full);
+      } else if (entry.isFile() && /\.test\.(mjs|cjs)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+  };
+  for (const relativeDirectory of ['scripts', 'packages/shared/src']) {
+    const directory = path.resolve(root, relativeDirectory);
+    if (fs.existsSync(directory)) walk(directory);
+  }
+  return files.sort();
 }
 
 // 8. Find extension test files (tests/**/*.test.ts)
@@ -466,18 +480,14 @@ export async function executeSteps(root = repoRoot) {
       'prepare-shared-and-types',
       'pnpm --filter chrome-mcp-shared build && pnpm --dir app/chrome-extension exec wxt prepare',
       () => {
-        const cleanEnv = { ...process.env };
-        delete cleanEnv.BROWSERPAW_EXTENSION_SYNC_DIR;
         const resShared = runPnpm(['--filter', 'chrome-mcp-shared', 'build'], {
           cwd: root,
-          env: cleanEnv,
         });
         if (resShared.status !== 0) {
           throw new Error(`Shared package build failed: ${resShared.stdout + resShared.stderr}`);
         }
         const resWxt = runPnpm(['--dir', 'app/chrome-extension', 'exec', 'wxt', 'prepare'], {
           cwd: root,
-          env: cleanEnv,
         });
         if (resWxt.status !== 0) {
           throw new Error(`Extension wxt prepare failed: ${resWxt.stdout + resWxt.stderr}`);
@@ -487,13 +497,19 @@ export async function executeSteps(root = repoRoot) {
     );
 
     // Step 4: Typecheck root
-    recordStep('typecheck-root', 'pnpm -r --filter="!browserpaw" exec tsc --noEmit', () => {
-      const res = runPnpm(['-r', '--filter=!browserpaw', 'exec', 'tsc', '--noEmit'], { cwd: root });
-      if (res.status !== 0) {
-        throw new Error(`Root tsc failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
-      }
-      return { status: 0 };
-    });
+    recordStep(
+      'typecheck-root',
+      'pnpm -r --filter="!browserpaw-workspace" exec tsc --noEmit',
+      () => {
+        const res = runPnpm(['-r', '--filter=!browserpaw-workspace', 'exec', 'tsc', '--noEmit'], {
+          cwd: root,
+        });
+        if (res.status !== 0) {
+          throw new Error(`Root tsc failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+        }
+        return { status: 0 };
+      },
+    );
 
     // Step 5: Typecheck extension
     recordStep('typecheck-extension', 'pnpm --dir app/chrome-extension compile', () => {
@@ -515,15 +531,32 @@ export async function executeSteps(root = repoRoot) {
       return { status: 0 };
     });
 
+    // Step 7: Static architectural and security invariants
+    recordStep('invariants-check', 'node scripts/check-invariants.mjs', () => {
+      const scriptPath = path.resolve(root, 'scripts/check-invariants.mjs');
+      const res = spawnSync(process.execPath, [scriptPath], {
+        cwd: root,
+        encoding: 'utf-8',
+      });
+      if (res.error) throw new Error(`Failed to spawn check-invariants.mjs: ${res.error.message}`);
+      if (res.status !== 0) {
+        throw new Error(
+          `invariants-check failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
+        );
+      }
+      return { status: 0 };
+    });
+
     // Step 7: Root script tests (disallows new skips)
-    recordStep('root-script-tests', 'node --test <scripts/*.test.{mjs,cjs}>', () => {
+    recordStep('root-script-tests', 'node --test <scripts and shared package test files>', () => {
       const testFiles = findScriptTestFiles(root);
       if (testFiles.length === 0) {
-        throw new Error('No script test files found matching scripts/*.test.{mjs,cjs}');
+        throw new Error('No script or shared package test files found.');
       }
       const res = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...testFiles], {
         cwd: root,
         encoding: 'utf-8',
+        maxBuffer: DEFAULT_MAX_BUFFER,
       });
       if (res.status !== 0) {
         throw new Error(
@@ -614,107 +647,139 @@ export async function executeSteps(root = repoRoot) {
       },
     );
 
-    // Step 10: Build without deployment env side-effects. The simulated E2E suite
-    // validates the native distribution produced by this build.
-    recordStep('build', 'pnpm build (clean env)', () => {
-      const cleanEnv = { ...process.env };
-      delete cleanEnv.BROWSERPAW_EXTENSION_SYNC_DIR;
-      const res = runPnpm(['build'], { cwd: root, env: cleanEnv });
-      if (res.error) throw new Error(`Failed to spawn pnpm build: ${res.error.message}`);
-      if (res.status !== 0) {
-        throw new Error(`pnpm build failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
-      }
-      return { status: 0 };
-    });
-
-    // Step 11: Simulated E2E Runner (mock, not live)
-    recordStep('simulated-e2e', 'node --experimental-strip-types test/e2e/runner.ts', () => {
-      const res = spawnSync(
-        process.execPath,
-        ['--experimental-strip-types', 'test/e2e/runner.ts'],
-        {
+    recordStep(
+      'hermes-pytest',
+      'python -m pytest plugins/browserpaw-hermes/tests --junitxml=<tmp>',
+      () => {
+        const junitXmlPath = path.join(tempDir, 'pytest-junit.xml');
+        const python = process.env.PYTHON || 'python';
+        const probe = spawnSync(python, ['-c', 'import pytest'], {
           cwd: root,
           encoding: 'utf-8',
-        },
-      );
-      if (res.error) {
-        throw new Error(`Failed to spawn simulated e2e runner: ${res.error.message}`);
-      }
-      if (res.status !== 0) {
-        throw new Error(
-          `Simulated E2E runner failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
-        );
-      }
-      testCounts.e2e = { mode: 'mock-simulated', exitCode: 0 };
-      return { mode: 'mock-simulated', exitCode: 0 };
-    });
-
-    // Step 12: Python pytest (only fallback to uv on command ENOENT, disallow retry on test failure)
-    recordStep(
-      'plugin-pytest',
-      'pytest plugins/browserpaw-hermes/tests --junitxml=<tmp>',
-      () => {
-      const junitXmlPath = path.join(tempDir, 'pytest-junit.xml');
-      const pyCmd = process.env.PYTHON || 'python';
-      const pyArgs = [
-        '-m',
-        'pytest',
-        'plugins/browserpaw-hermes/tests',
-        `--junitxml=${junitXmlPath}`,
-      ];
-      const probe = spawnSync(pyCmd, ['-c', 'import pytest'], { cwd: root, encoding: 'utf-8' });
-      const useUv = needsIsolatedPytest(probe);
-      if (!useUv && (probe.error || probe.status !== 0)) {
-        throw new Error(
-          `Python pytest dependency check failed: ${probe.error?.message || probe.stdout + probe.stderr}`,
-        );
-      }
-      // Choose a prepared interpreter before executing tests; never retry a failed suite.
-      const res = useUv
-        ? spawnSync(
-            'uv',
-            [
-              'run',
-              '--with',
-              'pytest',
-              'pytest',
-              'plugins/browserpaw-hermes/tests',
-              `--junitxml=${junitXmlPath}`,
-            ],
-            { cwd: root, encoding: 'utf-8' },
-          )
-        : spawnSync(pyCmd, pyArgs, { cwd: root, encoding: 'utf-8' });
-      if (res.error) {
-        throw new Error(`Failed to spawn pytest: ${res.error.message}`);
-      }
-      if (res.status !== 0) {
-        throw new Error(`pytest exited with code ${res.status}: \n${res.stdout + res.stderr}`);
-      }
-      if (!fs.existsSync(junitXmlPath)) {
-        throw new Error(`pytest succeeded with exit 0 but failed to produce junit xml file`);
-      }
-      const rawXml = fs.readFileSync(junitXmlPath, 'utf-8');
-      const parsed = parsePytestJunit(rawXml);
-      testCounts.python = parsed;
-      return {
-        ...parsed,
-        hermesSkipReason: 'Hermes known module integration skip (host not attached)',
-      };
+        });
+        const useIsolatedPytest = needsIsolatedPytest(probe);
+        if (!useIsolatedPytest && (probe.error || probe.status !== 0)) {
+          throw new Error(
+            `Python pytest dependency check failed: ${probe.error?.message || probe.stdout + probe.stderr}`,
+          );
+        }
+        const res = useIsolatedPytest
+          ? spawnSync(
+              'uv',
+              [
+                'run',
+                '--with',
+                'pytest',
+                'pytest',
+                'plugins/browserpaw-hermes/tests',
+                '-o',
+                `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
+                `--junitxml=${junitXmlPath}`,
+              ],
+              {
+                cwd: root,
+                encoding: 'utf-8',
+                maxBuffer: DEFAULT_MAX_BUFFER,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+              },
+            )
+          : spawnSync(
+              python,
+              [
+                '-B',
+                '-m',
+                'pytest',
+                'plugins/browserpaw-hermes/tests',
+                '-o',
+                `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
+                `--junitxml=${junitXmlPath}`,
+              ],
+              {
+                cwd: root,
+                encoding: 'utf-8',
+                maxBuffer: DEFAULT_MAX_BUFFER,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+              },
+            );
+        if (res.error) throw new Error(`Failed to spawn pytest: ${res.error.message}`);
+        if (res.status !== 0) {
+          throw new Error(`pytest exited with code ${res.status}: \n${res.stdout + res.stderr}`);
+        }
+        if (!fs.existsSync(junitXmlPath)) {
+          throw new Error('pytest succeeded with exit 0 but failed to produce JUnit XML');
+        }
+        const parsed = parsePytestJunit(fs.readFileSync(junitXmlPath, 'utf-8'));
+        testCounts.hermes = parsed;
+        return parsed;
       },
     );
 
-    // Step 13: Validate docs
-    recordStep('validate-docs', 'node scripts/validate-docs.mjs', () => {
-      const scriptPath = path.resolve(root, 'scripts/validate-docs.mjs');
-      const res = spawnSync(process.execPath, [scriptPath], { cwd: root, encoding: 'utf-8' });
-      if (res.error) throw new Error(`Failed to spawn validate-docs: ${res.error.message}`);
-      if (res.status !== 0) {
-        throw new Error(
-          `validate-docs.mjs failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
-        );
+    // Step 11: Build the local distribution for the package smoke test.
+    recordStep('build', 'pnpm build', () => {
+      let buildTempDir = null;
+      try {
+        const options = { cwd: root };
+        if (process.platform === 'win32') {
+          const artifactsRoot = path.resolve(root, '.artifacts');
+          fs.mkdirSync(artifactsRoot, { recursive: true });
+          buildTempDir = fs.mkdtempSync(path.join(artifactsRoot, 'paw-build-tmp-'));
+          options.env = { ...process.env, TEMP: buildTempDir, TMP: buildTempDir };
+        }
+        const res = runPnpm(['build'], options);
+        if (res.error) throw new Error(`Failed to spawn pnpm build: ${res.error.message}`);
+        if (res.status !== 0) {
+          throw new Error(`pnpm build failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+        }
+        return { status: 0 };
+      } finally {
+        if (buildTempDir) {
+          try {
+            fs.rmSync(buildTempDir, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 100,
+            });
+          } catch {}
+        }
       }
-      return { status: 0 };
     });
+
+    recordStep('package-smoke', 'node test/package-smoke.mjs', () => {
+      const res = spawnSync(process.execPath, ['test/package-smoke.mjs'], {
+        cwd: root,
+        encoding: 'utf-8',
+        maxBuffer: DEFAULT_MAX_BUFFER,
+      });
+      if (res.status !== 0)
+        throw new Error(`Package smoke failed: ${res.error?.message ?? res.stdout + res.stderr}`);
+      return JSON.parse(res.stdout);
+    });
+
+    // Step 13: Validate docs and generated plugin contracts
+    const documentationChecks = {
+      'Documentation and version agreement': ['scripts/validate-docs.mjs'],
+      'AGENTS.md hierarchy': ['scripts/validate-agents-docs.mjs'],
+      'Generated command documentation': ['scripts/gen-commands-doc.mjs', '--check'],
+      'Skill and learned-index mirrors': ['scripts/sync-skills.mjs', '--check'],
+      'Generated Hermes policy': ['scripts/gen-hermes-policy.mjs', '--check'],
+    };
+    recordStep(
+      'validate-docs',
+      Object.values(documentationChecks)
+        .map((args) => ['node', ...args].join(' '))
+        .join(' && '),
+      () => {
+        for (const [name, args] of Object.entries(documentationChecks)) {
+          const check = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf-8' });
+          if (check.status !== 0)
+            throw new Error(
+              `${name} failed: ${check.error?.message ?? check.stdout + check.stderr}`,
+            );
+        }
+        return { status: 0, checks: Object.keys(documentationChecks) };
+      },
+    );
 
     // Step 14: Extension artifacts check
     recordStep(
@@ -754,7 +819,7 @@ export function writeLatestReport(reportData, root = repoRoot) {
   return reportPath;
 }
 
-// 15. Main runner entrypoint
+// 16. Main runner entrypoint
 export async function main(root = repoRoot) {
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
@@ -815,6 +880,24 @@ export async function main(root = repoRoot) {
     testCounts = err.testCounts || {};
   }
 
+  let artifactEvidence = null;
+  if (status === 'passed') {
+    try {
+      const { default: packAssets } = await import('../app/native-server/scripts/pack-assets.cjs');
+      const { evidence } = await packAssets.inspectNativePackage(root);
+      const smokeEvidence = steps.find((step) => step.name === 'package-smoke')?.details;
+      for (const [field, expected] of Object.entries(evidence)) {
+        if (smokeEvidence?.[field] !== expected) {
+          throw new Error(`Verified artifacts changed after package smoke: ${field}`);
+        }
+      }
+      artifactEvidence = evidence;
+    } catch (err) {
+      status = 'failed';
+      failureError = err;
+    }
+  }
+
   // End-time concurrency drift detection: verify fingerprint did not mutate
   const endFingerprint = sourceFingerprint(root);
   if (status === 'passed' && endFingerprint !== startFingerprint) {
@@ -832,6 +915,10 @@ export async function main(root = repoRoot) {
   const reportData = {
     status,
     sourceFingerprint: startFingerprint,
+    extensionBuildId: artifactEvidence?.extensionBuildId ?? null,
+    extensionArtifactDigest: artifactEvidence?.extensionArtifactDigest ?? null,
+    extensionProvenanceDigest: artifactEvidence?.extensionProvenanceDigest ?? null,
+    nativePackageDigest: artifactEvidence?.nativePackageDigest ?? null,
     startedAt,
     endedAt,
     durationMs,

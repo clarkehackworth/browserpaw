@@ -4,39 +4,30 @@ import {
   ToolResult,
 } from '../../../../common/tool-handler';
 import { throwIfAborted, waitWithAbort, TaskCancelledError } from '../../../../utils/action-abort';
+import { watchActionNavigation } from '../../../../utils/action-navigation';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, resolveToolName, type CaptureNetworkOptions } from 'chrome-mcp-shared';
+import {
+  TOOL_NAMES,
+  type CaptureNetworkOptions,
+  type PageSettleResult,
+  type RecordedLocator,
+} from 'chrome-mcp-shared';
 import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
 import {
+  COMPENSATING_RELEASE_TIMEOUT_MS,
   raceCdp,
   DialogOpenedError,
   createDialogInterruptResponse,
-  StalePageError,
-  createTargetOccludedResponse,
-  createMousePressGuard,
-  dispatchMousePressRelease,
   isCdpOutcomeUncertainError,
 } from '../../../../utils/race-cdp';
 import { executeInPage } from './in-page-engine';
-import { waitForPageSettle, waitForNetworkQuiescence } from '../../../../utils/action-watchdog';
-import {
-  inPageArmDeliveryProbe,
-  inPageReadDeliveryProbe,
-  computePerceptiveDelta,
-} from './dom-indexer';
-import {
-  screenshotContextManager,
-  scaleCoordinates,
-  scaleVisionFrameCoordinates,
-  type VisionFrameContext,
-} from '../../../../utils/screenshot-context';
-import { screenshotOriginViolation, validateVisionFrame } from '../../../../utils/screenshot-guard';
+import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
+import { screenshotContextManager, scaleCoordinates } from '../../../../utils/screenshot-context';
+import { screenshotOriginViolation } from '../../../../utils/screenshot-guard';
 import {
   SCREENSHOT_CAPTURE_VALIDATION_BOUNDARY,
   validateScreenshotCoordinateBinding,
 } from '../../../../utils/screenshot-validity';
-import { computeHumanizedPoints } from '../../../../utils/mouse-trajectory';
-import type { CdpEventObserver } from '../../../../utils/cdp-session-manager';
 import {
   parseUnifiedCoordinate,
   type PolymorphicCoordinate,
@@ -53,14 +44,101 @@ import {
   ensureSnapshotBaseline,
 } from '../../../../utils/delta-helper';
 import { tabFaviconManager } from './tab-favicon';
-import { startActionNetworkCapture } from '../../../../utils/action-network-capture';
+import { startActionNetworkObservation } from '../../../../utils/passive-network-observation';
 import { projectFramePoint } from '../../../../utils/frame-coordinates';
-import { withActionReceipt, attachActionReceipt } from '../../../../utils/action-receipt';
+import { attachActionReceipt } from '../../../../utils/action-receipt';
 import { assertObservedTarget } from '../../../../utils/observed-target-guard';
 import {
   createInteractionErrorResponse,
   makeInteractionOutcome,
 } from '../../../../utils/interaction-outcome';
+import { scrubUrl } from '@/utils/url-sanitizer';
+import {
+  READINESS_ABSOLUTE_MAX_MS,
+  isTabBackground,
+  waitForReadiness,
+} from '@/utils/action-readiness';
+
+import { dispatchIndexedDrag, type IndexedDragOutcome } from './interact-drag';
+import { computeModifierMask, dispatchMouseMovement, recordMousePosition } from './interact-mouse';
+import {
+  createPointerTargetVerifier,
+  type NativeChoiceExpectation,
+  PointerTargetError,
+  resolveDragEndPoint,
+  unverifiedNativeChoice,
+  verifyNativeChoiceCommitment,
+} from './interact-pointer';
+import { blockedError, normalizeInteractionFailure, pointerFailure } from './interact-result';
+import {
+  captureRecordedLocator,
+  dispatchActionPress,
+  hasTrustedActionClick,
+  runBrowserAction,
+  sampleActionSignature,
+  settleBrowserAction,
+} from './action-pipeline';
+
+const SHORT_HANDOVER_WINDOW_MS = 120;
+const FULL_HANDOVER_WINDOW_MS = 800;
+
+/**
+ * Background-safe DOM settle for a completed interaction. Replaces the
+ * rAF-dependent `waitForPageSettle` for the post-click settle path so a
+ * backgrounded tab never freezes. Returns a `PageSettleResult`-shaped object so
+ * the response JSON (`settle`) stays byte-compatible with existing callers.
+ */
+export async function computeReadinessSettle(
+  tabId: number,
+  options: { timeoutMs?: number; isBackground: boolean },
+): Promise<PageSettleResult> {
+  try {
+    const outcome = await waitForReadiness(tabId, {
+      tier: 'stable',
+      timeoutMs: Math.min(options.timeoutMs ?? 1500, READINESS_ABSOLUTE_MAX_MS),
+      isBackground: options.isBackground,
+      skipNetworkCheck: true,
+    });
+    return {
+      settled: outcome.ready,
+      durationMs: outcome.durationMs,
+      mutationsObserved: outcome.mutations ?? 0,
+      networkCheckSkipped: true,
+      ...(outcome.skipped ? { unknown: true } : {}),
+    } as PageSettleResult;
+  } catch (err) {
+    if (err instanceof DialogOpenedError) throw err;
+    return {
+      settled: false,
+      durationMs: 0,
+      mutationsObserved: 0,
+      networkCheckSkipped: true,
+      unknown: true,
+    } as PageSettleResult;
+  }
+}
+
+/**
+ * Links, explicit new-window targets, submit controls and inline navigation
+ * handlers can open a child tab after the click. Everything else only needs a
+ * short confirmation window; navigationWatch extends it if navigation starts.
+ */
+function isNavigationProneTarget(coord: any): boolean {
+  if (!coord || coord.success === false) return true;
+  const tag = String(coord.tagName || '').toLowerCase();
+  const role = String(coord.role || '').toLowerCase();
+  const attrs = coord.attributes || {};
+  if (attrs.target === '_blank' || attrs.formtarget === '_blank') return true;
+  if (role === 'link') return true;
+  if ((tag === 'a' || tag === 'area') && attrs.href !== undefined) return true;
+  if (tag === 'input' && (coord.inputType === 'submit' || coord.inputType === 'image')) {
+    return true;
+  }
+  if (tag === 'button' && String(attrs.type || '').toLowerCase() === 'submit') return true;
+  if (attrs.formaction !== undefined) return true;
+  const inlineHandler = `${attrs.onclick || ''} ${attrs.onmousedown || ''} ${attrs.onmouseup || ''}`;
+  return /window\.open|location\.(?:href|assign|replace)|\.submit\s*\(/i.test(inlineHandler);
+}
 
 export interface InteractIndexParams {
   expectedGuard?: unknown[];
@@ -70,9 +148,6 @@ export interface InteractIndexParams {
   coordinateSpace?: 'viewport' | 'screenshot';
   /** Ordinary screenshot identity from chrome_screenshot. Screenshot-space coordinates must name it. */
   captureId?: string;
-  /** Internal: Bind action execution to a specific immutable TypeSafe vision frame.
-   * If the page or frame has drifted or been superseded, execution fails closed before dispatch. */
-  expectedScreenshotId?: string;
   /** Internal: Epoch ms deadline before which the physical click press must be dispatched.
    * If Date.now() >= expectedDeadlineAt at entry or right before mousePressed, execution fails closed. */
   expectedDeadlineAt?: number;
@@ -110,158 +185,7 @@ export interface InteractIndexParams {
   captureNetwork?: CaptureNetworkOptions;
 }
 
-/**
- * Track last known cursor position per tab for smooth humanized trajectories
- */
-const lastMousePosMap = new Map<number, { x: number; y: number }>();
-
-// Register tab removal listener to prevent memory leak
-if (typeof chrome !== 'undefined' && chrome?.tabs?.onRemoved?.addListener) {
-  try {
-    chrome.tabs.onRemoved.addListener((closedTabId: number) => {
-      lastMousePosMap.delete(closedTabId);
-    });
-  } catch {}
-}
-
-export { computeHumanizedPoints };
-
-/**
- * Resolve an indexed drag endpoint in the current top-level viewport.
- */
-async function resolveDragEndPoint(
-  tabId: number,
-  end: InteractIndexParams['end'],
-  frameId?: number,
-): Promise<{ x: number; y: number } | null> {
-  if (!end) return null;
-  if (typeof end.index === 'number' && end.index > 0) {
-    const lookupTarget = frameId === undefined ? { tabId } : { tabId, frameIds: [frameId] };
-    let coordResult: any = (
-      await executeInPage(lookupTarget, 'inPageGetElementCoordinates', [end.index])
-    )?.[0]?.result;
-    let endFrameId: number | undefined = frameId;
-    if (!coordResult?.success && frameId === undefined) {
-      const frameResults = await executeInPage(
-        { tabId, allFrames: true },
-        'inPageGetElementCoordinates',
-        [end.index],
-      );
-      const match = frameResults.find((r) => r.result?.success);
-      if (match?.result) {
-        coordResult = match.result;
-        endFrameId = match.frameId;
-      }
-    }
-    if (
-      coordResult?.success &&
-      typeof coordResult.x === 'number' &&
-      typeof coordResult.y === 'number'
-    ) {
-      let endX = coordResult.x;
-      let endY = coordResult.y;
-      if (endFrameId && endFrameId !== 0 && !coordResult.isFrameCompensated) {
-        ({ x: endX, y: endY } = await projectFramePoint(tabId, endFrameId, {
-          x: endX - (coordResult.frameOffsetX || 0),
-          y: endY - (coordResult.frameOffsetY || 0),
-        }));
-      }
-      return { x: endX, y: endY };
-    }
-    return null;
-  }
-
-  return null;
-}
-
-/**
- * Dispatch mouse movement to target coordinates.
- * When humanize is true, interpolates 3-5 steps along a cubic ease-out curve with micro-jitter.
- */
-async function dispatchMouseMovement(
-  tabId: number,
-  targetX: number,
-  targetY: number,
-  modifierMask: number,
-  humanize = false,
-): Promise<void> {
-  if (!humanize) {
-    // Dispatch 5 intermediate approach steps tightly within 35px radius (strictly <= 48px check radius)
-    // with 25ms frame-pacing to prevent Chromium input coalescing from collapsing events (guarantees >= 3 distinct pointermoves)
-    const deltas = [
-      { dx: -28, dy: -14 },
-      { dx: -18, dy: -9 },
-      { dx: -10, dy: -5 },
-      { dx: -4, dy: -2 },
-      { dx: 0, dy: 0 },
-    ];
-    for (const d of deltas) {
-      await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: Math.round(targetX + d.dx),
-        y: Math.round(targetY + d.dy),
-        modifiers: modifierMask,
-      });
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    lastMousePosMap.set(tabId, { x: targetX, y: targetY });
-    return;
-  }
-
-  const startPos = lastMousePosMap.get(tabId) || {
-    x: Math.max(0, targetX - (15 + Math.floor(Math.random() * 20))),
-    y: Math.max(0, targetY - (10 + Math.floor(Math.random() * 15))),
-  };
-
-  const steps = 3 + Math.floor(Math.random() * 3); // 3-5 steps
-  const points = computeHumanizedPoints(startPos.x, startPos.y, targetX, targetY, steps);
-  for (let i = 0; i < points.length; i++) {
-    const pt = points[i];
-    await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: pt.x,
-      y: pt.y,
-      modifiers: modifierMask,
-    });
-    await new Promise((r) => setTimeout(r, 12 + Math.floor(Math.random() * 15)));
-  }
-
-  // Micro-approach steps within target's direct neighborhood (< 25px radius) to guarantee realistic pointer tracking (avoids NO_POINTER_PATH)
-  const localDeltas = [
-    { dx: -20, dy: -12 },
-    { dx: -10, dy: -6 },
-    { dx: -3, dy: -2 },
-    { dx: 0, dy: 0 },
-  ];
-  for (const d of localDeltas) {
-    await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: Math.round(targetX + d.dx),
-      y: Math.round(targetY + d.dy),
-      modifiers: modifierMask,
-    });
-    await new Promise((r) => setTimeout(r, 15));
-  }
-
-  lastMousePosMap.set(tabId, { x: targetX, y: targetY });
-}
-
-/**
- * Convert modifiers array to Chrome DevTools Protocol Input.dispatchMouseEvent modifiers bitmask:
- * Alt = 1, Control/Ctrl = 2, Meta/Command = 4, Shift = 8
- */
-function computeModifierMask(modifiers?: string[]): number {
-  if (!modifiers || !Array.isArray(modifiers)) return 0;
-  let mask = 0;
-  for (const mod of modifiers) {
-    const m = String(mod).toLowerCase().trim();
-    if (m === 'alt') mask |= 1;
-    else if (m === 'ctrl' || m === 'control') mask |= 2;
-    else if (m === 'meta' || m === 'cmd' || m === 'command') mask |= 4;
-    else if (m === 'shift') mask |= 8;
-  }
-  return mask;
-}
+export { computeHumanizedPoints } from '../../../../utils/mouse-trajectory';
 
 export class InteractIndexTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.INTERACT_INDEX;
@@ -281,80 +205,6 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         !isNaN((args.coordinate as any).y)) ||
       (args?.coordinate && parseUnifiedCoordinate(args.coordinate)),
     );
-    const blockedError = (message: string, reason = 'invalid_arguments') =>
-      createInteractionErrorResponse(
-        message,
-        makeInteractionOutcome('not_dispatched', 'not_requested', reason, 0),
-        { status: 'blocked', requestDispatched: false },
-      );
-    const normalizeInteractionFailure = (result: ToolResult): ToolResult => {
-      if (!result.isError) return result;
-      const first = result.content?.[0];
-      if (first?.type !== 'text' || typeof first.text !== 'string') return result;
-      let payload: any;
-      try {
-        payload = JSON.parse(first.text);
-      } catch {
-        const executionStatus = actionDispatched ? 'unknown' : 'not_dispatched';
-        const unknown = executionStatus === 'unknown';
-        return {
-          ...result,
-          content: [
-            {
-              ...first,
-              text: JSON.stringify({
-                success: false,
-                status: unknown ? 'unknown' : 'blocked',
-                requestDispatched: unknown,
-                retry: !unknown,
-                error: first.text,
-                interaction: makeInteractionOutcome(
-                  executionStatus,
-                  'not_requested',
-                  first.text,
-                  unknown ? 1 : 0,
-                ),
-              }),
-            },
-            ...result.content.slice(1),
-          ],
-        };
-      }
-      if (!payload || typeof payload !== 'object' || payload.interaction) return result;
-      const explicitlyNotDispatched =
-        payload.requestDispatched === false || payload.dispatched === false;
-      const executionStatus =
-        explicitlyNotDispatched || !actionDispatched ? 'not_dispatched' : 'unknown';
-      const unknown = executionStatus === 'unknown';
-      return {
-        ...result,
-        content: [
-          {
-            ...first,
-            text: JSON.stringify({
-              ...payload,
-              status: payload.status ?? (unknown ? 'unknown' : 'blocked'),
-              requestDispatched: payload.requestDispatched ?? unknown,
-              retry: payload.retry ?? !unknown,
-              interaction: makeInteractionOutcome(
-                executionStatus,
-                'not_requested',
-                typeof payload.error === 'string' ? payload.error : undefined,
-                unknown ? 1 : 0,
-              ),
-            }),
-          },
-          ...result.content.slice(1),
-        ],
-      };
-    };
-
-    if (args.captureId && args.expectedScreenshotId) {
-      return blockedError(
-        'captureId and expectedScreenshotId are distinct screenshot identities and cannot be combined. Use captureId for ordinary screenshot coordinates or expectedScreenshotId for a Jev vision-frame click.',
-        'conflicting_capture_identity',
-      );
-    }
     if (args.captureId && !hasCoord && !hasPoints && !hasPath) {
       return blockedError(
         'captureId only supports screenshot coordinate actions (coordinate, points, or drag path); index/selector-only actions do not use screenshot coordinates.',
@@ -370,7 +220,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
     }
     if (!hasIndex && !hasCoord && !hasPoints && !hasPath) {
       return blockedError(
-        `Either index (positive 1-based integer) or coordinate ({ x: number, y: number }) must be provided for ${resolveToolName('interact_index')}`,
+        `Either index (positive 1-based integer) or coordinate ({ x: number, y: number }) must be provided for browserpaw click`,
         'missing_target',
       );
     }
@@ -381,48 +231,6 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         `Unsupported action "${action}". Allowed actions: ${validActions.join(', ')}`,
         'unsupported_action',
       );
-    }
-
-    if (args.expectedScreenshotId) {
-      if (action !== 'click') {
-        return blockedError(
-          `expectedScreenshotId only supports action="click", received "${action}"`,
-          'invalid_screenshot_action',
-        );
-      }
-      if (
-        args.index !== undefined ||
-        (args as any).selector !== undefined ||
-        (args as any).ref !== undefined ||
-        args.path !== undefined ||
-        args.points !== undefined
-      ) {
-        return blockedError(
-          'expectedScreenshotId only supports direct coordinate click (index/selector/ref/path/points are rejected)',
-          'invalid_screenshot_target',
-        );
-      }
-      if (!args.coordinate) {
-        return blockedError(
-          'expectedScreenshotId requires coordinate',
-          'missing_screenshot_coordinate',
-        );
-      }
-      if (
-        typeof args.expectedDeadlineAt !== 'number' ||
-        !Number.isFinite(args.expectedDeadlineAt)
-      ) {
-        return blockedError(
-          'expectedDeadlineAt must be a finite number when expectedScreenshotId is provided',
-          'invalid_screenshot_deadline',
-        );
-      }
-      if (Date.now() >= args.expectedDeadlineAt) {
-        return blockedError(
-          `Interaction deadline expired before execution (now=${Date.now()}, deadline=${args.expectedDeadlineAt})`,
-          'deadline_expired',
-        );
-      }
     }
 
     try {
@@ -439,10 +247,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       });
       const tabId = tab.id;
       if (!tabId) {
-        return blockedError(
-          `No active tab found for ${resolveToolName('interact_index')}`,
-          'no_active_tab',
-        );
+        return blockedError(`No active tab found for browserpaw click`, 'no_active_tab');
       }
       if (args.frameId !== undefined && (!Number.isSafeInteger(args.frameId) || args.frameId < 0)) {
         return blockedError('frameId must be a non-negative safe integer', 'invalid_frame_id');
@@ -452,27 +257,37 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       // exit path: rejected visual clicks return before waitForHandover() runs.
       let handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null =
         null;
+      let navigationWatch: ReturnType<typeof watchActionNavigation> | undefined;
+      let netCapture: ReturnType<typeof startActionNetworkObservation> | undefined;
       const cancelHandoverTracker = () => {
         handoverTracker?.cancel();
         handoverTracker = null;
       };
 
-      const runAction = async (): Promise<ToolResult> => {
+      const runAction = async (
+        receipt: import('@/utils/action-receipt').ActionReceiptHandle,
+      ): Promise<ToolResult> => {
+        let dispatchedAt: number | null = null;
+        const markDispatched = () => {
+          actionDispatched = true;
+          if (dispatchedAt === null) dispatchedAt = Date.now();
+          receipt.markDispatched(dispatchedAt);
+        };
         throwIfAborted(signal, 'before interact_index action');
+        const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+        if (existingDialog) {
+          return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+        }
         const previousUrl = tab.url || '';
         tabFaviconManager.markTabActive(tabId);
 
-        const isScreenshotSpace =
-          args.coordinateSpace === 'screenshot' ||
-          Boolean(args.captureId) ||
-          Boolean(args.expectedScreenshotId);
+        const isScreenshotSpace = args.coordinateSpace === 'screenshot' || Boolean(args.captureId);
         let captureBindingValidated = false;
         const validateCaptureBinding = async (): Promise<string | undefined> => {
           const binding = await validateScreenshotCoordinateBinding({
             tabId,
             captureId: args.captureId,
             coordinateSpace: args.coordinateSpace,
-            visionFrameId: args.expectedScreenshotId,
           });
           if (binding.error) return binding.error;
           captureBindingValidated = Boolean(binding.captureId);
@@ -486,11 +301,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         const initialBindingError = await validateCaptureBinding();
         if (initialBindingError) return createErrorResponse(initialBindingError);
 
-        const preSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-          .then((r) => r?.[0]?.result)
-          .catch(() => null);
-
-        await ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false);
+        const [preSignature] = await Promise.all([
+          sampleActionSignature(tabId, { readOnly: true }),
+          ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false),
+        ]);
 
         // D3 (TESTING-NOTES #19): when no explicit tabId/session bound the
         // target, resolveAffinityTab fell through to the user's ACTIVE tab -
@@ -502,50 +316,9 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           ? undefined
           : `input routed to active tab (tabId=${tabId}); pass explicit tabId to target another tab`;
 
-        let visionFrame: VisionFrameContext | undefined;
-        if (args.expectedScreenshotId) {
-          const scrollRes = await executeInPage({ tabId }, 'inPageGetScrollState', []).catch(
-            () => null,
-          );
-          const scrollState = scrollRes?.[0]?.result;
-          const currentDocId = scrollRes?.[0]?.documentId || scrollState?.documentId;
-          const currentUrl = scrollState?.documentURL || tab.url || '';
-
-          const currentPerceptiveSignature = await executeInPage(
-            { tabId },
-            'inPageDetectPerceptiveSignature',
-            [],
-          )
-            .then((r) => r?.[0]?.result)
-            .catch(() => null);
-
-          const validation = validateVisionFrame({
-            expectedScreenshotId: args.expectedScreenshotId,
-            currentTabId: tabId,
-            currentUrl,
-            currentDocumentId: currentDocId,
-            currentScroll: scrollState
-              ? { scrollX: scrollState.scrollX, scrollY: scrollState.scrollY }
-              : undefined,
-            currentViewport: scrollState
-              ? {
-                  viewportWidth: scrollState.viewportWidth,
-                  viewportHeight: scrollState.viewportHeight,
-                }
-              : undefined,
-            currentPerceptiveSignature,
-          });
-
-          if (!validation.valid || !validation.frame) {
-            return createErrorResponse(
-              validation.error || 'Vision frame validation failed: frame is stale or invalid',
-            );
-          }
-          visionFrame = validation.frame;
-        }
-
         let screenshotCtx: any;
-        if (isScreenshotSpace && !visionFrame) {
+        if (isScreenshotSpace) {
+          await screenshotContextManager.ensureHydrated();
           screenshotCtx = screenshotContextManager.getContext(tabId);
           if (!screenshotCtx) {
             return createErrorResponse(
@@ -565,21 +338,6 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           c: any,
         ): { x: number; y: number; isDocumentSpace?: boolean } | null => {
           if (!c) return null;
-          if (visionFrame) {
-            const rawParsed = parseUnifiedCoordinate(c, {
-              viewportWidth: visionFrame.width,
-              viewportHeight: visionFrame.height,
-              originX: 0,
-              originY: 0,
-            });
-            if (!rawParsed) return null;
-            const scaled = scaleVisionFrameCoordinates(rawParsed.x, rawParsed.y, visionFrame);
-            if ('error' in scaled) {
-              lastCoordinateError = scaled.error;
-              return null;
-            }
-            return { x: scaled.x, y: scaled.y };
-          }
           if (isScreenshotSpace && screenshotCtx) {
             const rawParsed = parseUnifiedCoordinate(c, {
               viewportWidth: screenshotCtx.screenshotWidth,
@@ -620,9 +378,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             viewportHeight: 800,
           };
 
-          const ctx = isScreenshotSpace
-            ? (visionFrame ?? screenshotContextManager.getContext(tabId))
-            : undefined;
+          const ctx = isScreenshotSpace ? screenshotContextManager.getContext(tabId) : undefined;
           const isDoc = Boolean(coord.isDocumentSpace || ctx?.captureMode === 'fullpage');
 
           const baseScrollX = ctx?.scrollX ?? scrollState.scrollX;
@@ -719,8 +475,11 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               for (const pt of scaledPoints) {
                 throwIfAborted(signal, 'before sequence click press');
                 await assertCaptureBinding();
-                await dispatchMousePressRelease(
-                  (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
+                await dispatchActionPress(
+                  (params) => {
+                    actionDispatched = true;
+                    return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
+                  },
                   {
                     type: 'mousePressed',
                     x: pt.x,
@@ -729,20 +488,51 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                     buttons: 1,
                     clickCount: 1,
                   },
+                  async () => {
+                    dispatched++;
+                  },
+                  (params) =>
+                    raceCdp(
+                      tabId,
+                      'Input.dispatchMouseEvent',
+                      params,
+                      COMPENSATING_RELEASE_TIMEOUT_MS,
+                    ),
                 );
-                dispatched++;
                 if (dispatched < scaledPoints.length) {
                   await new Promise((r) => setTimeout(r, interval));
                 }
               }
             });
-            lastMousePosMap.set(tabId, { x: scaledPoints.at(-1)!.x, y: scaledPoints.at(-1)!.y });
+            recordMousePosition(tabId, { x: scaledPoints.at(-1)!.x, y: scaledPoints.at(-1)!.y });
           } catch (burstErr) {
-            if (burstErr instanceof DialogOpenedError) {
+            const failureMessage = `click_sequence failed after ${dispatched} points: ${
+              burstErr instanceof Error ? burstErr.message : String(burstErr)
+            }`;
+            if (burstErr instanceof DialogOpenedError && !actionDispatched) {
               return createDialogInterruptResponse(burstErr);
             }
-            return createErrorResponse(
-              `click_sequence failed after ${dispatched} points: ${burstErr instanceof Error ? burstErr.message : String(burstErr)}`,
+            return createInteractionErrorResponse(
+              failureMessage,
+              makeInteractionOutcome(
+                actionDispatched ? 'unknown' : 'not_dispatched',
+                'not_requested',
+                failureMessage,
+                dispatched,
+              ),
+              {
+                status: actionDispatched ? 'unknown' : 'blocked',
+                requestDispatched: actionDispatched,
+                retry: !actionDispatched,
+                action: 'click_sequence',
+                pointsDispatched: dispatched,
+                ...(burstErr instanceof DialogOpenedError
+                  ? {
+                      requiresDialogAction: true,
+                      dialog: burstErr.dialog,
+                    }
+                  : {}),
+              },
             );
           } finally {
             if (shouldLockScroll) {
@@ -800,6 +590,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let tagName: string | undefined;
         let text: string | undefined;
         let targetFrameId: number | undefined;
+        let recordedLocator: RecordedLocator | undefined;
         let coordResult: any = undefined;
         let isFallback = false;
         let isSelectOptionInteracted = false;
@@ -807,6 +598,9 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let coordWarning: string | undefined = undefined;
         let dragStartProjection: { x: number; y: number; isDocumentSpace?: boolean } | undefined;
         let dragPoints: Array<{ x: number; y: number }> | undefined;
+        const choiceVerification: {
+          target?: { expected: NativeChoiceExpectation; documentId?: string };
+        } = {};
 
         if (hasPath || (hasCoord && !hasIndex)) {
           const projected = projectCoord(hasPath ? args.path![0] : args.coordinate!);
@@ -927,7 +721,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               return createErrorResponse(
                 (coordResult?.error ||
                   `Element with index [${args.index}] not found in active DOM index map`) +
-                  `. Hint: Element may reside inside a dynamic or closed ShadowRoot. Try calling ${resolveToolName('javascript')} to inspect or dispatch, or re-scan with ${resolveToolName('read_dom')}.`,
+                  `. Hint: Element may reside inside a dynamic or closed ShadowRoot. Try calling browserpaw eval to inspect or dispatch, or re-scan with browserpaw observe.`,
               );
             }
           } else {
@@ -944,6 +738,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             if (coordResult.isSelectOption && (action === 'click' || !action)) {
               await assertObservedTarget(tabId, args.index, targetFrameId, args.expectedGuard);
               throwIfAborted(signal, 'before observed option selection');
+              navigationWatch ??= watchActionNavigation(tabId);
+              netCapture ??= startActionNetworkObservation(tabId, args, signal);
               const selectRes = (
                 await executeInPage(
                   targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
@@ -963,12 +759,74 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           return createErrorResponse(`Failed to resolve valid pixel coordinates for interaction`);
         }
 
-        const localPoint = {
+        let localPoint = {
           x: x - (coordResult?.frameOffsetX || 0),
           y: y - (coordResult?.frameOffsetY || 0),
         };
-        if (targetFrameId && !isFallback && !coordResult?.isFrameCompensated) {
-          ({ x, y } = await projectFramePoint(tabId, targetFrameId, localPoint));
+        const indexedPress =
+          hasIndex &&
+          !isFallback &&
+          !isSelectOptionInteracted &&
+          action !== 'hover' &&
+          action !== 'drag';
+        const targetScope =
+          targetFrameId !== undefined && targetFrameId !== 0 && !isFallback
+            ? { tabId, frameIds: [targetFrameId] }
+            : { tabId };
+
+        const readVerifiedPoint = createPointerTargetVerifier(targetScope, action, args.index);
+
+        const coordinatePress =
+          hasCoord &&
+          !indexedPress &&
+          !isSelectOptionInteracted &&
+          action !== 'hover' &&
+          action !== 'drag' &&
+          (!hasIndex || isFallback);
+        let coordinatePointToken: string | undefined;
+        if (indexedPress) {
+          try {
+            const verified = await readVerifiedPoint();
+            if (
+              context?.recordLocator &&
+              action === 'click' &&
+              (args.button === undefined || args.button === 'left') &&
+              !hasCoord &&
+              !isScreenshotSpace &&
+              args.index !== undefined
+            ) {
+              recordedLocator = await captureRecordedLocator(
+                tabId,
+                args.index,
+                verified.frameId,
+                verified.documentId,
+              );
+            }
+            localPoint = { x: verified.x, y: verified.y };
+            ({ x, y } = targetFrameId
+              ? await projectFramePoint(tabId, targetFrameId, localPoint)
+              : localPoint);
+          } catch (error) {
+            if (error instanceof PointerTargetError) return pointerFailure(error, actionDispatched);
+            throw error;
+          }
+        } else {
+          if (coordinatePress) {
+            try {
+              const verified = await readVerifiedPoint(localPoint);
+              localPoint = { x: verified.x, y: verified.y };
+              coordinatePointToken = verified.pointToken;
+              x = localPoint.x;
+              y = localPoint.y;
+            } catch (error) {
+              if (error instanceof PointerTargetError)
+                return pointerFailure(error, actionDispatched);
+              throw error;
+            }
+          }
+          if (targetFrameId && !isFallback && !coordResult?.isFrameCompensated) {
+            ({ x, y } = await projectFramePoint(tabId, targetFrameId, localPoint));
+          }
         }
 
         if (action === 'drag') {
@@ -1110,11 +968,6 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           }
         }
 
-        const targetScope =
-          targetFrameId !== undefined && targetFrameId !== 0 && !isFallback
-            ? { tabId, frameIds: [targetFrameId] }
-            : { tabId };
-
         // Animate virtual agent cursor to target position before physical interaction
         const actName = String(action);
         const actNote =
@@ -1127,296 +980,122 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             inputType: coordResult?.inputType,
             attributes: coordResult?.attributes,
           });
-        await animateAgentCursor(tabId, x, y, {
+        const cursorArrival = animateAgentCursor(tabId, x, y, {
           waitForArrival: true,
           timeoutMs: 350,
           actionNote: actNote,
         });
 
         // Start inline network capture if requested
-        const netCapture = startActionNetworkCapture(tabId, args.captureNetwork);
-
-        // Shadow DOM penetrating interception check (self-healing feedback)
-        let maskPierced: { description: string; reason: string } | undefined;
-        if (args.index !== undefined && !isFallback && action === 'click') {
-          try {
-            const interceptRes = (
-              await executeInPage(targetScope, 'inPageCheckInterception', [
-                args.index,
-                localPoint.x,
-                localPoint.y,
-              ])
-            )?.[0]?.result;
-            if (interceptRes?.intercepted && interceptRes?.description) {
-              if (interceptRes.canPierce && args.pierceOverlay !== false) {
-                maskPierced = {
-                  description: interceptRes.description,
-                  reason: interceptRes.pierceReason || 'transient_mask',
-                };
-              } else {
-                netCapture.dispose();
-                return createTargetOccludedResponse(
-                  new StalePageError(
-                    `Element [${args.index}] click intercepted by ${interceptRes.description}. Please dismiss or interact with the overlay/dialog first. Hint: If this is an open modal, interact with its buttons to dismiss. If it is a captcha or human verification, call ${resolveToolName('request_human_intervention')}.`,
-                  ),
-                );
-              }
-            }
-          } catch {
-            // Non-blocking on inspection failure
-          }
-        }
+        netCapture ??= startActionNetworkObservation(tabId, args, signal);
 
         const modifierMask = computeModifierMask(args.modifiers);
         const clickButton = args.button ?? 'left';
         const clickButtons = clickButton === 'right' ? 2 : clickButton === 'middle' ? 4 : 1;
         usedNativeCDP = false;
-        let dragOutcome: any = undefined;
+        let dragOutcome: IndexedDragOutcome | undefined;
         if (action === 'drag') {
-          dragOutcome = { dragIntercepted: false, dndDispatched: false };
-          const endPoint = dragPoints![dragPoints!.length - 1];
-          await cdpSessionManager.withSession(tabId, 'interact-index-drag', async () => {
-            await assertCaptureBinding();
-            const enableDnd = args.dnd !== false;
-            const dragSteps = Math.max(2, Math.min(120, args.steps ?? 48));
-            const holdMs = Math.max(0, Math.min(1000, args.holdMs ?? 80));
-            if (enableDnd) {
-              await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
-                enabled: true,
-              });
-            }
-            let dragData: any = null;
-            const observer: CdpEventObserver = (tid, method, params) => {
-              if (tid === tabId && method === 'Input.dragIntercepted') {
-                dragData = (params as any)?.data ?? null;
-              }
-            };
-            cdpSessionManager.addCdpEventObserver(observer);
-            // A failed drag must never leave the left button down on the page.
-            const dragMouseGuard = createMousePressGuard(
-              (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
-              {
-                type: 'mouseReleased',
-                x: endPoint.x,
-                y: endPoint.y,
-                button: 'left',
-                buttons: 0,
-                clickCount: 1,
-                modifiers: modifierMask,
-              },
-            );
-            try {
-              const startX = x;
-              const startY = y;
-
-              await dispatchMouseMovement(tabId, startX, startY, modifierMask, false);
-              const dragPrePress = Math.max(
-                0,
-                Math.min(300, (args as any).prePressDelayMs ?? (args.humanize === true ? 80 : 0)),
-              );
-              if (dragPrePress > 0) {
-                await new Promise((r) => setTimeout(r, dragPrePress));
-              }
-
-              throwIfAborted(signal, 'before drag mousePressed');
-              await dragMouseGuard.press({
-                type: 'mousePressed',
-                x: startX,
-                y: startY,
-                button: 'left',
-                buttons: 1,
-                clickCount: 1,
-                modifiers: modifierMask,
-              });
-              if (holdMs > 0) {
-                await waitWithAbort(holdMs, signal, 'during drag hold');
-              }
-
-              // Concurrently animate virtual cursor to drag destination during physical drag
-              const dragCursorArrivalPromise = animateAgentCursor(tabId, endPoint.x, endPoint.y, {
-                immediate: false,
-                waitForArrival: true,
-                timeoutMs: 350,
-                actionNote: actNote,
-              });
-
-              if (hasPath) {
-                for (let pi = 1; pi < dragPoints!.length && !dragData; pi++) {
-                  throwIfAborted(signal, 'during drag step');
-                  const pt = dragPoints![pi];
-                  await raceCdp(tabId, 'Input.dispatchMouseEvent', {
-                    type: 'mouseMoved',
-                    x: Math.round(pt.x),
-                    y: Math.round(pt.y),
-                    button: 'left',
-                    buttons: 1,
-                    modifiers: modifierMask,
-                  }).catch((err) => {
-                    if (dragData && isCdpOutcomeUncertainError(err)) return;
-                    throw err;
-                  });
-                  await new Promise((r) => setTimeout(r, 16));
-                }
-              } else {
-                // D2 fix (TESTING-NOTES #43): after dragIntercepted fires, Chrome
-                // stops acking Input.dispatchMouseEvent entirely - the old loop
-                // kept blind-sending mouseMoved and hung 30s+. Bail out of the
-                // move loop the moment interception is observed; dispatchDragEvent
-                // below completes the HTML5 drag without any further input acks.
-                let dragIntercepted = false;
-                for (let i = 1; i <= dragSteps && !dragIntercepted; i++) {
-                  throwIfAborted(signal, 'during drag step');
-                  const curX = Math.round(startX + (endPoint.x - startX) * (i / dragSteps));
-                  const curY = Math.round(startY + (endPoint.y - startY) * (i / dragSteps));
-                  await raceCdp(tabId, 'Input.dispatchMouseEvent', {
-                    type: 'mouseMoved',
-                    x: curX,
-                    y: curY,
-                    button: 'left',
-                    buttons: 1,
-                    modifiers: modifierMask,
-                  }).catch((err) => {
-                    if (isCdpOutcomeUncertainError(err)) {
-                      dragIntercepted = true;
-                      return undefined;
-                    }
-                    throw err;
-                  });
-                  if (!dragIntercepted) {
-                    dragIntercepted = Boolean(dragData);
-                  }
-                  await new Promise((r) => setTimeout(r, 12));
-                }
-              }
-              if (enableDnd) {
-                const deadline = Date.now() + 300;
-                while (!dragData && Date.now() < deadline) {
-                  await new Promise((r) => setTimeout(r, 25));
-                }
-              }
-              if (dragData) {
-                await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
-                  type: 'dragEnter',
-                  x: endPoint.x,
-                  y: endPoint.y,
-                  data: dragData,
-                  modifiers: modifierMask,
-                });
-                await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
-                  type: 'dragOver',
-                  x: endPoint.x,
-                  y: endPoint.y,
-                  data: dragData,
-                  modifiers: modifierMask,
-                });
-                await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
-                  type: 'drop',
-                  x: endPoint.x,
-                  y: endPoint.y,
-                  data: dragData,
-                  modifiers: modifierMask,
-                });
-                dragOutcome.dndDispatched = true;
-              }
-              // Wait for concurrent visual cursor drag arrival before releasing
-              await dragCursorArrivalPromise;
-              dragOutcome.dragIntercepted = Boolean(dragData);
-              dragOutcome.dragSteps = hasPath ? dragPoints!.length - 1 : dragSteps;
-              // CDP-synthetic pointer drags: deliver one final pointermove to
-              // the element under the press point, because hit-tested moves
-              // stop reaching narrow targets (resize handles, sliders) once
-              // the cursor outruns them. HTML5 drags skip this: they consume
-              // dragIntercepted data instead of pointermove.
-              if (!dragData && !hasPath) {
-                try {
-                  const pmResult = (
-                    await executeInPage({ tabId }, 'inPagePointerDragMove', [
-                      x,
-                      y,
-                      endPoint.x,
-                      endPoint.y,
-                    ])
-                  )?.[0]?.result;
-                  dragOutcome.pointerMove = pmResult ?? null;
-                } catch (pmErr) {
-                  dragOutcome.pointerMove = {
-                    error: String(pmErr instanceof Error ? pmErr.message : pmErr),
-                  };
-                }
-              }
-              await dragMouseGuard.release({
-                type: 'mouseReleased',
-                x: endPoint.x,
-                y: endPoint.y,
-                button: 'left',
-                buttons: 0,
-                clickCount: 1,
-                modifiers: modifierMask,
-              });
-              lastMousePosMap.set(tabId, { x: endPoint.x, y: endPoint.y });
-            } finally {
-              cdpSessionManager.removeCdpEventObserver(observer);
-              await dragMouseGuard.compensate();
-              if (enableDnd) {
-                try {
-                  await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
-                    enabled: false,
-                  });
-                } catch {}
-              }
-            }
+          await cursorArrival;
+          dragOutcome = await dispatchIndexedDrag({
+            tabId,
+            start: { x, y },
+            dragPoints: dragPoints!,
+            hasPath,
+            options: args,
+            assertCaptureBinding,
+            modifierMask,
+            actNote,
+            signal,
           });
           usedNativeCDP = true;
+          markDispatched();
         } else if (isSelectOptionInteracted) {
+          await cursorArrival;
           // Task B4: Direct in-page select option interaction complete, skip CDP mouse dispatch
+          markDispatched();
         } else {
           // Primary path: Native CDP Mouse Event Dispatch (isTrusted=true)
           try {
-            // Phase M1: 1ms Instantaneous Occlusion Circuit Breaker
-            if (args.index !== undefined && !isFallback && action !== 'hover') {
-              const occResult = (
-                await executeInPage(targetScope, 'inPageCheckOcclusion', [
-                  { node: args.index, kind: action },
-                ])
-              )?.[0];
-
-              if (occResult && !occResult.result) {
-                throw new StalePageError(
-                  `Element [${args.index}] is occluded by an overlay, out of viewport, or detached from DOM.`,
-                );
-              }
-              const occRes = occResult?.result;
-              if (occRes && typeof occRes.x === 'number' && typeof occRes.y === 'number') {
-                let targetX = occRes.x;
-                let targetY = occRes.y;
-                if (targetFrameId !== undefined && targetFrameId !== 0 && !isFallback) {
-                  ({ x: targetX, y: targetY } = await projectFramePoint(tabId, targetFrameId, {
-                    x: targetX,
-                    y: targetY,
-                  }));
-                }
-                if (x !== targetX || y !== targetY) {
-                  x = targetX;
-                  y = targetY;
-                  await animateAgentCursor(tabId, x, y, {
-                    waitForArrival: true,
-                    timeoutMs: 350,
-                    immediate: false,
-                  });
-                }
-              }
-            }
-
-            await armProbe(targetScope);
-            const shouldLockScroll = !args.captureId;
-            if (shouldLockScroll) {
-              await executeInPage({ tabId }, 'inPageLockScroll', [true]).catch(() => {});
-            }
+            const shouldLockScroll = !args.captureId && action !== 'hover';
+            await Promise.all([
+              cursorArrival,
+              armProbe(targetScope),
+              shouldLockScroll
+                ? executeInPage({ tabId }, 'inPageLockScroll', [true]).catch(() => {})
+                : Promise.resolve(),
+            ]);
+            let rendererBlocked = false;
             try {
               await cdpSessionManager.withSession(tabId, 'interact-index', async () => {
                 await assertCaptureBinding();
                 // Always dispatch mouse movement to target coordinates before pressing (ensures authentic pointer path)
-                await dispatchMouseMovement(tabId, x, y, modifierMask, args.humanize === true);
+                try {
+                  await dispatchMouseMovement(
+                    tabId,
+                    x,
+                    y,
+                    modifierMask,
+                    args.humanize === true,
+                    () => {
+                      // Hover's only dispatch is native mouse movement. Mark
+                      // each acked step so partial delivery is never reported
+                      // as not_dispatched.
+                      if (action === 'hover') actionDispatched = true;
+                    },
+                    { skipWhenBackground: action !== 'hover' },
+                  );
+                } catch (movementErr) {
+                  // An unacknowledged movement may still land. Treat it as
+                  // dispatched so callers never blind-retry it.
+                  if (action === 'hover' && isCdpOutcomeUncertainError(movementErr)) {
+                    actionDispatched = true;
+                  }
+                  throw movementErr;
+                }
+
+                const beforePress = async () => {
+                  throwIfAborted(signal, 'before mousePressed');
+                  if (navigationWatch?.state) {
+                    throw new PointerTargetError(
+                      'target_detached',
+                      'The page navigated after the first press. Observe the page again.',
+                    );
+                  }
+                  await assertObservedTarget(tabId, args.index, targetFrameId, args.expectedGuard);
+                  if (args.captureId) await assertCaptureBinding();
+                  if (indexedPress || coordinatePress) {
+                    const verified = await readVerifiedPoint(localPoint, coordinatePointToken);
+                    if (action === 'click' && clickButton === 'left' && verified.nativeChoice) {
+                      choiceVerification.target = {
+                        expected: verified.nativeChoice,
+                        documentId: verified.documentId,
+                      };
+                    }
+                  }
+                  throwIfAborted(signal, 'after verifying mouse press target');
+                  if (
+                    args.expectedDeadlineAt !== undefined &&
+                    Date.now() >= args.expectedDeadlineAt
+                  ) {
+                    throw new PointerTargetError(
+                      'action_deadline_expired',
+                      'The press deadline expired.',
+                    );
+                  }
+                  if (isClickAction) navigationWatch ??= watchActionNavigation(tabId);
+                };
+
+                const dispatchPointerEvent = (params: Record<string, unknown>) => {
+                  if (params.type === 'mousePressed') markDispatched();
+                  return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
+                };
+                const compensatePointerEvent = (params: Record<string, unknown>) =>
+                  raceCdp(
+                    tabId,
+                    'Input.dispatchMouseEvent',
+                    params,
+                    COMPENSATING_RELEASE_TIMEOUT_MS,
+                  );
 
                 if (action === 'click') {
                   const clickPrePress = Math.max(
@@ -1430,124 +1109,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                     await new Promise((r) => setTimeout(r, clickPrePress));
                   }
 
-                  let physicalPressDispatched = false;
-                  const clickGuard = createMousePressGuard(
-                    async (params) => {
-                      if (params.type === 'mousePressed') {
-                        throwIfAborted(signal, 'before mousePressed');
-                        await assertObservedTarget(
-                          tabId,
-                          args.index,
-                          targetFrameId,
-                          args.expectedGuard,
-                        );
-                        throwIfAborted(signal, 'after observed target validation');
-                        if (visionFrame) {
-                          // Check deadline immediately before press
-                          if (
-                            typeof args.expectedDeadlineAt === 'number' &&
-                            Date.now() >= args.expectedDeadlineAt
-                          ) {
-                            throw new Error(
-                              `Interaction deadline expired before physical press (now=${Date.now()}, deadline=${args.expectedDeadlineAt})`,
-                            );
-                          }
-
-                          // Re-probe fresh page state after movement/prepress
-                          const freshScrollRes = await executeInPage(
-                            { tabId },
-                            'inPageGetScrollState',
-                            [],
-                          ).catch(() => null);
-                          const freshScroll = freshScrollRes?.[0]?.result;
-                          const freshDocId =
-                            freshScrollRes?.[0]?.documentId || freshScroll?.documentId;
-                          const freshUrl = freshScroll?.documentURL || tab.url || '';
-
-                          const freshSigRes = await executeInPage(
-                            { tabId },
-                            'inPageDetectPerceptiveSignature',
-                            [],
-                          ).catch(() => null);
-                          const freshSig = freshSigRes?.[0]?.result;
-
-                          const validation = validateVisionFrame({
-                            expectedScreenshotId: visionFrame.id,
-                            currentTabId: tabId,
-                            currentUrl: freshUrl,
-                            currentDocumentId: freshDocId,
-                            currentScroll: freshScroll
-                              ? { scrollX: freshScroll.scrollX, scrollY: freshScroll.scrollY }
-                              : undefined,
-                            currentViewport: freshScroll
-                              ? {
-                                  viewportWidth: freshScroll.viewportWidth,
-                                  viewportHeight: freshScroll.viewportHeight,
-                                }
-                              : undefined,
-                            currentPerceptiveSignature: freshSig,
-                          });
-
-                          if (!validation.valid) {
-                            throw new Error(
-                              validation.error ||
-                                'Vision frame validation failed right before mouse press',
-                            );
-                          }
-
-                          // Re-check deadline after probe
-                          if (
-                            typeof args.expectedDeadlineAt === 'number' &&
-                            Date.now() >= args.expectedDeadlineAt
-                          ) {
-                            throw new Error(
-                              `Interaction deadline expired after validation probe (now=${Date.now()}, deadline=${args.expectedDeadlineAt})`,
-                            );
-                          }
-
-                          // Atomic consume before dispatch
-                          const consumed = screenshotContextManager.consumeVisionFrame(
-                            visionFrame.id,
-                          );
-                          if (!consumed) {
-                            throw new Error(
-                              `Vision frame "${visionFrame.id}" could not be consumed (already consumed, superseded, or expired)`,
-                            );
-                          }
-                        } else if (args.captureId) {
-                          await assertCaptureBinding();
-                        }
-
-                        physicalPressDispatched = true;
-                        actionDispatched = true;
-                        return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
-                      }
-
-                      if (params.type === 'mouseReleased') {
-                        // Suppress compensating mouseReleased if mousePressed was never dispatched
-                        if (
-                          (visionFrame || args.captureId || args.expectedGuard !== undefined) &&
-                          !physicalPressDispatched
-                        ) {
-                          return;
-                        }
-                        return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
-                      }
-
-                      return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
-                    },
+                  await beforePress();
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
                     {
-                      type: 'mouseReleased',
-                      x,
-                      y,
-                      button: clickButton,
-                      buttons: 0,
-                      clickCount: 1,
-                      modifiers: modifierMask,
-                    },
-                  );
-                  try {
-                    await clickGuard.press({
                       type: 'mousePressed',
                       x,
                       y,
@@ -1555,33 +1120,21 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       buttons: clickButtons,
                       clickCount: 1,
                       modifiers: modifierMask,
-                    });
-                    // Animate cursor ONLY after successful press
-                    await animateAgentCursorClick(tabId, x, y, actNote);
-                    const clickHoldMs = Math.max(35, Math.min(3000, args.holdMs ?? 45));
-                    await waitWithAbort(clickHoldMs, signal, 'during click hold');
-                    await clickGuard.release();
-                  } finally {
-                    await clickGuard.compensate();
-                  }
+                    },
+                    async () => {
+                      await animateAgentCursorClick(tabId, x, y, actNote);
+                      const clickHoldMs = Math.max(35, Math.min(3000, args.holdMs ?? 45));
+                      await waitWithAbort(clickHoldMs, signal, 'during click hold');
+                    },
+                    compensatePointerEvent,
+                  );
                 } else if (action === 'double_click') {
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   // First click
-                  throwIfAborted(signal, 'before double_click first press');
-                  const firstClickGuard = createMousePressGuard(
-                    (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
+                  await beforePress();
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
                     {
-                      type: 'mouseReleased',
-                      x,
-                      y,
-                      button: clickButton,
-                      buttons: 0,
-                      clickCount: 1,
-                      modifiers: modifierMask,
-                    },
-                  );
-                  try {
-                    await firstClickGuard.press({
                       type: 'mousePressed',
                       x,
                       y,
@@ -1589,20 +1142,17 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       buttons: clickButtons,
                       clickCount: 1,
                       modifiers: modifierMask,
-                    });
-                    await waitWithAbort(45, signal, 'during double_click first hold');
-                    await firstClickGuard.release();
-                    actionDispatched = true;
-                  } finally {
-                    await firstClickGuard.compensate();
-                  }
+                    },
+                    () => waitWithAbort(45, signal, 'during double_click first hold'),
+                    compensatePointerEvent,
+                  );
                   // Inter-click pause for OS double-click recognition
                   await waitWithAbort(60, signal, 'between double_click presses');
                   // Second click with clickCount: 2
-                  throwIfAborted(signal, 'before double_click second press');
                   await animateAgentCursorClick(tabId, x, y, actNote);
-                  await dispatchMousePressRelease(
-                    (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
+                  await beforePress();
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
                     {
                       type: 'mousePressed',
                       x,
@@ -1612,15 +1162,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       clickCount: 2,
                       modifiers: modifierMask,
                     },
-                    {
-                      type: 'mouseReleased',
-                      x,
-                      y,
-                      button: clickButton,
-                      buttons: 0,
-                      clickCount: 2,
-                      modifiers: modifierMask,
-                    },
+                    undefined,
+                    compensatePointerEvent,
                   );
                 } else if (action === 'right_click') {
                   await animateAgentCursorClick(tabId, x, y, actNote);
@@ -1635,143 +1178,145 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                     await new Promise((r) => setTimeout(r, rightPrePress));
                   }
                   throwIfAborted(signal, 'before right_click press');
-                  await dispatchMousePressRelease(
-                    (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
-                    {
-                      type: 'mousePressed',
-                      x,
-                      y,
-                      button: 'right',
-                      buttons: 2,
-                      clickCount: 1,
-                      modifiers: modifierMask,
-                    },
-                    {
-                      type: 'mouseReleased',
-                      x,
-                      y,
-                      button: 'right',
-                      buttons: 0,
-                      clickCount: 1,
-                      modifiers: modifierMask,
-                    },
-                  );
-
-                  // Secondary guarantee for right_click: contextmenu synthetic event
+                  let contextMenuProbeArmed = false;
+                  let trustedContextMenu: boolean | undefined;
                   try {
-                    const targetSubframeScope =
-                      targetFrameId && targetFrameId !== 0
-                        ? { tabId, frameIds: [targetFrameId] }
-                        : { tabId };
-                    if (typeof args.index === 'number') {
-                      await executeInPage(targetSubframeScope, 'inPageInteractIndex', [
-                        args.index,
-                        'right_click',
-                      ]);
-                    } else {
-                      await executeInPage(targetSubframeScope, 'inPageDispatchSyntheticClick', [
+                    await executeInPage(targetScope, 'inPageArmDeliveryProbe', [['contextmenu']]);
+                    contextMenuProbeArmed = true;
+                  } catch {}
+
+                  await beforePress();
+                  try {
+                    await dispatchActionPress(
+                      dispatchPointerEvent,
+                      {
+                        type: 'mousePressed',
+                        x,
+                        y,
+                        button: 'right',
+                        buttons: 2,
+                        clickCount: 1,
+                        modifiers: modifierMask,
+                      },
+                      undefined,
+                      compensatePointerEvent,
+                    );
+                  } finally {
+                    if (contextMenuProbeArmed) {
+                      try {
+                        const probe = (
+                          await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true])
+                        )?.[0]?.result;
+                        if (probe?.missing !== true) {
+                          trustedContextMenu = Boolean(probe?.delivered);
+                        }
+                      } catch {}
+                    }
+                  }
+
+                  // Only synthesize contextmenu when the trusted CDP click's
+                  // capture-phase probe confirmed that no event was delivered.
+                  if (
+                    !hasIndex &&
+                    !args.captureId &&
+                    contextMenuProbeArmed &&
+                    trustedContextMenu === false
+                  ) {
+                    try {
+                      await executeInPage({ tabId }, 'inPageDispatchSyntheticClick', [
                         x,
                         y,
                         'right_click',
                       ]);
-                    }
-                  } catch {}
+                    } catch {}
+                  }
                 } else if (action === 'hover') {
                   // Mouse movement already dispatched above
+                  markDispatched();
                 }
               });
               usedNativeCDP = true;
+            } catch (sessionErr) {
+              if (
+                sessionErr instanceof DialogOpenedError ||
+                isCdpOutcomeUncertainError(sessionErr)
+              ) {
+                rendererBlocked = true;
+              }
+              throw sessionErr;
             } finally {
-              if (shouldLockScroll) {
-                await executeInPage({ tabId }, 'inPageLockScroll', [false]).catch(() => {});
+              if (
+                shouldLockScroll &&
+                !rendererBlocked &&
+                !cdpSessionManager.getPendingDialog(tabId)
+              ) {
+                await executeInPage({ tabId }, 'inPageLockScroll', [false], 500).catch(() => {});
               }
             }
           } catch (cdpErr) {
+            const skipProbeCleanup =
+              cdpErr instanceof DialogOpenedError ||
+              isCdpOutcomeUncertainError(cdpErr) ||
+              Boolean(cdpSessionManager.getPendingDialog(tabId));
+            if (probeArmed && !skipProbeCleanup) {
+              await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true], 500).catch(
+                () => {},
+              );
+            }
+            if (cdpErr instanceof PointerTargetError)
+              return pointerFailure(cdpErr, actionDispatched);
             if (args.expectedGuard !== undefined) {
-              netCapture.dispose();
               throw cdpErr;
             }
             if (cdpErr instanceof DialogOpenedError) {
               throw cdpErr;
             }
-            if (cdpErr instanceof StalePageError) {
-              netCapture.dispose();
-              return createTargetOccludedResponse(cdpErr);
-            }
             if (isCdpOutcomeUncertainError(cdpErr)) {
+              const lateDialog = cdpSessionManager.getPendingDialog(tabId);
+              if (lateDialog) {
+                throw new DialogOpenedError(lateDialog, 'after');
+              }
               let isCaptcha = false;
               try {
-                const checkRes = (await executeInPage({ tabId }, 'inPageCheckCaptcha', []))?.[0]
-                  ?.result;
+                const checkRes = (
+                  await executeInPage({ tabId }, 'inPageCheckCaptcha', [], 500)
+                )?.[0]?.result;
                 isCaptcha = Boolean(checkRes?.detected);
               } catch {}
               if (isCaptcha) {
                 return createErrorResponse(
-                  `[CAPTCHA_BLOCKED: Slider / human verification detected] The page is blocked by anti-bot verification. Call ${resolveToolName('request_human_intervention')} to let the user solve it.`,
+                  `[CAPTCHA_BLOCKED: Slider / human verification detected] The page is blocked by anti-bot verification. Call browserpaw ask-human to let the user solve it.`,
                 );
               }
               return createErrorResponse(
-                `${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}. Hint: If a native dialog is open, call ${resolveToolName('handle_dialog')}. If this is a slider or captcha verification, call ${resolveToolName('request_human_intervention')}.`,
+                `${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}. Hint: If a native dialog is open, call browserpaw dialog. If this is a slider or captcha verification, call browserpaw ask-human.`,
               );
             }
             if (cdpErr instanceof TaskCancelledError) {
-              netCapture.dispose();
               throw cdpErr;
             }
-            if (visionFrame) {
-              netCapture.dispose();
-              return createErrorResponse(cdpErr instanceof Error ? cdpErr.message : String(cdpErr));
-            }
             if (args.captureId) {
-              netCapture.dispose();
               return createErrorResponse(
                 `${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}. The capture-bound action was not replayed through the synthetic fallback; inspect page state before retrying.`,
               );
             }
-            console.warn(
-              `CDP native mouse event dispatch failed for tab ${tabId}, falling back to synthetic event:`,
-              cdpErr,
+            return createErrorResponse(
+              `CDP mouse event dispatch failed at (${x}, ${y}): ${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}`,
             );
-            // Fallback to inPageInteractIndex if CDP is unavailable and index is provided
-            if (typeof args.index === 'number' && args.index > 0) {
-              if (args.button === 'middle') {
-                return createErrorResponse(
-                  `CDP middle click failed for index [${args.index}]: ${
-                    cdpErr instanceof Error ? cdpErr.message : String(cdpErr)
-                  }`,
-                );
-              }
-              const frameTarget = targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId };
-              const fallbackResults = await executeInPage(frameTarget, 'inPageInteractIndex', [
-                args.index,
-                action,
-              ]);
-              const fallbackOutcome = fallbackResults?.[0]?.result;
-              if (!fallbackOutcome?.success) {
-                return createErrorResponse(
-                  fallbackOutcome?.error || `Failed to interact with index [${args.index}]`,
-                );
-              }
-            } else {
-              return createErrorResponse(
-                `CDP mouse event dispatch failed for visual coordinates (${x}, ${y}): ${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}`,
-              );
-            }
           }
         }
 
         // 3. Action Settle & Auto-Wait Watchdog
-        let settleResult: any = undefined;
-        let networkSettled: boolean | undefined = undefined;
-
-        if (args.waitForNetworkQuiescence) {
-          networkSettled = await waitForNetworkQuiescence(tabId, args.quiescenceTimeoutMs || 2000);
-        }
-
+        // Keep the network-idle wait from the shared pipeline, but compute the
+        // DOM settle through the dual-tier readiness machine so background
+        // tabs never block on a throttled requestAnimationFrame loop.
+        const { networkSettled } = await settleBrowserAction(tabId, netCapture, undefined);
+        let settleResult: PageSettleResult | undefined;
         if (args.waitForSettle) {
-          settleResult = await waitForPageSettle(tabId, {
+          const actionTabIsBackground = await isTabBackground(tabId);
+          settleResult = await computeReadinessSettle(tabId, {
             timeoutMs: args.settleTimeoutMs,
-            action: { kind: action, node: args.index },
+            isBackground: actionTabIsBackground,
           });
         }
 
@@ -1781,70 +1326,114 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         // If native CDP click delivery is uncertain, return verifiable diagnostic
         // hints without blind synthetic re-dispatch (avoids double submission / toggle bounce).
         let deliveryVerified: boolean | undefined;
+        let recordedClickDelivered = false;
         let deliveryHits: any[] | undefined;
         let deliveryWarning: string | undefined;
-        if (probeArmed && usedNativeCDP) {
+        const deliveryProbeTask = (async () => {
+          if (!probeArmed || !usedNativeCDP) return;
           try {
             const probe = (await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true]))?.[0]
               ?.result;
             deliveryVerified = Boolean(probe?.delivered);
+            recordedClickDelivered = hasTrustedActionClick(probe?.hits);
             if (!deliveryVerified) {
               deliveryHits = probe?.hits ?? [];
-              deliveryWarning = maskPierced
-                ? `Native click was dispatched over transient overlay (${maskPierced.description}), but delivery probe was unconfirmed. Inspect page state before retrying.`
-                : 'Native click was dispatched via CDP, but delivery probe was unconfirmed (possible background throttling, custom pointer handler, or late event). Inspect page state before retrying.';
+              deliveryWarning =
+                'Native click was dispatched via CDP, but delivery probe was unconfirmed (possible background throttling, custom pointer handler, or late event). Inspect page state before retrying.';
             }
           } catch {
             deliveryVerified = undefined;
           }
-        }
-
-        if (visionFrame && deliveryVerified === false) {
-          return createErrorResponse(
-            'Visual click delivery is unverified; inspect page state before any further action.',
-          );
-        }
+        })();
 
         // Visibility: screenshot-context TTL silently expires after 5 minutes;
         // surface the remaining budget so stale coordinate projection is detected
-        const ctxTtlMs = visionFrame
-          ? screenshotContextManager.getVisionFrameTtlRemaining(visionFrame.id)
-          : screenshotContextManager.getTtlRemaining(tabId);
+        const ctxTtlMs = screenshotContextManager.getTtlRemaining(tabId);
         const screenshotCtxWarning =
           ctxTtlMs >= 0 && ctxTtlMs < 30_000
             ? `screenshot coordinate context expires in ${Math.round(ctxTtlMs / 1000)}s; re-capture to refresh`
             : undefined;
 
-        const observation =
-          !args.expectedGuard && args.includeDelta !== false
-            ? await captureChainedSnapshot(tabId, previousUrl, {
+        // Spend the existing popup detection window before sampling the current document.
+        const handoverWait = (async () => {
+          if (!handoverTracker) return null;
+          const fullWindow =
+            isNavigationProneTarget(coordResult) || Boolean(navigationWatch?.state);
+          const firstWindow = fullWindow ? FULL_HANDOVER_WINDOW_MS : SHORT_HANDOVER_WINDOW_MS;
+          const elapsedSinceDispatch =
+            dispatchedAt === null ? 0 : Math.max(0, Date.now() - dispatchedAt);
+          const remainingFirstWindow = Math.max(0, firstWindow - elapsedSinceDispatch);
+          const first = await handoverTracker.waitForHandover(remainingFirstWindow);
+          if (first || fullWindow || !navigationWatch?.state) return first;
+          const remainingFullWindow =
+            dispatchedAt === null
+              ? FULL_HANDOVER_WINDOW_MS - firstWindow
+              : Math.max(0, FULL_HANDOVER_WINDOW_MS - (Date.now() - dispatchedAt));
+          return handoverTracker.waitForHandover(remainingFullWindow);
+        })();
+        const [networkResult, initialHandover] = await Promise.all([
+          netCapture.waitForResult(),
+          handoverWait,
+          deliveryProbeTask,
+        ]);
+        // The handover promise races the network/settle window. If a child tab
+        // appeared just after that race settled, probe once more without waiting.
+        const tabHandover =
+          initialHandover ?? (handoverTracker ? await handoverTracker.waitForHandover(0) : null);
+        let pendingTabState: chrome.tabs.Tab | null = null;
+        if (navigationWatch) {
+          pendingTabState = await chrome.tabs.get(tabId).catch(() => null);
+          await navigationWatch.waitForCommit(signal, pendingTabState?.pendingUrl);
+        }
+        const observedNavigation = navigationWatch?.state;
+        const canObserve = observedNavigation?.status !== 'pending';
+        const snapshotDelayMs =
+          dispatchedAt === null ? 80 : Math.max(0, 80 - (Date.now() - dispatchedAt));
+        const snapshotFrameId = observedNavigation?.status === 'committed' ? 0 : targetFrameId;
+        const [observation, postSignature, goalObservation] = await Promise.all([
+          canObserve && !args.expectedGuard && args.includeDelta !== false
+            ? captureChainedSnapshot(tabId, previousUrl, {
                 maxItems: 10,
-                delayMs: 80,
-                frameId: targetFrameId,
+                delayMs: snapshotDelayMs,
+                ...(snapshotFrameId !== undefined ? { frameId: snapshotFrameId } : {}),
               })
+            : Promise.resolve(undefined),
+          canObserve ? sampleActionSignature(tabId) : Promise.resolve(null),
+          canObserve && args.expectedGuard
+            ? captureGoalObservation(tabId, args.sessionId || args.sessionContext)
+            : Promise.resolve(undefined),
+        ]);
+
+        const updatedTab =
+          observation !== undefined || navigationWatch?.state?.status === 'committed'
+            ? await chrome.tabs.get(tabId).catch(() => null)
+            : (pendingTabState ?? (await chrome.tabs.get(tabId).catch(() => null)));
+        const currentUrl = updatedTab?.url || previousUrl;
+        const navigation = navigationWatch?.state;
+        const navigationPending =
+          Boolean(updatedTab?.pendingUrl) || navigation?.status === 'pending';
+        const observationIsCurrent =
+          canObserve && !navigationPending && observedNavigation === navigation;
+        const chainedSnapshot =
+          observationIsCurrent && observation?.summary.currentUrl === currentUrl
+            ? observation.summary
             : undefined;
-        const chainedSnapshot = observation?.summary;
-        const delta = args.includeDelta === true ? observation?.delta : undefined;
-
-        let currentUrl = previousUrl;
-        try {
-          const updatedTab = await chrome.tabs.get(tabId);
-          currentUrl = updatedTab.url || previousUrl;
-        } catch {}
-        const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
-
-        const networkResult = await netCapture.waitForResult();
-
-        const postSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-          .then((r) => r?.[0]?.result)
-          .catch(() => null);
-        const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
-
-        const goalObservation = args.expectedGuard
-          ? await captureGoalObservation(tabId, args.sessionId || args.sessionContext)
+        const delta =
+          chainedSnapshot && args.includeDelta === true ? observation?.delta : undefined;
+        const perceptiveDelta = observationIsCurrent
+          ? computePerceptiveDelta(preSignature, postSignature)
           : undefined;
-
-        const tabHandover = handoverTracker ? await handoverTracker.waitForHandover(800) : null;
+        const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
+        const nativeChoice = choiceVerification.target;
+        const choiceCommitted =
+          nativeChoice && args.index !== undefined
+            ? await verifyNativeChoiceCommitment(
+                tabId,
+                args.index,
+                nativeChoice.documentId,
+                nativeChoice.expected,
+              )
+            : undefined;
 
         return {
           content: [
@@ -1852,11 +1441,45 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               type: 'text' as const,
               text: JSON.stringify(
                 {
-                  success: true,
-                  interaction: makeInteractionOutcome('dispatched'),
+                  success: choiceCommitted !== false,
+                  interaction: makeInteractionOutcome(
+                    'dispatched',
+                    choiceCommitted === undefined
+                      ? 'not_requested'
+                      : choiceCommitted
+                        ? 'verified'
+                        : 'failed',
+                    choiceCommitted === false ? 'checked_state_unverified' : undefined,
+                  ),
+                  ...(choiceCommitted === undefined ? {} : { committed: choiceCommitted }),
+                  ...(recordedLocator &&
+                  !navigationPending &&
+                  choiceCommitted !== false &&
+                  (recordedClickDelivered ||
+                    choiceCommitted === true ||
+                    navigation?.status === 'committed')
+                    ? { recordedLocator }
+                    : {}),
+                  ...(choiceCommitted === false
+                    ? {
+                        status: 'unknown',
+                        requestDispatched: true,
+                        retry: false,
+                        error: unverifiedNativeChoice,
+                      }
+                    : {}),
                   urlChanged,
-                  previousUrl,
-                  currentUrl,
+                  previousUrl: scrubUrl(previousUrl),
+                  currentUrl: scrubUrl(currentUrl),
+                  ...(navigationPending
+                    ? { navigation: { status: 'pending' } }
+                    : navigation?.status === 'committed'
+                      ? {
+                          navigation: navigation.url
+                            ? { ...navigation, url: scrubUrl(navigation.url) }
+                            : navigation,
+                        }
+                      : {}),
                   index: args.index ?? null,
                   action,
                   tagName,
@@ -1867,6 +1490,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   ...(deliveryWarning ? { deliveryWarning } : {}),
                   ...(networkResult ? { networkResult } : {}),
                   isTrusted: usedNativeCDP,
+                  ...(action === 'hover' ? { requestDispatched: usedNativeCDP } : {}),
                   ...(coordResult?.method
                     ? {
                         actionability: {
@@ -1884,7 +1508,6 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       }
                     : {}),
                   ...(tabHandover ? { tabHandover } : {}),
-                  ...(maskPierced ? { piercedOverlay: maskPierced } : {}),
                   mode: isFallback
                     ? 'hybrid_visual_fallback'
                     : hasCoord && !hasIndex
@@ -1900,7 +1523,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   ...(delta ? { delta } : {}),
                   ...(chainedSnapshot ? { chainedSnapshot } : {}),
                   ...(perceptiveDelta ? { perceptiveDelta } : {}),
-                  ...(goalObservation ? { goalObservation } : {}),
+                  ...(observationIsCurrent && goalObservation ? { goalObservation } : {}),
                   ...(deliveryVerified === undefined
                     ? {}
                     : deliveryVerified
@@ -1912,21 +1535,19 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               ),
             },
           ],
-          isError: false,
+          isError: choiceCommitted === false,
         };
       };
 
       try {
-        const result = args.skipLock
-          ? await withActionReceipt(tabId, runAction)
-          : await sessionTabAffinity.runSerialized(tabId, () =>
-              withActionReceipt(tabId, runAction),
-            );
-        return normalizeInteractionFailure(result);
+        const result = await runBrowserAction(tabId, runAction, args.skipLock);
+        return normalizeInteractionFailure(result, actionDispatched);
       } finally {
         // Every exit path must release the tracker, otherwise its navigation and tab
         // listeners leak for the life of the extension.
         cancelHandoverTracker();
+        navigationWatch?.stop();
+        netCapture?.dispose();
       }
     } catch (error) {
       if ((error as any)?.status === 'blocked' && (error as any)?.requestDispatched === false) {
@@ -1975,7 +1596,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       }
       return attachActionReceipt(
         createInteractionErrorResponse(
-          `Error executing ${resolveToolName('interact_index')}: ${error instanceof Error ? error.message : String(error)}`,
+          `Error executing browserpaw click: ${error instanceof Error ? error.message : String(error)}`,
           makeInteractionOutcome(
             actionDispatched ? 'unknown' : 'not_dispatched',
             'not_requested',

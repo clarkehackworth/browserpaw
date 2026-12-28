@@ -1,119 +1,61 @@
 # BrowserPaw Plugin for Hermes Agent
 
-Native Hermes plugin for **BrowserPaw**. It registers a curated `browserpaw_*` wrapper set backed by the local BrowserPaw MCP bridge.
+Native Hermes Agent plugin for **BrowserPaw v5.2.0**. It bundles the read-only canonical BrowserPaw Agent Skill (`ctx.register_skill("browserpaw", ...)`) and exposes one unified `browserpaw` tool backed by the local `browserpaw` CLI — with zero MCP configuration, zero bridge tokens, and `MEDIA:<path>` screenshot output formatted for Hermes messaging gateways.
 
-Validated against Hermes Agent `0.22.5`: `hermes plugins validate` passes and
-the host reports the declared wrappers with no hooks or registration leaks.
+## Architecture & Separation
 
-## Overview
+- **Read-only base skill in Hermes**: Loaded via `ctx.register_skill("browserpaw", SKILL.md)` under the `browserpaw:browserpaw` namespace without writing into `~/.hermes/skills/`.
+- **Self-learned workflows in `~/.browserpaw`**: Evolving site skills (`~/.browserpaw/skills/`), saved CLI recipes (`~/.browserpaw/recipes/`), and `~/.browserpaw/learned-index.json` stay in `~/.browserpaw` and are discovered through `browserpaw recipe find` / `browserpaw recipe run`.
+- **Single unified CLI tool**: Replaces the 18 v4 MCP wrapper tools with one `browserpaw` tool (`args: string[]`) that invokes the `browserpaw` binary directly (`shell=False`) and returns both `"media": [...]` and `MEDIA:<path>` lines when `browserpaw screenshot` produces local image files (preserve `MEDIA:<path>` verbatim in the final reply for Hermes gateway image delivery).
 
-BrowserPaw operates the user's existing Chrome session through its Chrome extension and local Native Messaging bridge. This package follows Hermes's native plugin layout: `plugin.yaml`, `__init__.py`, a curated tool registry, and a Hermes-specific `SKILL.md`.
+## Installation
 
-## Hermes Agent Installation
+> **Note on npm dependency:** This plugin declares no bundled Node dependencies; install the `browserpaw` npm CLI separately once, then install this Hermes plugin. (Alternatively, see the root [README](../../README.md) Quick Start for global skill + npm installation.)
 
-Install directly into Hermes via the Hermes plugin manager:
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, then install the CLI and register the local Native Messaging host:
 
-```bash
-hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
-```
+   ```sh
+   npm install -g browserpaw@latest
+   browserpaw setup --no-skill
+   ```
 
-Official plugin documentation: <https://hermes-agent.nousresearch.com/docs/developer-guide/plugins>.
+   For Chromium or offline setups without Chrome Web Store access, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
 
-To enable the plugin:
+2. Install and enable the Hermes plugin:
 
-```bash
+   ```sh
+   hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
+   hermes plugins enable browserpaw
+   ```
+
+3. Optional plugin settings in `~/.hermes/config.yaml`:
+
+   ```yaml
+   plugins:
+     enabled:
+       - browserpaw
+     entries:
+       browserpaw:
+         settings:
+           cli_path: '' # Optional absolute path if browserpaw is not on PATH
+           timeout_seconds: 120
+   ```
+
+## Security & Behavioral Disclosures
+
+- **Local CLI execution**: Invokes the local `browserpaw` executable via `subprocess.run(..., shell=False, stdin=subprocess.DEVNULL)` with validated argv tokens; never invokes a shell interpreter, never executes arbitrary binaries outside `browserpaw` (or operator-configured `cli_path`), and sets `BROWSERPAW_NO_AUTO_UPDATE=1` / `BROWSERPAW_NO_UPDATE_CHECK=1` so agent tool calls never download CLI updates.
+- **File-safety enforcement**: Model-supplied write paths (`--out` / `--out=`) are checked with Hermes `agent.file_safety.is_write_denied` and confined strictly to `~/.browserpaw/out` (symlinks, traversal, NT/device namespaces, and UNC paths are refused). Model-supplied read paths (`--input`, `--file`, `upload` file operands, `recipe save FILE`, `batch FILE`, plus nested batch and recipe steps) are checked with Hermes `agent.file_safety.raise_if_read_blocked` and credential-store guards. `--skill-dir` is refused.
+- **Installer command guard**: Agent calls to host-management subcommands (`setup`, `uninstall`, and `doctor --fix`) are refused; those commands remain user-only. Read-only `doctor` and `status` remain available.
+- **Local browser control**: Commands communicate through `browserpaw` and Chrome Native Messaging (`com.browserpaw.nativehost` on loopback port `12307`) with the user's loaded Chrome extension.
+- **No credentials or third-party network calls**: The plugin reads no secrets, tokens, or browser profile files and makes no outbound network requests itself.
+
+## Upgrading from v4 (`browserpaw-hermes` 4.x)
+
+v4's 18 `browserpaw_*` MCP wrappers, `mcp_servers.browserpaw`, and `mcp_allowlist` entries are no longer used in v5.0.0. Remove the legacy `mcp_servers.browserpaw` block and `mcp_allowlist` from `~/.hermes/config.yaml`, install `browserpaw@latest` via npm, run `browserpaw setup --no-skill`, switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry), and replace the installed Hermes plugin with:
+
+```sh
+hermes plugins install --force --no-enable GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
 hermes plugins enable browserpaw
 ```
 
-## Prerequisites
-
-1. **Load BrowserPaw Extension**: In Chrome, navigate to `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `app/chrome-extension/.output/chrome-mv3` directory (or release archive).
-2. **MCP Connection Modes**:
-   - **Standard Stdio MCP (Default for Hermes)**: Hermes spawns `mcp-chrome-stdio` via its built-in MCP client. The stdio bridge reads the local credential file and connects to the separately installed Native Bridge on loopback port 12306; no token is copied into client or plugin settings.
-   - **HTTP/SSE MCP Endpoint**: The native bridge can also listen on `http://127.0.0.1:12306/mcp` when accessed across processes or over the loopback network.
-3. **Hermes Plugin Architecture (>=0.21.5)**:
-   - Configure the underlying standard MCP server first, after completing [Native Messaging Host installation](../../INSTALL.md):
-     ```yaml
-     mcp_servers:
-       browserpaw:
-         command: node
-         args: ['<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js']
-         enabled: true
-         env:
-           CHROME_MCP_TOOL_PROFILE: full
-     ```
-     Use an absolute Node executable path if `node` is unavailable to the client.
-   - Install and enable this plugin only after the `browserpaw` MCP server is connected. The plugin is the Hermes-native `browserpaw_*` adapter, not a standalone BrowserPaw installation.
-   - The plugin delegates all execution through Hermes's native MCP client via `ctx.call_mcp('browserpaw', ...)`.
-   - **Zero Plugin Credentials**: The plugin needs no local secret tokens or session environment variables (`BROWSERPAW_MCP_TOKEN`, `BROWSERPAW_MCP_SESSION_ID`). All connection lifecycle, auth, and retries are managed by Hermes's native MCP layer.
-   - **Operator Authorization**: Under Hermes's default-deny security model, you must grant the plugin permission to invoke the `browserpaw` MCP server in your `~/.hermes/config.yaml`:
-     ```yaml
-     plugins:
-       enabled:
-         - browserpaw
-       entries:
-         browserpaw:
-           mcp_allowlist:
-             - browserpaw
-           settings:
-             isolate_modal: false
-     ```
-     _If `mcp_allowlist` is omitted, tool calls are blocked with a `PermissionError` before touching the transport._
-   - **Modal Isolation (Optional)**: Defaults to `false`. Set `settings.isolate_modal: true` (or `config.isolate_modal: true`) in your plugin entry if you wish to automatically isolate active modal dialogs in `browserpaw_read_dom`.
-
-## Tool Scope
-
-BrowserPaw has one shared execution service and separate client adapters:
-
-- **Hermes**: curated native wrappers prefixed with `browserpaw_*`, exposed directly in Hermes's prompt registry.
-- **ChatGPT/Codex, Claude Code, DSH, and ordinary Agent Skills clients**: use the client-neutral `chrome_*` MCP contract from the same BrowserPaw Native service.
-
-Only the wrappers listed below are available in this Hermes plugin.
-
-## Core Provided Tools
-
-| Tool                              | Description                                                                |
-| :-------------------------------- | :------------------------------------------------------------------------- |
-| `browserpaw_task`                 | Durable multi-page task and owned/borrowed page lifecycle                  |
-| `browserpaw_skill`                | Find, validate, run, and manage independently verified site skills         |
-| `browserpaw_act_toward_goal`      | Bounded semantic micro-loop with escalation to the calling agent           |
-| `browserpaw_navigate`             | Navigate active Chrome tab to a target URL                                 |
-| `browserpaw_read_dom`             | Compact AX accessibility DOM tree with 1-based indices                     |
-| `browserpaw_interact_index`       | Interact with elements by index (click, hover, focus, clear)               |
-| `browserpaw_fill_index`           | High-precision form filling by 1-based index                               |
-| `browserpaw_batch_actions`        | Atomic pipeline of actions (click, fill, assert, extract) in one roundtrip |
-| `browserpaw_screenshot`           | High-resolution full-page or viewport capture                              |
-| `browserpaw_smart_scroll`         | Intelligent overflow-aware scrolling with remaining page calculation       |
-| `browserpaw_scroll_until_found`   | Scroll until a requested element is found                                  |
-| `browserpaw_inspect_media`        | Direct extraction of images/canvas at native resolution                    |
-| `browserpaw_grep`                 | Targeted in-memory regex/text search across interactive elements           |
-| `browserpaw_get_markdown`         | Clean reader-mode markdown extraction for distilled article reading        |
-| `browserpaw_switch_tab`           | Switch active focus to a specific tab                                      |
-| `browserpaw_close_tabs`           | Safe tab closure with session affinity protection                          |
-| `browserpaw_get_windows_and_tabs` | Query all open windows, tab groups, and tabs                               |
-| `browserpaw_tool_docs`            | Inspect documentation for the wider BrowserPaw tool surface                |
-
-### Task and Skill Examples
-
-```json
-{"action": "start", "name": "Compare laptop prices"}
-{"action": "open", "taskId": "<taskId>", "url": "https://example.com/laptops"}
-{"action": "finish", "taskId": "<taskId>", "keep": []}
-```
-
-```json
-{"action": "find", "url": "https://example.com/products", "intent": "extract product prices"}
-{"action": "run", "id": "example-products", "inputs": {"query": "laptop"}}
-```
-
-## Bundled Skill
-
-The package bundles a Hermes-specific operator skill limited to the wrappers it provides. It is not a copy of the portable Agent Skill and does not claim unavailable tools.
-
-```text
-skill_view("browserpaw:browserpaw")
-```
-
-## License
-
-GNU Affero General Public License v3.0 (AGPL-3.0)
+See [docs/MIGRATION.md](../../docs/MIGRATION.md).

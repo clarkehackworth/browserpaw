@@ -319,9 +319,13 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(interactSrc).toContain('await animateAgentCursorClick(tabId, x, y, actNote);');
     expect(interactSrc).not.toMatch(/void animateAgentCursorClick\(/);
     // Drag launches concurrent virtual cursor glide and strictly awaits arrival before mouseReleased
-    expect(interactSrc).toContain('animateAgentCursor(tabId, endPoint.x, endPoint.y,');
-    expect(interactSrc).toContain('waitForArrival: true,');
-    expect(interactSrc).toContain('await dragCursorArrivalPromise;');
+    const dragSrc = fs.readFileSync(
+      path.resolve(__dirname, '../entrypoints/background/tools/browser/interact-drag.ts'),
+      'utf-8',
+    );
+    expect(dragSrc).toContain('animateAgentCursor(tabId, endPoint.x, endPoint.y,');
+    expect(dragSrc).toContain('waitForArrival: true,');
+    expect(dragSrc).toContain('await dragCursorArrivalPromise;');
 
     // 2. fill-core.ts
     const fillCorePath = path.resolve(
@@ -348,31 +352,6 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(batchSrc).toContain(
       'await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);',
     );
-
-    // 4. form-pipeline.ts
-    const formPath = path.resolve(
-      __dirname,
-      '../entrypoints/background/tools/browser/form-pipeline.ts',
-    );
-    const formSrc = fs.readFileSync(formPath, 'utf-8');
-    expect(formSrc).not.toMatch(/void animateAgentCursorClick\(/);
-    expect(formSrc).toMatch(/await interactIndexTool\.execute\(\s*\{/);
-    expect(formSrc).not.toContain('Input.dispatchMouseEvent');
-
-    // 5. computer.ts
-    const computerPath = path.resolve(
-      __dirname,
-      '../entrypoints/background/tools/browser/computer.ts',
-    );
-    const computerSrc = fs.readFileSync(computerPath, 'utf-8');
-    expect(computerSrc).not.toMatch(/void animateAgentCursorClick\(/);
-    expect(computerSrc).toContain(
-      'await animateAgentCursorClick(tabId, coord.x, coord.y, clickNote);',
-    );
-    expect(computerSrc).toContain('animateAgentCursor(tabId, end.x, end.y,');
-    expect(computerSrc).toContain('await cursorDragArrivalPromise;');
-    expect(computerSrc).toContain('await setAgentCursorNote(tabId, typeNote);');
-    expect(computerSrc).toContain('await setAgentCursorNote(tabId, keyNote);');
   });
 
   it('verifies background agent-cursor lifecycle cleanup on tab removal and reload', async () => {
@@ -427,12 +406,11 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     );
     const batchSrc = fs.readFileSync(batchPath, 'utf-8').replace(/\r\n/g, '\n');
     const batchDblMatch = batchSrc.match(
-      /else if \(item\.type === 'double_click'\)[\s\S]*?clickCount: 2/,
+      /else if \(item\.type === 'double_click'\)[\s\S]*?(?=} else if \(item\.type === 'hover'\))/,
     );
     expect(batchDblMatch).toBeTruthy();
     expect(batchDblMatch![0].match(/await animateAgentCursorClick\(/g)?.length).toBe(2);
-    // Double click second click must enforce 35ms physical hold
-    expect(batchDblMatch![0]).toContain('setTimeout(r, 35)');
+    expect(batchDblMatch![0].match(/setTimeout\(\w+, 35\)/g)).toHaveLength(2);
 
     // 3. interaction.ts ClickTool
     const interactionPath = path.resolve(
@@ -442,16 +420,6 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     const interactionSrc = fs.readFileSync(interactionPath, 'utf-8').replace(/\r\n/g, '\n');
     // Legacy click delegates physical dispatch to the shared interact-index executor.
     expect(interactionSrc).toMatch(/await interactIndexTool\.execute\(\s*\{/);
-
-    // 4. computer.ts double_click / triple_click
-    const computerPath = path.resolve(
-      __dirname,
-      '../entrypoints/background/tools/browser/computer.ts',
-    );
-    const computerSrc = fs.readFileSync(computerPath, 'utf-8').replace(/\r\n/g, '\n');
-    expect(computerSrc).toContain(
-      'for (let i = 1; i <= clickCount; i++) {\n              await animateAgentCursorClick(tabId, coord.x, coord.y, clickNote);',
-    );
   });
 
   it('verifies safe 350ms arrival timeout ceiling is enforced across tools without premature clipping', () => {
@@ -467,12 +435,6 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
       'utf-8',
     );
     expect(fillCoreSrc).not.toContain('timeoutMs: 200');
-
-    const computerSrc = fs.readFileSync(
-      path.resolve(__dirname, '../entrypoints/background/tools/browser/computer.ts'),
-      'utf-8',
-    );
-    expect(computerSrc).not.toContain('timeoutMs: 250');
 
     const batchSrc = fs.readFileSync(
       path.resolve(__dirname, '../entrypoints/background/tools/browser/batch-actions.ts'),
@@ -571,5 +533,30 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(resolved).toBe(true);
     await waitPromise;
+  });
+
+  it('does not block waiting for arrival when the tab window is unfocused or minimized', async () => {
+    const sent: any[] = [];
+    (globalThis as any).chrome = {
+      runtime: { onMessage: { addListener: vi.fn() } },
+      tabs: {
+        get: vi.fn().mockResolvedValue({ id: 502, active: true, windowId: 7 }),
+        sendMessage: vi.fn().mockImplementation(async (_tabId, msg) => {
+          sent.push(msg);
+          return { ok: true };
+        }),
+      },
+      windows: {
+        get: vi.fn().mockResolvedValue({ id: 7, focused: false, state: 'minimized' }),
+      },
+    };
+
+    const start = Date.now();
+    await animateAgentCursor(502, 220, 310, { waitForArrival: true, timeoutMs: 350 });
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(150);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].type).toBe('AGENT_CURSOR_MOVE');
   });
 });

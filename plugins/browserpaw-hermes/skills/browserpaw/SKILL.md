@@ -1,46 +1,41 @@
 ---
 name: browserpaw
-description: Control the user's active Chrome through the BrowserPaw Hermes plugin. Use for navigation, DOM inspection, forms, extraction, screenshots, media inspection, and durable multi-page tasks.
+description: Control the user's Chrome or Chromium through the BrowserPaw CLI and run learned site workflows stored in ~/.browserpaw. Use automatically for live web tasks, logged-in sites, site searches, navigation, DOM inspection, forms, extraction, screenshots, uploads, and downloads.
 ---
 
-# BrowserPaw for Hermes
+# BrowserPaw
 
-This plugin exposes a curated native wrapper set. Use only the `browserpaw_*` tools listed below; methods outside this set are unavailable here.
+Start with the shortest path that fits. When unsure, run `browserpaw search INTENT --brief --limit 3` offline, then `browserpaw help COMMAND` for one result. `browserpaw help` lists groups.
 
-## Workflow
+## Choose a path
 
-1. Inspect existing pages with `browserpaw_get_windows_and_tabs`. Reuse a suitable page or open one in the background with `browserpaw_navigate`.
-2. For durable work, call `browserpaw_task` with `start`, then `open`. Keep the returned task ID and finish it in `finally` with `browserpaw_task`.
-3. Before rediscovering a site, call `browserpaw_skill` with `find`. Run only a matching verified skill with new inputs. There is no permission to skip live result verification.
-4. Observe with `browserpaw_read_dom`, `browserpaw_grep`, or `browserpaw_scroll_until_found`. Act only on refs from the current observation.
-5. Use `browserpaw_fill_index` for one input and `browserpaw_batch_actions` for predictable multi-step flows. Verify the business result after acting.
-6. Close only task-owned temporary pages with explicit tab IDs and task identity.
+- **Site read** — `browserpaw route URL --run` infers inputs for a unique trusted reader. Omit `--run` to preview. Use `--id ID` for ties. Check `matchedRecipes` on open/observe before searching again. For other workflows use `recipe show ID` then `recipe run ID key=value...`.
+- **Public research** — `websearch QUERY --fetch 3 --json` or `webfetch URL --json` needs no tab. Switch to a browser for `fallbackUrls`, JS, login or interactions.
+- **Current page or UI** — Use native commands directly for existing state, missing data or unsupported URLs. `tabs` identifies an existing `--tab ID`. Readers can open a separate page.
 
-## Wrapper Set
+## Interactive tasks
 
-- Task and learning: `browserpaw_task`, `browserpaw_skill`
-- Navigation and tabs: `browserpaw_navigate`, `browserpaw_get_windows_and_tabs`, `browserpaw_switch_tab`, `browserpaw_close_tabs`
-- Observation and extraction: `browserpaw_read_dom`, `browserpaw_grep`, `browserpaw_scroll_until_found`, `browserpaw_get_markdown`
-- Actions: `browserpaw_interact_index`, `browserpaw_fill_index`, `browserpaw_batch_actions`, `browserpaw_smart_scroll`
-- Visual and media: `browserpaw_screenshot`, `browserpaw_inspect_media`
-- Optional on-page autonomy: `browserpaw_act_toward_goal`
-- Contract lookup: `browserpaw_tool_docs`
+```text
+browserpaw task start research --json
+browserpaw open https://example.com --task TASK_ID --observe --json
+browserpaw click REF --task TASK_ID
+browserpaw observe --text-diff --task TASK_ID
+browserpaw task finish --task TASK_ID
+```
 
-See [tool matrix](references/tool-matrix.md) for key arguments and [troubleshooting](references/troubleshooting.md) for plugin diagnostics.
+Keep the task ID. `task borrow ID --task TASK_ID` preserves existing pages. Verify writes before `task finish`. Use `ask-human` for challenges, login or confirmation. After exit 4, check `task status` and re-observe before any retry. Cancellation cannot undo dispatched actions.
 
-## Safety Rules
+## Read less and act precisely
 
-- Refs are positive integers and expire after navigation or node replacement. Never invent an index.
-- A strict ambiguity error requires a more specific target; do not pick the first match.
-- Unknown or timed-out mutations are `retry:false`. Observe before any new action.
-- Never treat a trusted event, login-wall change, or HTTP response as proof of task completion.
-- CAPTCHA, Cloudflare challenge, 2FA, payment, and login walls require the human user.
-- Do not close user pages. Durable tasks survive a disconnected Hermes session.
+- Scope `observe` with `--main --viewport --exclude CSS`. Use `--delta` or `--text-diff` for changes. `treePreview` is partial. Read `text REF` or page full snapshots via `--cursor N` from `data.nextCursor`.
+- Use fresh refs or strict CSS/text/role/label targets, plus `--frame ID` when known. Re-observe after navigation or replacement. For pending navigation inspect the tab, then `task resume --task TASK_ID --adopt --observe`.
+- Check `blockingOverlays` for a verified `closeRef` or use `dismiss --max 1` and inspect changes. Never infer consent or discard edits.
+- `wait --text TEXT` or `wait --url PATTERN` verifies state. Group predictable commands with `batch --steps` (stop on error). Multiline input uses `fill TARGET --input FILE`. Scroll virtual lists incrementally and deduplicate.
+- Inspect screenshot files before `click @X,Y --capture ID` on the same unchanged tab. Discover resources on demand with `text --media`. Use `download REF` or `download --url URL --out DIR`. Respect DRM.
+- With `--json`, read `data` and follow `resultPath` for large output. Reserve `eval` for explicit scripts. Verify effects, including navigation.
 
-## Recovery
+## On demand
 
-- Stale ref: observe the current document again.
-- Dynamic feed: use `browserpaw_scroll_until_found` or `browserpaw_grep` before manual scrolling.
-- Modal or overlay: isolate it through `browserpaw_read_dom`; take over from the returned candidates.
-- Ambiguous on-page goal: use the `currentElements` attached to `browserpaw_act_toward_goal`, then call an indexed wrapper without another DOM read.
-- Plugin connection failure: follow [troubleshooting](references/troubleshooting.md).
+`context --no-browser` lists local state. `help learn` covers opt-in learning. Promote only to candidates and validate read-only steps before activation. Never store secrets, refs or tab IDs in workflows. Keep network output redacted.
+
+Check `browserpaw status` for connection issues. [Setup](references/SETUP-GUIDE.md) · [Troubleshooting](references/TROUBLESHOOTING.md) · [Commands](references/commands.md) · [Recipes](references/recipe-contract.md) · [Research](references/web-research.md) · [Browser data](references/browser-data.md) · [Debugging](references/debugging.md)

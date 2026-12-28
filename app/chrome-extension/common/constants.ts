@@ -5,13 +5,8 @@
 
 // Native Host Configuration
 export const NATIVE_HOST = {
-  NAME: 'com.chromemcp.nativehost',
-  DEFAULT_PORT: 12306,
-} as const;
-
-// Chrome Extension Icons
-export const ICONS = {
-  NOTIFICATION: 'icon/48.png',
+  NAME: 'com.browserpaw.nativehost',
+  DEFAULT_PORT: 12307,
 } as const;
 
 // Timeouts and Delays (in milliseconds)
@@ -52,31 +47,6 @@ export const SUCCESS_MESSAGES = {
   CONNECTION_ESTABLISHED: 'Connection established',
   SERVER_STARTED: 'Server started successfully',
   SERVER_STOPPED: 'Server stopped successfully',
-} as const;
-
-// External Links
-export const LINKS = {
-  TROUBLESHOOTING:
-    'https://github.com/GoldenLoaf24h/browserpaw/blob/master/docs/TROUBLESHOOTING.md',
-} as const;
-
-// File Extensions and MIME Types
-export const FILE_TYPES = {
-  STATIC_EXTENSIONS: [
-    '.css',
-    '.js',
-    '.png',
-    '.jpg',
-    '.jpeg',
-    '.gif',
-    '.svg',
-    '.ico',
-    '.woff',
-    '.woff2',
-    '.ttf',
-  ],
-  FILTERED_MIME_TYPES: ['text/html', 'text/css', 'text/javascript', 'application/javascript'],
-  IMAGE_FORMATS: ['png', 'jpeg'] as const,
 } as const;
 
 // Network Filtering
@@ -211,15 +181,5 @@ export const NETWORK_FILTERS = {
 export const STORAGE_KEYS = {
   SERVER_STATUS: 'serverStatus',
   NATIVE_SERVER_PORT: 'nativeServerPort',
-  INSTANCE_NAME: 'instanceName',
   NATIVE_AUTO_CONNECT_ENABLED: 'nativeAutoConnectEnabled',
-  USER_PREFERENCES: 'userPreferences',
-  // Record & Replay storage keys
-  RR_FLOWS: 'rr_flows',
-  RR_RUNS: 'rr_runs',
-  RR_PUBLISHED: 'rr_published_flows',
-  RR_SCHEDULES: 'rr_schedules',
-  RR_TRIGGERS: 'rr_triggers',
-  // Persistent recording state (guards resume across navigations/service worker restarts)
-  RR_RECORDING_STATE: 'rr_recording_state',
 } as const;

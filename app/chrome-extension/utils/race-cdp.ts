@@ -72,6 +72,8 @@ export function isCdpOutcomeUncertainError(err: unknown): boolean {
 
 export type CdpMouseDispatch = (params: Record<string, unknown>) => Promise<unknown>;
 
+export const COMPENSATING_RELEASE_TIMEOUT_MS = 400;
+
 export interface MousePressGuard {
   /** Dispatches the press; compensation is armed before dispatch because a timed-out press may still land. */
   press(params: Record<string, unknown>): Promise<void>;
@@ -90,6 +92,7 @@ export interface MousePressGuard {
 export function createMousePressGuard(
   dispatch: CdpMouseDispatch,
   releaseParams: Record<string, unknown>,
+  compensateDispatch: CdpMouseDispatch = dispatch,
 ): MousePressGuard {
   let pressAttempted = false;
   let released = false;
@@ -117,7 +120,7 @@ export function createMousePressGuard(
       try {
         // Always state the released bitmask explicitly, even for callers whose
         // normal release omitted `buttons`.
-        await dispatch({ ...releaseParams, buttons: 0 });
+        await compensateDispatch({ ...releaseParams, buttons: 0 });
       } catch {
         // Best effort only: the caller's original error must survive.
       }
@@ -133,10 +136,12 @@ export async function dispatchMousePressRelease(
   dispatch: CdpMouseDispatch,
   pressParams: Record<string, unknown>,
   releaseParams?: Record<string, unknown>,
+  compensateDispatch: CdpMouseDispatch = dispatch,
 ): Promise<void> {
   const guard = createMousePressGuard(
     dispatch,
     releaseParams ?? { ...pressParams, type: 'mouseReleased', buttons: 0 },
+    compensateDispatch,
   );
   try {
     await guard.press(pressParams);
@@ -149,6 +154,9 @@ export async function dispatchMousePressRelease(
 export function createDialogInterruptResponse(err: DialogOpenedError | DialogInfo) {
   const dialog = err instanceof DialogOpenedError ? err.dialog : err;
   const dispatchUnknown = !(err instanceof DialogOpenedError) || err.dispatchStage !== 'before';
+  const errorMessage = dispatchUnknown
+    ? `Dialog opened (${dialog.type}): ${dialog.message}`
+    : `Blocked by open ${dialog.type} dialog: ${dialog.message}`;
   return {
     content: [
       {
@@ -156,7 +164,14 @@ export function createDialogInterruptResponse(err: DialogOpenedError | DialogInf
         text: JSON.stringify({
           success: false,
           status: dispatchUnknown ? 'unknown' : 'blocked',
-          retry: !dispatchUnknown,
+          error: errorMessage,
+          requestDispatched: dispatchUnknown,
+          // A native dialog blocks the action until the caller resolves it with
+          // `browserpaw dialog accept|dismiss`. Retrying before that just re-blocks,
+          // so the tool-level flag stays false to match the CLI's no-retry receipt
+          // instead of advertising a blind retry. Dispatch state remains visible via
+          // `interaction.execution` and `requestDispatched`.
+          retry: false,
           interaction: {
             execution: {
               status: dispatchUnknown ? 'unknown' : 'not_dispatched',

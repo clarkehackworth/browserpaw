@@ -184,10 +184,25 @@ describe('dom-indexer regressions', () => {
       if (method === 'Input.dispatchMouseEvent') dispatched.push(params || {});
       return {};
     }) as any);
+    vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
+      async (_target: any, fnName: string) => {
+        if (fnName === 'inPageGetScrollState') {
+          return [
+            {
+              result: { scrollX: 0, scrollY: 0, viewportWidth: 1280, viewportHeight: 800 },
+            },
+          ] as any;
+        }
+        if (fnName === 'inPageCheckOcclusion') {
+          return [{ result: { x: 30, y: 40 } }] as any;
+        }
+        return [{ result: true }] as any;
+      },
+    );
 
     const res = await clickTool.execute({ tabId: 77, coordinate: { x: 30, y: 40 }, double: true });
 
-    expect(res.isError).toBe(false);
+    expect(res.isError, JSON.stringify(res.content)).toBe(false);
     const presses = dispatched.filter((e) => e.type === 'mousePressed');
     expect(presses.map((e) => e.clickCount)).toEqual([1, 2]);
     expect(dispatched.filter((e) => e.type === 'mouseReleased').map((e) => e.clickCount)).toEqual([
@@ -375,28 +390,35 @@ describe('dom-indexer regressions', () => {
 
   describe('ping action keyed on the injected file set', () => {
     it('is stable for the same file set and distinct across file sets', () => {
-      const a = pingActionForFiles(['inject-scripts/click-helper.js']);
-      const b = pingActionForFiles(['inject-scripts/click-helper.js']);
-      const c = pingActionForFiles(['inject-scripts/fill-helper.js']);
+      const a = pingActionForFiles(['inject-scripts/keyboard-helper.js']);
+      const b = pingActionForFiles(['inject-scripts/keyboard-helper.js']);
+      const c = pingActionForFiles(['inject-scripts/network-helper.js']);
 
       expect(a).toBe(b);
       expect(a).not.toBe(c);
       expect(a.startsWith(PING_ACTION_PREFIX)).toBe(true);
     });
 
-    it('every shipped helper answers the mcp_ping_ prefix so no tool waits out the 300ms timeout', async () => {
+    it('every shipped helper answers only its own file-specific mcp_ping action without wildcard hijacking', async () => {
       const fs = await import('node:fs');
       const dir = 'inject-scripts';
       const helpers = fs
         .readdirSync(dir)
         .filter((f: string) => f.endsWith('.js') && f !== 'inject-bridge.js');
 
-      // interactive-elements-helper and inject-bridge were removed with the
-      // userscript/inject-script dead-code cleanup; 8 helpers remain shipped.
-      expect(helpers.length).toBeGreaterThanOrEqual(8);
+      // Removed legacy helpers are not part of the shipped injection contract.
+      expect(helpers.length).toBeGreaterThanOrEqual(4);
       for (const helper of helpers) {
         const src = fs.readFileSync(`${dir}/${helper}`, 'utf-8');
-        expect(src.includes('mcp_ping_'), `${helper} must answer the file-set ping`).toBe(true);
+        const expectedPing = pingActionForFiles([`inject-scripts/${helper}`]);
+        expect(
+          src.includes(expectedPing),
+          `${helper} must answer its exact ping action ${expectedPing}`,
+        ).toBe(true);
+        expect(
+          src.includes("startsWith('mcp_ping_')"),
+          `${helper} must not hijack other helpers via startsWith('mcp_ping_')`,
+        ).toBe(false);
       }
     });
   });

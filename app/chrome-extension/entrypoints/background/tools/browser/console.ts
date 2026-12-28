@@ -1,11 +1,70 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
+import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteTab,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { consoleBuffer, BufferedConsoleMessage, BufferedConsoleException } from './console-buffer';
+import { consoleBuffer } from './console-buffer';
 import { isPopupUrl } from '@/utils/popup-guard';
+import { isErrorLevel, matchesPattern } from './console-shared';
+import { isSensitiveKey, sanitizeText, sanitizeValue } from '@/utils/output-sanitizer';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 const DEFAULT_MAX_MESSAGES = 100;
+const MAX_REDACTION_INPUT_CHARS = 16 * 1024;
+
+function redactConsoleText(text: string | undefined): string | undefined {
+  if (typeof text !== 'string' || !text) return text;
+  // Truncate before sanitization so very large log lines stay bounded; the
+  // regex/Base64 scans are linear but there is no reason to walk the whole tail.
+  const bounded =
+    text.length > MAX_REDACTION_INPUT_CHARS ? text.slice(0, MAX_REDACTION_INPUT_CHARS) : text;
+  return sanitizeText(bounded).text;
+}
+
+function redactConsoleValue(value: unknown): unknown {
+  return sanitizeValue(value).value;
+}
+
+/**
+ * Prepare a CDP RemoteObject console argument for redaction.
+ *
+ * `Runtime.consoleAPICalled` objects carry `objectId` (a live handle we must not
+ * keep) and `preview.properties` shaped as `{ name, value }`. `sanitizeValue`
+ * only looks at object keys, so a preview entry `{ name: 'password', value:
+ * 'hunter2' }` would leak the plaintext. Strip the handle, drop `customPreview`
+ * markup, and redact each previewed property by its declared name.
+ */
+export function sanitizeConsoleApiArg(arg: unknown): unknown {
+  if (!arg || typeof arg !== 'object') return arg;
+  const {
+    objectId: _objectId,
+    customPreview: _customPreview,
+    preview,
+    ...rest
+  } = arg as Record<string, unknown>;
+  if (preview && typeof preview === 'object') {
+    const { properties, ...previewRest } = preview as Record<string, unknown>;
+    if (Array.isArray(properties)) {
+      (previewRest as Record<string, unknown>).properties = properties.map((property) => {
+        if (!property || typeof property !== 'object') return property;
+        const entry = property as Record<string, unknown>;
+        const name = typeof entry.name === 'string' ? entry.name : '';
+        return name && isSensitiveKey(name) ? { ...entry, value: '<redacted>' } : entry;
+      });
+    }
+    return { ...rest, preview: previewRest };
+  }
+  return rest;
+}
+
+export function sanitizeConsoleApiArgs(args: unknown[]): unknown[] {
+  return args.map((arg) => sanitizeConsoleApiArg(arg));
+}
 
 type ConsoleMode = 'snapshot' | 'buffer' | 'stop';
 
@@ -22,6 +81,7 @@ interface ConsoleToolParams {
   clear?: boolean; // Clear before reading
   clearAfterRead?: boolean; // Clear after reading (mcp-tools.js style)
   pattern?: string;
+  levels?: string[];
   onlyErrors?: boolean;
   limit?: number;
   waitMs?: number;
@@ -67,6 +127,7 @@ interface ConsoleResult {
   messageLimitReached: boolean;
   droppedMessageCount: number;
   droppedExceptionCount: number;
+  truncated: boolean;
 }
 
 // Helper functions
@@ -90,26 +151,33 @@ function parseRegexPattern(pattern?: string): RegExp | undefined {
   }
 }
 
-function matchesPattern(pattern: RegExp, text: string): boolean {
-  pattern.lastIndex = 0;
-  return pattern.test(text);
-}
-
-function isErrorLevel(level?: string): boolean {
-  const normalized = (level || '').toLowerCase();
-  return normalized === 'error' || normalized === 'assert';
+function isSelectedLevel(level: string | undefined, levels?: string[]): boolean {
+  if (!levels?.length) return true;
+  const normalized = String(level || '').toLowerCase();
+  return levels.some((candidate) =>
+    candidate === 'warn'
+      ? normalized === 'warning' || normalized === 'warn'
+      : candidate === normalized,
+  );
 }
 
 function applyResultFilters(
   result: ConsoleResult,
-  options: { pattern?: RegExp; onlyErrors?: boolean; includeExceptions: boolean },
+  options: {
+    pattern?: RegExp;
+    onlyErrors?: boolean;
+    levels?: string[];
+    includeExceptions: boolean;
+  },
 ): ConsoleResult {
-  const { pattern, onlyErrors = false, includeExceptions } = options;
+  const { pattern, onlyErrors = false, levels, includeExceptions } = options;
 
   let messages = result.messages;
   if (onlyErrors) {
     messages = messages.filter((m) => isErrorLevel(m.level));
   }
+  if (levels?.length)
+    messages = messages.filter((message) => isSelectedLevel(message.level, levels));
   if (pattern) {
     messages = messages.filter((m) => matchesPattern(pattern, m.text || ''));
   }
@@ -147,7 +215,7 @@ function formatDebuggerConflictMessage(tabId: number, originalMessage: string): 
 class ConsoleTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CONSOLE;
 
-  async execute(args: ConsoleToolParams): Promise<ToolResult> {
+  async execute(args: ConsoleToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const {
       url,
       tabId,
@@ -161,11 +229,13 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       clearAfterRead = false,
       pattern,
       onlyErrors = false,
+      levels,
       limit,
     } = args;
 
     let targetTab: chrome.tabs.Tab;
     let targetTabId: number | undefined;
+    let createdTab: chrome.tabs.Tab | undefined;
 
     // Guard against popup.html
     if (url && isPopupUrl(url)) {
@@ -192,7 +262,15 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         targetTab = t;
       } else if (url) {
         // Navigate to the specified URL (background by default)
-        targetTab = await this.navigateToUrl(url, background !== false, windowId);
+        targetTab = await this.navigateToUrl(
+          url,
+          background !== false,
+          windowId,
+          context?.agentSitePolicy,
+          (tab) => {
+            createdTab = tab;
+          },
+        );
       } else {
         // ARCH-05: Use session TabAffinity resolution
         targetTab = await this.resolveAffinityTab({ windowId, sessionId });
@@ -203,6 +281,10 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       }
 
       targetTabId = targetTab.id;
+      if (context?.agentSitePolicy) {
+        const current = await chrome.tabs.get(targetTabId).catch(() => undefined);
+        assertAgentSiteTab(context.agentSitePolicy, current);
+      }
 
       // Determine mode: buffer param is alias for mode="buffer"
       const resolvedMode: ConsoleMode =
@@ -224,7 +306,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
             ? `Console buffer stopped for tab ${targetTabId}.`
             : `No console buffer was active for tab ${targetTabId}.`,
           tabId: targetTabId,
-          tabUrl: targetTab.url || '',
+          tabUrl: scrubUrl(targetTab.url || ''),
           tabTitle: targetTab.title || '',
           stopped,
           isCapturing: consoleBuffer.isCapturing(targetTabId),
@@ -257,6 +339,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         const read = consoleBuffer.read(targetTabId, {
           pattern: compiledPattern,
           onlyErrors,
+          levels,
           limit: effectiveLimit,
           includeExceptions,
         });
@@ -299,6 +382,12 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           messageLimitReached: read.messageLimitReached,
           droppedMessageCount: read.droppedMessageCount,
           droppedExceptionCount: read.droppedExceptionCount,
+          truncated:
+            read.messageLimitReached ||
+            read.droppedMessageCount > 0 ||
+            read.droppedExceptionCount > 0 ||
+            read.messages.some((entry) => entry.truncated) ||
+            read.exceptions.some((entry) => entry.truncated),
         };
 
         return {
@@ -325,6 +414,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       const filtered = applyResultFilters(result, {
         pattern: compiledPattern,
         onlyErrors,
+        levels,
         includeExceptions,
       });
 
@@ -333,6 +423,10 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         isError: false,
       };
     } catch (error: unknown) {
+      if (error instanceof AgentSitePolicyError)
+        return agentSitePolicyResult(error, Boolean(createdTab), {
+          ...(createdTab && { created: true, tabId: createdTab.id, windowId: createdTab.windowId }),
+        });
       console.error('ConsoleTool: Critical error during execute:', error);
       const msg = error instanceof Error ? error.message : String(error);
       if (typeof targetTabId === 'number' && isDebuggerConflictError(error)) {
@@ -346,6 +440,8 @@ class ConsoleTool extends BaseBrowserToolExecutor {
     url: string,
     background = true,
     windowId?: number,
+    policy?: AgentSitePolicy,
+    onCreated?: (tab: chrome.tabs.Tab) => void,
   ): Promise<chrome.tabs.Tab> {
     if (isPopupUrl(url)) {
       throw new Error(
@@ -357,6 +453,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
 
     if (existingTabs.length > 0 && existingTabs[0]?.id) {
       const tab = existingTabs[0];
+      if (policy) assertAgentSiteTab(policy, tab);
       if (background === false) {
         // Activate the existing tab only if background is explicitly false
         await chrome.tabs.update(tab.id!, { active: true });
@@ -368,6 +465,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       const createInfo: chrome.tabs.CreateProperties = { url, active: background === false };
       if (typeof windowId === 'number') createInfo.windowId = windowId;
       const newTab = await chrome.tabs.create(createInfo);
+      onCreated?.(newTab);
       // Wait for tab to be ready
       await this.waitForTabReady(newTab.id!);
       return newTab;
@@ -453,6 +551,8 @@ class ConsoleTool extends BaseBrowserToolExecutor {
     const messages: ConsoleMessage[] = [];
     const exceptions: ConsoleException[] = [];
     let limitReached = false;
+    let droppedMessageCount = 0;
+    let droppedExceptionCount = 0;
 
     try {
       // Get tab information
@@ -469,7 +569,12 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         if (source.tabId !== tabId) return;
 
         if (method === 'Log.entryAdded' && params?.entry) {
-          collectedMessages.push(params.entry);
+          if (collectedMessages.length < maxMessages) {
+            collectedMessages.push(params.entry);
+          } else {
+            droppedMessageCount += 1;
+            limitReached = true;
+          }
         } else if (method === 'Runtime.consoleAPICalled' && params) {
           // Convert Runtime.consoleAPICalled to Log.entryAdded format
           const logEntry = {
@@ -482,13 +587,23 @@ class ConsoleTool extends BaseBrowserToolExecutor {
             stackTrace: params.stackTrace,
             args: params.args,
           };
-          collectedMessages.push(logEntry);
+          if (collectedMessages.length < maxMessages) {
+            collectedMessages.push(logEntry);
+          } else {
+            droppedMessageCount += 1;
+            limitReached = true;
+          }
         } else if (
           method === 'Runtime.exceptionThrown' &&
           includeExceptions &&
           params?.exceptionDetails
         ) {
-          collectedExceptions.push(params.exceptionDetails);
+          if (collectedExceptions.length < maxMessages) {
+            collectedExceptions.push(params.exceptionDetails);
+          } else {
+            droppedExceptionCount += 1;
+            limitReached = true;
+          }
         }
       };
 
@@ -593,24 +708,27 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           const message: ConsoleMessage = {
             timestamp: entry.timestamp,
             level: entry.level || 'log',
-            text: entry.text || '',
+            text: redactConsoleText(entry.text || '') || '',
             source: entry.source,
-            url: entry.url,
+            url: entry.url ? scrubUrl(entry.url) : entry.url,
             lineNumber: entry.lineNumber,
           };
 
           if (entry.stackTrace) {
-            message.stackTrace = entry.stackTrace;
+            message.stackTrace = redactConsoleValue(entry.stackTrace);
           }
 
           if (entry.args && Array.isArray(entry.args)) {
-            message.args = entry.args;
-            // Attempt deep serialization for better fidelity
+            // Sanitize the CDP RemoteObjects first: strip objectId/customPreview and
+            // redact preview.properties by name, then run the generic redactor.
+            message.args = redactConsoleValue(sanitizeConsoleApiArgs(entry.args)) as any[];
+            // Attempt deep serialization for better fidelity. Use the raw args so
+            // the live objectId handles still resolve; the result is plain values.
             const serialized: any[] = [];
             for (const a of entry.args) {
               serialized.push(await serializeArg(a));
             }
-            message.argsSerialized = serialized;
+            message.argsSerialized = redactConsoleValue(serialized) as any[];
           }
 
           messages.push(message);
@@ -621,16 +739,18 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           const exception: ConsoleException = {
             timestamp: Date.now(),
             text:
-              exceptionDetails.text ||
-              exceptionDetails.exception?.description ||
-              'Unknown exception',
-            url: exceptionDetails.url,
+              redactConsoleText(
+                exceptionDetails.text ||
+                  exceptionDetails.exception?.description ||
+                  'Unknown exception',
+              ) || 'Unknown exception',
+            url: exceptionDetails.url ? scrubUrl(exceptionDetails.url) : exceptionDetails.url,
             lineNumber: exceptionDetails.lineNumber,
             columnNumber: exceptionDetails.columnNumber,
           };
 
           if (exceptionDetails.stackTrace) {
-            exception.stackTrace = exceptionDetails.stackTrace;
+            exception.stackTrace = redactConsoleValue(exceptionDetails.stackTrace);
           }
 
           exceptions.push(exception);
@@ -672,7 +792,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         success: true,
         message: `Console capture completed for tab ${tabId}. ${messages.length} messages, ${exceptions.length} exceptions captured.`,
         tabId,
-        tabUrl: tab.url || '',
+        tabUrl: scrubUrl(tab.url || ''),
         tabTitle: tab.title || '',
         captureStartTime: startTime,
         captureEndTime: endTime,
@@ -682,8 +802,9 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         messageCount: messages.length,
         exceptionCount: exceptions.length,
         messageLimitReached: limitReached,
-        droppedMessageCount: 0,
-        droppedExceptionCount: 0,
+        droppedMessageCount,
+        droppedExceptionCount,
+        truncated: limitReached,
       };
     } catch (error: any) {
       console.error(`ConsoleTool: Error capturing console messages for tab ${tabId}:`, error);

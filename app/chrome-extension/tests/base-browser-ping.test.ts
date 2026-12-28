@@ -8,8 +8,8 @@ class TestBrowserExecutor extends BaseBrowserToolExecutor {
     return { content: [], isError: false };
   }
 
-  inject(tabId: number, files: string[]) {
-    return this.injectContentScript(tabId, files);
+  inject(tabId: number, files: string[], injectImmediately = false) {
+    return this.injectContentScript(tabId, files, injectImmediately);
   }
 }
 
@@ -41,7 +41,9 @@ describe('injectContentScript ping handling', () => {
       new Error('Could not establish connection. Receiving end does not exist.'),
     );
 
-    await expect(executor.inject(101, ['inject-scripts/click-helper.js'])).resolves.toBeUndefined();
+    await expect(
+      executor.inject(101, ['inject-scripts/keyboard-helper.js']),
+    ).resolves.toBeUndefined();
 
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
     expect(consoleError).not.toHaveBeenCalled();
@@ -53,7 +55,9 @@ describe('injectContentScript ping handling', () => {
       new Error('Cannot access contents of the page'),
     );
 
-    await expect(executor.inject(102, ['inject-scripts/fill-helper.js'])).resolves.toBeUndefined();
+    await expect(
+      executor.inject(102, ['inject-scripts/keyboard-helper.js']),
+    ).resolves.toBeUndefined();
 
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
     expect(consoleError).toHaveBeenCalledWith(
@@ -89,5 +93,30 @@ describe('injectContentScript ping handling', () => {
     );
 
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it('treats closed message port from another helper listener as an expected miss without error noise', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(chrome.tabs.sendMessage).mockRejectedValue(
+      new Error('The message port closed before a response was received.'),
+    );
+
+    await expect(
+      executor.inject(105, ['inject-scripts/screenshot-helper.js']),
+    ).resolves.toBeUndefined();
+
+    expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it('bypasses cache and ping when injectImmediately is true for forced re-injection', async () => {
+    vi.mocked(chrome.tabs.sendMessage).mockResolvedValue({ status: 'pong' });
+
+    await executor.inject(106, ['inject-scripts/screenshot-helper.js'], false);
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+
+    await executor.inject(106, ['inject-scripts/screenshot-helper.js'], true);
+    expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
+    expect(chrome.tabs.sendMessage).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,7 +1,38 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { tabGroupManager } from './tab-group-manager';
+import { assertAgentSiteTab, type AgentSitePolicy } from '@/common/agent-policy';
+import { scrubUrl } from '@/utils/url-sanitizer';
+
+const TRANSIENT_TAB_EDIT_LOCK_RE = /tabs cannot be edited right now/i;
+
+async function retryTransientTabEdit<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (attempt >= maxAttempts || !TRANSIENT_TAB_EDIT_LOCK_RE.test(message)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+function isTabAllowed(policy: AgentSitePolicy | undefined, tab: chrome.tabs.Tab): boolean {
+  if (!policy) return true;
+  try {
+    assertAgentSiteTab(policy, tab);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface TabGroupCreateParams {
   tabIds: number[];
@@ -45,12 +76,12 @@ export class TabGroupCreateTool extends BaseBrowserToolExecutor {
       };
       if (typeof args.groupId === 'number' && args.groupId > 0) {
         groupOptions.groupId = args.groupId;
-      }
-      if (typeof args.windowId === 'number' && args.windowId > 0) {
-        groupOptions.createProperties = { windowId: args.windowId };
+      } else {
+        const windowId = args.windowId ?? (await chrome.tabs.get(args.tabIds[0])).windowId;
+        groupOptions.createProperties = { windowId };
       }
 
-      const groupId = await chrome.tabs.group(groupOptions);
+      const groupId = await retryTransientTabEdit(() => chrome.tabs.group(groupOptions));
 
       // Update group styling/title if specified
       if (args.title !== undefined || args.color !== undefined || args.collapsed !== undefined) {
@@ -59,7 +90,7 @@ export class TabGroupCreateTool extends BaseBrowserToolExecutor {
         if (args.color !== undefined) updateProps.color = args.color;
         if (args.collapsed !== undefined) updateProps.collapsed = args.collapsed;
 
-        await chrome.tabGroups.update(groupId, updateProps);
+        await retryTransientTabEdit(() => chrome.tabGroups.update(groupId, updateProps));
       }
 
       await tabGroupManager.registerManagedGroup(groupId, args.title);
@@ -110,7 +141,9 @@ export class TabGroupUpdateTool extends BaseBrowserToolExecutor {
       if (args.color !== undefined) updateProps.color = args.color;
       if (args.collapsed !== undefined) updateProps.collapsed = args.collapsed;
 
-      const group = await chrome.tabGroups.update(args.groupId, updateProps);
+      const group = await retryTransientTabEdit(() =>
+        chrome.tabGroups.update(args.groupId, updateProps),
+      );
 
       return {
         content: [
@@ -143,8 +176,9 @@ export class TabGroupUpdateTool extends BaseBrowserToolExecutor {
 export class TabGroupListTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.TAB_GROUP_LIST;
 
-  async execute(args: TabGroupListParams = {}): Promise<ToolResult> {
+  async execute(args: TabGroupListParams = {}, context?: ToolCallContext): Promise<ToolResult> {
     try {
+      const sitePolicy = context?.agentSitePolicy;
       const query: chrome.tabGroups.QueryInfo = {};
       if (typeof args.windowId === 'number' && args.windowId > 0) {
         query.windowId = args.windowId;
@@ -157,12 +191,15 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
       const enrichedGroups = await Promise.all(
         groups.map(async (group) => {
           const tabs = await chrome.tabs.query({ groupId: group.id });
-          const tabIds = tabs.map((t) => t.id).filter((id): id is number => typeof id === 'number');
-          const tabDetails = tabs.map((t) => ({
+          const visibleTabs = tabs.filter((tab) => isTabAllowed(sitePolicy, tab));
+          const tabIds = visibleTabs
+            .map((t) => t.id)
+            .filter((id): id is number => typeof id === 'number');
+          const tabDetails = visibleTabs.map((t) => ({
             id: t.id,
             index: t.index,
             title: t.title,
-            url: t.url,
+            url: t.url ? scrubUrl(t.url) : t.url,
             active: t.active,
             pinned: t.pinned,
             favIconUrl: t.favIconUrl,
@@ -174,6 +211,9 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
           };
         }),
       );
+      const visibleGroups = sitePolicy
+        ? enrichedGroups.filter((group) => group.tabs.length > 0)
+        : enrichedGroups;
 
       return {
         content: [
@@ -182,8 +222,8 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
             text: JSON.stringify(
               {
                 success: true,
-                count: enrichedGroups.length,
-                groups: enrichedGroups,
+                count: visibleGroups.length,
+                groups: visibleGroups,
               },
               null,
               2,
@@ -212,10 +252,7 @@ export class TabGroupUngroupTool extends BaseBrowserToolExecutor {
     }
 
     try {
-      await chrome.tabs.ungroup(args.tabIds);
-      for (const tabId of args.tabIds) {
-        await tabGroupManager.releaseAgentTab(tabId);
-      }
+      await retryTransientTabEdit(() => chrome.tabs.ungroup(args.tabIds));
       await tabGroupManager.cleanupEmptyOrOrphanGroups().catch(() => {});
       setTimeout(() => {
         tabGroupManager.cleanupEmptyOrOrphanGroups().catch(() => {});
@@ -268,13 +305,24 @@ export class TabGroupCloseTool extends BaseBrowserToolExecutor {
         return createErrorResponse(`Tab group with ID ${args.groupId} does not exist`);
       }
 
+      if (!(await tabGroupManager.isManagedGroup(args.groupId)))
+        return createErrorResponse('Only groups managed by BrowserPaw can be closed.');
       const tabs = await chrome.tabs.query({ groupId: args.groupId });
       const tabIds = tabs.map((t) => t.id).filter((id): id is number => typeof id === 'number');
-
-      await tabGroupManager.closeManagedGroup(args.groupId);
-      setTimeout(() => {
-        tabGroupManager.cleanupEmptyOrOrphanGroups().catch(() => {});
-      }, 150);
+      if (!(await tabGroupManager.closeManagedGroup(args.groupId)))
+        return {
+          content: [],
+          isError: true,
+          structuredContent: {
+            status: 'unknown',
+            success: false,
+            requestDispatched: true,
+            retry: false,
+            error: 'The group close could not be confirmed. Inspect tabs before acting again.',
+          },
+        };
+      const remaining = new Set((await chrome.tabs.query({})).map((tab) => tab.id));
+      const closedTabIds = tabIds.filter((id) => !remaining.has(id));
 
       return {
         content: [
@@ -283,10 +331,11 @@ export class TabGroupCloseTool extends BaseBrowserToolExecutor {
             text: JSON.stringify(
               {
                 success: true,
-                message: `Successfully closed tab group ${args.groupId} (${tabIds.length} tab(s) closed)`,
+                message: `Closed managed tab group ${args.groupId}`,
                 groupId: args.groupId,
-                closedTabCount: tabIds.length,
-                closedTabIds: tabIds,
+                closedTabCount: closedTabIds.length,
+                closedTabIds,
+                preservedTabIds: tabIds.filter((id) => remaining.has(id)),
               },
               null,
               2,

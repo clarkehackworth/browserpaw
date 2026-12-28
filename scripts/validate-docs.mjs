@@ -4,10 +4,91 @@ import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Strips code fences and inline code blocks from markdown to avoid false-positive links.
+ * Strips fenced code blocks (both backtick and tilde fences, tracking the fence
+ * character and length) and inline code from markdown to avoid false-positive
+ * links, headings, and anchors.
  */
+export function stripFencedCodeBlocks(content) {
+  const lines = content.split(/\r?\n/);
+  const output = [];
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      const close = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+      }
+      output.push('');
+      continue;
+    }
+    const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    if (open) {
+      fence = { char: open[1][0], length: open[1].length };
+      output.push('');
+      continue;
+    }
+    output.push(line);
+  }
+  return output.join('\n');
+}
+
 export function stripCodeBlocks(content) {
-  return content.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+  return stripFencedCodeBlocks(content).replace(/`[^`\n]+`/g, '');
+}
+
+function normalizeReferenceLabel(label) {
+  return label.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function collectReferenceDefinitions(content) {
+  const stripped = stripCodeBlocks(content);
+  const definitions = new Map();
+  const defRegex = /^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))/gm;
+  for (const match of stripped.matchAll(defRegex)) {
+    const label = normalizeReferenceLabel(match[1]);
+    if (!definitions.has(label)) {
+      definitions.set(label, (match[2] || match[3] || '').trim());
+    }
+  }
+  return definitions;
+}
+
+/**
+ * Extracts GitHub-style heading anchors plus explicit HTML anchors from a
+ * Markdown document.
+ */
+export function collectMarkdownAnchors(content) {
+  // Keep inline code text in headings: GitHub slugifies `browserpaw` as
+  // "browserpaw", not as an empty heading.
+  const stripped = stripFencedCodeBlocks(content);
+  const anchors = new Set();
+  const slugger = (text) =>
+    text
+      .replace(/<[^>]+>/g, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/[`*_~]/g, '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, '')
+      .replace(/\s/g, '-');
+
+  const seen = new Map();
+  const addHeadingAnchor = (base) => {
+    if (!base) return;
+    const count = seen.get(base) || 0;
+    seen.set(base, count + 1);
+    anchors.add(count === 0 ? base : `${base}-${count}`);
+  };
+
+  for (const match of stripped.matchAll(/^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm)) {
+    const anchor = slugger(match[1].replace(/[ \t]*\{#[^}]+\}[ \t]*$/, ''));
+    addHeadingAnchor(anchor);
+  }
+  for (const match of stripped.matchAll(/<a\s+[^>]*(?:name|id)=["']([^"']+)["']/gi)) {
+    anchors.add(match[1].toLowerCase());
+  }
+  return anchors;
 }
 
 /**
@@ -34,11 +115,28 @@ export function extractLocalLinks(content) {
     }
   }
 
+  const definitions = collectReferenceDefinitions(stripped);
+  const referenceRegex = /\[([^\]\n]*)\]\[([^\]\n]*)\]/g;
+  while ((match = referenceRegex.exec(stripped)) !== null) {
+    const label = normalizeReferenceLabel(match[2] || match[1]);
+    const target = definitions.get(label);
+    if (target === undefined) {
+      links.push({
+        raw: match[0],
+        pathPart: '',
+        hashPart: '',
+        undefinedReference: label,
+      });
+    } else if (isCandidateLocalLink(target)) {
+      links.push(parseLinkTarget(target));
+    }
+  }
+
   return links;
 }
 
 function isCandidateLocalLink(target) {
-  if (!target || target.startsWith('#')) return false;
+  if (!target) return false;
   if (/^(https?:|mailto:|chrome:|edge:|file:|vscode:|codex:)/i.test(target)) return false;
   return true;
 }
@@ -88,7 +186,7 @@ export function resolveLocalLink(sourceFilePath, linkPath, repoRoot) {
 }
 
 /**
- * Verifies version consistency across package manifests.
+ * Verifies manifest versions, runtime version constants, and documentation examples.
  */
 export function checkPackageVersions(repoRoot) {
   const results = { matched: true, versions: {}, errors: [] };
@@ -98,8 +196,9 @@ export function checkPackageVersions(repoRoot) {
     { name: 'shared', file: 'packages/shared/package.json' },
     { name: 'chrome-extension', file: 'app/chrome-extension/package.json' },
     { name: 'portable-plugin', file: 'plugins/browserpaw/plugin.json' },
-    { name: 'hermes-plugin', file: 'plugins/browserpaw-hermes/plugin.yaml', format: 'yaml' },
     { name: 'claude-plugin', file: 'plugins/browserpaw-claude/.claude-plugin/plugin.json' },
+    { name: 'dsh-plugin', file: 'plugins/browserpaw-dsh/package.json' },
+    { name: 'hermes-plugin', file: 'plugins/browserpaw-hermes/plugin.yaml', format: 'yaml' },
   ];
 
   let canonicalVersion = null;
@@ -116,11 +215,11 @@ export function checkPackageVersions(repoRoot) {
         m.format === 'yaml'
           ? content.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m)?.[1]
           : JSON.parse(content).version;
-      if (!ver) throw new Error('missing version');
+      if (typeof ver !== 'string' || !ver) throw new Error('missing version');
       results.versions[m.name] = ver;
-      if (!canonicalVersion) {
+      if (m.name === 'root') {
         canonicalVersion = ver;
-      } else if (canonicalVersion !== ver) {
+      } else if (canonicalVersion && canonicalVersion !== ver) {
         results.matched = false;
         results.errors.push(
           `Version mismatch in ${m.file}: ${ver} != canonical ${canonicalVersion}`,
@@ -132,6 +231,128 @@ export function checkPackageVersions(repoRoot) {
     }
   }
 
+  if (canonicalVersion) {
+    const versionMatch = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(canonicalVersion);
+    if (!versionMatch) {
+      results.matched = false;
+      results.errors.push(`Invalid canonical version: ${canonicalVersion}`);
+    } else if (Number.parseInt(versionMatch[1], 10) > 9) {
+      results.matched = false;
+      results.errors.push(
+        `Canonical version ${canonicalVersion} uses a double-digit major; keep MAJOR single-digit (0-9) per docs/VERSIONING.md`,
+      );
+    }
+
+    const versionFile = 'packages/shared/src/version.ts';
+    try {
+      const source = fs.readFileSync(path.join(repoRoot, versionFile), 'utf8');
+      for (const [constant, expected] of Object.entries({
+        CURRENT_VERSION: canonicalVersion,
+        LATEST_EXTENSION_VERSION: canonicalVersion,
+        MIN_COMPATIBLE_EXTENSION_VERSION: '5.0.0',
+      })) {
+        const declaration = new RegExp(
+          String.raw`^export const ${constant}[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1;?[ \t]*(?://.*)?$`,
+          'm',
+        );
+        const actual = source.match(declaration)?.[2];
+        if (actual !== expected) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${versionFile}: ${constant} is ${actual ?? 'missing a literal value'}, expected ${expected}`,
+          );
+        }
+      }
+    } catch (err) {
+      results.matched = false;
+      results.errors.push(`Failed to read ${versionFile}: ${err.message}`);
+    }
+
+    const dshManifestFile = 'plugins/browserpaw-dsh/package.json';
+    const dshManifestPath = path.join(repoRoot, dshManifestFile);
+    if (fs.existsSync(dshManifestPath)) {
+      try {
+        const dshManifest = JSON.parse(fs.readFileSync(dshManifestPath, 'utf8'));
+        const dependency = dshManifest?.dependencies?.browserpaw;
+        if (dependency !== `^${canonicalVersion}`) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${dshManifestFile}: dependencies.browserpaw is ${dependency ?? 'missing'}, expected ^${canonicalVersion}`,
+          );
+        }
+      } catch (err) {
+        results.matched = false;
+        results.errors.push(`Failed to parse ${dshManifestFile}: ${err.message}`);
+      }
+    }
+
+    const catalogFile = 'skills/browserpaw/assets/marketplace/catalog.json';
+    const catalogPath = path.join(repoRoot, catalogFile);
+    if (!fs.existsSync(catalogPath)) {
+      results.matched = false;
+      results.errors.push(`Marketplace catalog missing: ${catalogFile}`);
+    } else {
+      try {
+        const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+        if (catalog?.appVersion !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${catalogFile}: appVersion is ${catalog?.appVersion ?? 'missing'}, expected ${canonicalVersion}`,
+          );
+        }
+        const entries = Array.isArray(catalog?.plugins) ? catalog.plugins : [];
+        for (const entry of entries) {
+          if (entry?.version !== canonicalVersion) {
+            results.matched = false;
+            results.errors.push(
+              `Version mismatch in ${catalogFile}: plugin ${entry?.id ?? '<unknown>'} version is ${entry?.version ?? 'missing'}, expected ${canonicalVersion}`,
+            );
+          }
+        }
+      } catch (err) {
+        results.matched = false;
+        results.errors.push(`Failed to parse ${catalogFile}: ${err.message}`);
+      }
+    }
+
+    const pluginReadmes = [
+      'plugins/browserpaw-claude/README.md',
+      'plugins/browserpaw-dsh/README.md',
+      'plugins/browserpaw-hermes/README.md',
+    ];
+    for (const file of ['README.md', 'README.zh-CN.md', 'INSTALL.md', ...pluginReadmes]) {
+      const fullPath = path.join(repoRoot, file);
+      const isPluginReadme = pluginReadmes.includes(file);
+      if (!fs.existsSync(fullPath)) {
+        if (isPluginReadme) {
+          results.matched = false;
+          results.errors.push(`Plugin README missing: ${file}`);
+        }
+        continue;
+      }
+      const content = fs.readFileSync(fullPath, 'utf8');
+      if (isPluginReadme) {
+        const introduction = content.split(/\r?\n\r?\n/, 2)[1] ?? '';
+        const advertised = introduction.match(/\bv(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)\b/i)?.[1];
+        if (advertised !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${file}: advertised version ${advertised ?? 'missing'}, expected ${canonicalVersion}`,
+          );
+        }
+      }
+      for (const match of content.matchAll(
+        /\b(?:dsh-)?browserpaw(?:@(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)|-(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)\.tgz)\b|`dependencies\.browserpaw`[^\r\n]*?`\^([^`\s]+)`/gi,
+      )) {
+        if ((match[1] ?? match[2] ?? match[3]) !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Stale install example in ${file}: ${match[0]}; expected version ${canonicalVersion}`,
+          );
+        }
+      }
+    }
+  }
   results.canonicalVersion = canonicalVersion;
   return results;
 }
@@ -184,9 +405,7 @@ export function checkDocsIndexCoverage(repoRoot) {
   const requiredEntries = [
     'QUALITY.md',
     'DOCUMENTATION.md',
-    'ARCHITECTURE.md',
-    'MAP.md',
-    'TOOLS.md',
+    'COMMANDS.md',
     'TROUBLESHOOTING.md',
     'CONTRIBUTING.md',
     'releases/README.md',
@@ -333,16 +552,55 @@ export function validateDocs(repoRoot) {
     report.totalLinksChecked += links.length;
 
     for (const item of links) {
-      if (!item.pathPart) continue;
-      const res = resolveLocalLink(fullPath, item.pathPart, root);
-      if (!res.exists) {
+      if (item.undefinedReference) {
         report.valid = false;
         report.brokenLinks.push({
           source: relFile,
           link: item.raw,
-          resolvedTarget: res.resolvedPath,
-          reason: res.isArtifactLeak ? 'Ephemeral artifact leak' : 'Target file does not exist',
+          reason: `Undefined reference-style link: [${item.undefinedReference}]`,
         });
+        continue;
+      }
+      let resolvedPath = fullPath;
+      if (item.pathPart) {
+        const res = resolveLocalLink(fullPath, item.pathPart, root);
+        if (!res.exists) {
+          report.valid = false;
+          report.brokenLinks.push({
+            source: relFile,
+            link: item.raw,
+            resolvedTarget: res.resolvedPath,
+            reason: res.isArtifactLeak ? 'Ephemeral artifact leak' : 'Target file does not exist',
+          });
+          continue;
+        }
+        resolvedPath = res.resolvedPath || fullPath;
+      } else if (!item.hashPart) {
+        continue;
+      }
+      if (item.hashPart && resolvedPath && /\.md$/i.test(resolvedPath)) {
+        let anchor;
+        try {
+          anchor = decodeURIComponent(item.hashPart.slice(1)).toLowerCase();
+        } catch {
+          anchor = item.hashPart.slice(1).toLowerCase();
+        }
+        if (!anchor) continue;
+        let anchors;
+        try {
+          anchors = collectMarkdownAnchors(fs.readFileSync(resolvedPath, 'utf8'));
+        } catch {
+          continue;
+        }
+        if (!anchors.has(anchor)) {
+          report.valid = false;
+          report.brokenLinks.push({
+            source: relFile,
+            link: item.raw,
+            resolvedTarget: resolvedPath,
+            reason: `Missing anchor "#${anchor}" in target Markdown`,
+          });
+        }
       }
     }
   }

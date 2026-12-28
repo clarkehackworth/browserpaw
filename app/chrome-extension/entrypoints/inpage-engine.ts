@@ -20,6 +20,7 @@ import {
   inPageDOMPruner,
   inPageSetIndexNamespace,
   inPageRealignHighlights,
+  inPageRenderHighlights,
   inPageScrollToIndex,
   inPageGetElementCoordinates,
   inPageWaitForActionable,
@@ -40,10 +41,14 @@ import {
   inPageLocateByText,
   inPageLocateByLabel,
   inPageLocateByRole,
+  inPageRecordLocator,
   inPageFindSmartScrollTarget,
   inPagePerformSmartScroll,
   inPageCheckInterception,
   inPageDispatchSyntheticClick,
+  inPageProbeReadiness,
+  inPageWaitForMutationStability,
+  inPageResolveSemanticRef,
   inPageSnapCoordinate,
   detectEditorSemantics,
   getStickyOcclusionMargins,
@@ -65,6 +70,7 @@ import {
   inPageSelectCustomCombobox,
   inPageScrollUntilFound,
   inPageEnsureModalFocus,
+  inPageCheckCaptcha,
   getShadowRoot,
 } from './background/tools/browser/dom-indexer';
 import { DocumentObservationCache } from '../utils/document-observation-cache';
@@ -78,17 +84,20 @@ import {
   inPageValidateObservedGuard,
 } from './background/tools/browser/fast-snapshot';
 
+declare const __BROWSERPAW_INPAGE_ENGINE_VERSION__: string;
+
 export default defineUnlistedScript(() => {
-  // Versioned idempotency guard. executeInPage re-injects this 81KB bundle on
+  // Versioned idempotency guard. executeInPage re-injects this ~81KB bundle on
   // every call; without the guard each injection rebuilds the IIFE and resets
   // module-scope state (notably dom-indexer's safeClickPoint map, which then
   // reads back empty on the next tool call). Keyed on a version string rather
   // than a boolean so a rebuilt extension still replaces the old namespace.
-  // Bump when entrypoints are added/changed: the guard replaces the whole
-  // namespace only when the version string differs, so a stale page-side
-  // engine (surviving extension reloads in the same tab) would otherwise keep
-  // missing newly registered entrypoints.
-  const ENGINE_VERSION = '2026-11-01.2';
+  // The version is a build-time hash of the engine sources (see wxt.config.ts),
+  // so any edit invalidates a stale page-side engine in an already-open tab.
+  const ENGINE_VERSION =
+    typeof __BROWSERPAW_INPAGE_ENGINE_VERSION__ !== 'undefined'
+      ? __BROWSERPAW_INPAGE_ENGINE_VERSION__
+      : 'vitest';
   const g = globalThis as any;
   if (g.__MCP_INPAGE__ && g.__MCP_INPAGE_VERSION__ === ENGINE_VERSION) {
     return;
@@ -116,6 +125,7 @@ export default defineUnlistedScript(() => {
     inPageDOMPruner: standard,
     inPageSetIndexNamespace,
     inPageRealignHighlights,
+    inPageRenderHighlights,
     inPageScrollToIndex,
     inPageGetElementCoordinates,
     inPageWaitForActionable,
@@ -137,10 +147,14 @@ export default defineUnlistedScript(() => {
     inPageLocateByText,
     inPageLocateByLabel,
     inPageLocateByRole,
+    inPageRecordLocator,
     inPageFindSmartScrollTarget,
     inPagePerformSmartScroll,
     inPageCheckInterception,
     inPageDispatchSyntheticClick,
+    inPageProbeReadiness,
+    inPageWaitForMutationStability,
+    inPageResolveSemanticRef,
     inPageSnapCoordinate,
     inPageWaitForDOMSettle,
     detectEditorSemantics,
@@ -163,6 +177,7 @@ export default defineUnlistedScript(() => {
     inPageSelectCustomCombobox,
     inPageScrollUntilFound,
     inPageEnsureModalFocus,
+    inPageCheckCaptcha,
     inPageFastSnapshot: fast,
     snapshot: fast,
     inPageCheckOcclusion,

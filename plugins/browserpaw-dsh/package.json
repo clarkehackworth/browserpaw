@@ -1,9 +1,14 @@
 {
   "name": "dsh-browserpaw",
-  "version": "4.1.2",
-  "description": "DeepSeek Harness bundle for BrowserPaw browser automation through the local MCP bridge.",
+  "version": "5.2.0",
+  "description": "DeepSeek Harness bundle for BrowserPaw: installs the browserpaw CLI and registers the canonical BrowserPaw Agent Skill.",
   "type": "module",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "icon": "./assets/icon.png",
   "license": "AGPL-3.0-or-later",
   "author": "hangye",
   "repository": {
@@ -19,13 +24,16 @@
     "deepseek-harness",
     "dsh-plugin",
     "cordis-plugin",
-    "mcp",
     "browserpaw",
+    "cli",
+    "agent-skill",
     "browser-automation"
   ],
   "files": [
     "index.js",
+    "learned-index.mjs",
     "cordis.patch.yml",
+    "assets/icon.png",
     "skills",
     "README.md",
     "LICENSE",
@@ -34,16 +42,12 @@
     "!**/__pycache__",
     "!**/*.test.*"
   ],
+  "dependencies": {
+    "browserpaw": "^5.2.0"
+  },
   "engines": {
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
-  },
-  "peerDependencies": {
-    "@deepseek-ai/dsh-mcp-client": ">=0.2.0-rc.1"
-  },
-  "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-mcp-client": {
-      "optional": true
-    }
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0",
+    "node": ">=22.6.0"
   },
   "dsh": {
     "manifestVersion": 1,

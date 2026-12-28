@@ -1,10 +1,13 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
-import { createDomExtractionStep } from './skill-read-program';
-import { JevClientWrapper } from './jev/jev-client';
-import { jevModelManager } from './server/jev-model-manager';
+import {
+  BrowserSkillStore,
+  matchesDeclaredDomain,
+  type SkillBrowser,
+  type SkillDefinition,
+} from './browser-skills';
+import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
 
 const result = (value: unknown, isError = false) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -110,6 +113,45 @@ describe('verified browser skills', () => {
     expect(browser.finish).toHaveBeenCalledTimes(2);
     expect((await store.find('https://example.com/', 'documentation'))[0].version).toBe(1);
     expect(await store.find('https://example.com.attacker.test/', 'documentation')).toEqual([]);
+  });
+
+  it('matches declared domains consistently and never accepts pseudo-suffixes', async () => {
+    expect(matchesDeclaredDomain('www.example.com', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('example.com', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('Example.COM.', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('evil-example.com', ['example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('example.com.attacker.test', ['example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('sub.example.com', ['sub.example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('example.com', ['sub.example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('other.example.com', ['sub.example.com'])).toBe(false);
+
+    await store.propose(definition());
+    await store.validate('example-search');
+    expect(await store.find('https://www.example.com/', 'documentation')).toHaveLength(1);
+    expect(await store.find('https://evil-example.com/', 'documentation')).toEqual([]);
+  });
+
+  it('runs a skill whose start URL is a subdomain of its declared apex domain', async () => {
+    const subdomain = definition();
+    subdomain.startUrl = 'https://www.example.com/search?q={{query}}';
+    await store.propose(subdomain);
+    const verified = await store.validate('example-search');
+    expect(verified.status).toBe('active');
+    const run = await store.run('example-search', { query: 'alpha' });
+    expect(run.output).toMatchObject({ success: true, fields: { title: 'alpha' } });
+  });
+
+  it('keeps valid skills discoverable when neighboring records are damaged', async () => {
+    await store.propose(definition());
+    await store.validate('example-search');
+    fs.writeFileSync(path.join(root, 'bad-json.json'), '{');
+    fs.writeFileSync(
+      path.join(root, 'bad-version.json'),
+      JSON.stringify({ id: 'bad-version', versions: [null] }),
+    );
+    expect(store.list()).toEqual([expect.objectContaining({ id: 'example-search' })]);
+    expect(await store.find('https://example.com/', 'documentation')).toHaveLength(1);
+    expect(() => store.get('bad-json')).toThrow('Invalid skill record JSON');
   });
 
   it('rejects duplicated verification inputs and invalid inputs before opening a page', async () => {
@@ -487,130 +529,6 @@ describe('verified browser skills', () => {
     expect(fs.readFileSync(outside, 'utf8')).toBe('untouched');
   });
 
-  it('resolves find with exact zero-model only on explicit match, models single candidate under ambiguity, and flags coverage_limited above 32', async () => {
-    const modeSpy = jest.spyOn(jevModelManager, 'getActiveMode').mockReturnValue('remote');
-    const querySpy = jest.spyOn(JevClientWrapper.prototype, 'query');
-    try {
-      await store.propose(definition());
-      await store.validate('example-search');
-
-      // 1. Single candidate with explicit keyword match -> zero model
-      querySpy.mockClear();
-      const exactMatch = await store.find('https://example.com/', 'documentation');
-      expect(exactMatch).toHaveLength(1);
-      expect(exactMatch[0].id).toBe('example-search');
-      expect(exactMatch[0].diagnostics).toMatchObject({ strategy: 'exact', status: 'exact' });
-      expect(querySpy).not.toHaveBeenCalled();
-
-      // 2. Single candidate with ambiguous/unmatched intent -> calls model, none yields empty array
-      querySpy.mockClear();
-      querySpy.mockResolvedValueOnce({
-        result: {
-          model: 'jev-test',
-          answers: {
-            matched_target: {
-              type: 'choice',
-              choice: 'none',
-              confidence: 0.95,
-              probabilities: { 'example-search': 0.05, none: 0.95 },
-            },
-          },
-        },
-        errorReason: 'network_error',
-      } as any);
-      const unmatchedSingle = await store.find('https://example.com/', 'book flight ticket');
-      expect(unmatchedSingle).toEqual([]);
-      expect(querySpy).toHaveBeenCalledTimes(1);
-
-      // 3. Add second candidate -> ambiguity
-      const def2 = definition();
-      def2.id = 'example-lookup';
-      def2.name = 'Example quick lookup';
-      def2.description = 'Quick keyword lookup without deep search';
-      def2.keywords = ['lookup', 'quick'];
-      await store.propose(def2);
-      await store.validate('example-lookup');
-      querySpy.mockClear();
-
-      // 3a. Model returns matched choice
-      querySpy.mockResolvedValueOnce({
-        result: {
-          model: 'jev-test',
-          answers: {
-            matched_target: {
-              type: 'choice',
-              choice: 'example-lookup',
-              confidence: 0.95,
-              probabilities: { 'example-search': 0.04, 'example-lookup': 0.95, none: 0.01 },
-            },
-          },
-        },
-        errorReason: 'network_error',
-      } as any);
-      const semanticMatched = await store.find('https://example.com/', 'look up fast');
-      expect(Array.isArray(semanticMatched)).toBe(true);
-      expect(semanticMatched[0].id).toBe('example-lookup');
-      expect(semanticMatched[0].diagnostics).toMatchObject({
-        strategy: 'semantic',
-        status: 'matched',
-        matchedId: 'example-lookup',
-      });
-      expect(querySpy).toHaveBeenCalledTimes(1);
-
-      // 3b. Model returns none -> returns empty array
-      querySpy.mockClear();
-      querySpy.mockResolvedValueOnce({
-        result: {
-          model: 'jev-test',
-          answers: {
-            matched_target: {
-              type: 'choice',
-              choice: 'none',
-              confidence: 0.98,
-              probabilities: { 'example-search': 0.01, 'example-lookup': 0.01, none: 0.98 },
-            },
-          },
-        },
-        errorReason: 'network_error',
-      } as any);
-      const noneResult = await store.find('https://example.com/', 'completely unrelated target');
-      expect(noneResult).toEqual([]);
-
-      // 4. Over 32 candidates -> do not slice to model; fallback to keyword and flag coverage_limited
-      querySpy.mockClear();
-      for (let i = 1; i <= 32; i++) {
-        const extraDef = definition();
-        extraDef.id = `extra-skill-${i}`;
-        extraDef.name = `Extra Skill ${i}`;
-        extraDef.keywords = [`kw${i}`];
-        await store.propose(extraDef);
-        await store.validate(extraDef.id);
-      }
-      querySpy.mockClear();
-      const overLimitResult = await store.find('https://example.com/', 'ambiguous search intent');
-      expect(overLimitResult.length).toBeLessThanOrEqual(3);
-      expect(overLimitResult[0].diagnostics).toMatchObject({
-        strategy: 'keyword',
-        status: 'unavailable',
-        reason: 'coverage_limited',
-      });
-      expect(querySpy).not.toHaveBeenCalled();
-
-      // 5. Invalid URL throws explicitly without silent fallback
-      await expect(store.find('not-a-valid-url', 'search')).rejects.toThrow();
-
-      // 6. Cancelled find throws explicitly, does not return keyword list
-      const abortCtrl = new AbortController();
-      abortCtrl.abort();
-      await expect(
-        store.find('https://example.com/', 'ambiguous search', { signal: abortCtrl.signal }),
-      ).rejects.toThrow(/cancelled/i);
-    } finally {
-      querySpy.mockRestore();
-      modeSpy.mockRestore();
-    }
-  });
-
   it('enforces optional version and definitionHash pins on skill run with hash in summary', async () => {
     await store.propose(definition());
     const validated = await store.validate('example-search');
@@ -647,5 +565,311 @@ describe('verified browser skills', () => {
     expect(runResult.version).toBe(1);
     expect(runResult.hash).toBe(activeHash);
     expect((runResult as any).definitionHash).toBeUndefined();
+  });
+
+  it('applies Ajv schema defaults in executeVersion before expanding startUrl and does not self-disable', async () => {
+    const bundledDir = path.join(root, 'bundled');
+    fs.mkdirSync(bundledDir, { recursive: true });
+    const recipePath = path.resolve(
+      __dirname,
+      '../../../skills/browserpaw/assets/recipes/reddit-subreddit-posts.json',
+    );
+    fs.copyFileSync(recipePath, path.join(bundledDir, 'reddit-subreddit-posts.json'));
+
+    const openedUrls: string[] = [];
+    const jsInputs: Array<Record<string, unknown>> = [];
+    let lastSubreddit = '';
+
+    browser.open = jest.fn(async (_taskId, url) => {
+      openedUrls.push(url);
+      return { tabId: 201 };
+    });
+    browser.call = jest.fn(async (_taskId, tool, args) => {
+      if (tool === 'chrome_read_dom') {
+        return result({ treeString: `r/${lastSubreddit} Reddit` });
+      }
+      const inputLine = String(args.code).split('\n')[0];
+      const parsed = JSON.parse(inputLine.slice('const input = '.length, -1)) as Record<
+        string,
+        unknown
+      >;
+      jsInputs.push(parsed);
+      const subreddit = String(parsed.subreddit);
+      const sort = String(parsed.sort);
+      lastSubreddit = subreddit;
+      return result({
+        result: {
+          success: true,
+          status: 'ok',
+          subreddit,
+          sort,
+          posts: [
+            {
+              id: 'post-1',
+              title: `Post in ${subreddit}`,
+              author: 'alice',
+              score: 12,
+              commentsCount: 3,
+              url: `https://www.reddit.com/r/${subreddit}/comments/post-1/title/`,
+              externalUrl: '',
+              createdUtc: 1700000000,
+            },
+          ],
+          sources: {
+            api: `https://www.reddit.com/r/${subreddit}/${sort}.json`,
+            page: `https://www.reddit.com/r/${subreddit}/${sort}/`,
+          },
+        },
+      });
+    });
+
+    await store.loadBundledSkills(bundledDir);
+    await store.validate('reddit-subreddit-posts');
+
+    const runResult = await store.run('reddit-subreddit-posts', { subreddit: 'typescript' });
+    expect(openedUrls.at(-1)).toBe('https://www.reddit.com/r/typescript/hot/');
+    expect(jsInputs.at(-1)).toEqual({ subreddit: 'typescript', sort: 'hot', limit: 8 });
+    expect(runResult.output).toMatchObject({
+      success: true,
+      status: 'ok',
+      subreddit: 'typescript',
+      sort: 'hot',
+    });
+    expect(store.get('reddit-subreddit-posts').status).toBe('active');
+  });
+
+  it('deduplicates concurrent validate calls for the same skill version and rejects conflicting validation or execution', async () => {
+    await store.propose(definition());
+
+    const baseCall = jest.mocked(browser.call).getMockImplementation()!;
+    let releaseFirstCall!: () => void;
+    let notifyEntered!: () => void;
+    const firstCallEntered = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    const firstCallGate = new Promise<void>((resolve) => {
+      releaseFirstCall = resolve;
+    });
+    let gateUsed = false;
+
+    browser.call = jest.fn(async (taskId, tool, args, sessionId, signal) => {
+      if (!gateUsed && tool === 'chrome_javascript') {
+        gateUsed = true;
+        notifyEntered();
+        await firstCallGate;
+      }
+      return baseCall(taskId, tool, args, sessionId, signal);
+    });
+
+    const validationA = store.validate('example-search');
+    await firstCallEntered;
+    const validationB = store.validate('example-search', 1);
+
+    await expect(store.validate('example-search', 2)).rejects.toThrow(/already running/i);
+
+    releaseFirstCall();
+    const [summaryA, summaryB] = await Promise.all([validationA, validationB]);
+    expect(summaryA).toEqual(summaryB);
+    expect(summaryA.status).toBe('active');
+    expect(browser.start).toHaveBeenCalledTimes(2);
+
+    // While an active skill execution is in-flight, validate rejects cleanly
+    const next = definition();
+    next.description = 'second candidate';
+    await store.propose(next);
+
+    let releaseRun!: () => void;
+    let notifyRunEntered!: () => void;
+    const runEntered = new Promise<void>((resolve) => {
+      notifyRunEntered = resolve;
+    });
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+
+    browser.call = jest.fn(async (taskId, tool, args, sessionId, signal) => {
+      if (tool === 'chrome_javascript') {
+        notifyRunEntered();
+        await runGate;
+      }
+      return baseCall(taskId, tool, args, sessionId, signal);
+    });
+
+    const inFlightRun = store.run('example-search', { query: 'alpha' });
+    await runEntered;
+    await expect(store.validate('example-search', 2)).rejects.toThrow(/already running/i);
+
+    releaseRun();
+    await expect(inFlightRun).resolves.toMatchObject({ id: 'example-search', version: 1 });
+  });
+
+  it('deduplicates verification inputs after schema defaults are applied', async () => {
+    const bad = definition();
+    bad.inputSchema = {
+      type: 'object',
+      properties: {
+        query: { type: 'string', minLength: 1 },
+        limit: { type: 'integer', default: 5 },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    };
+    bad.tests = [
+      { ...bad.tests[0], inputs: { query: 'alpha' } },
+      { ...bad.tests[1], inputs: { query: 'alpha', limit: 5 } },
+    ];
+
+    await expect(store.propose(bad)).rejects.toThrow(/different inputs/i);
+  });
+
+  it('validates a fixed-page skill with one test and no inputs', async () => {
+    const fixed = definition();
+    fixed.inputSchema = { type: 'object', properties: {}, additionalProperties: false };
+    fixed.startUrl = 'https://example.com/fixed';
+    fixed.outputSchema = DOM_EXTRACTION_OUTPUT_SCHEMA;
+    fixed.verification = {
+      tool: 'chrome_read_dom',
+      args: { format: 'compact' },
+      resultPath: '/text',
+    };
+    fixed.steps = [
+      createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+    ];
+    fixed.tests = [
+      {
+        inputs: {},
+        expect: {
+          type: 'object',
+          properties: {
+            fields: { properties: { title: { const: 'fixed' } } },
+            sources: { required: ['page'] },
+          },
+          required: ['fields', 'sources'],
+        },
+        observe: { type: 'string', pattern: 'fixed' },
+      },
+    ];
+    const fixedBrowser: SkillBrowser = {
+      ...browser,
+      call: jest.fn(async (_taskId, tool) =>
+        tool === 'chrome_javascript'
+          ? result({
+              success: true,
+              result: JSON.stringify({
+                success: true,
+                fields: { title: 'fixed' },
+                sources: { page: 'https://example.com/fixed' },
+              }),
+            })
+          : result({ text: 'fixed' }),
+      ),
+    };
+    const fixedStore = new BrowserSkillStore({ root, browser: fixedBrowser });
+
+    await fixedStore.propose(fixed);
+    await expect(fixedStore.validate('example-search')).resolves.toMatchObject({
+      status: 'active',
+    });
+    expect(jest.mocked(fixedBrowser.start)).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows newer bundled candidates after a runtime contract failure but not after user disable', async () => {
+    const bundle = path.join(root, 'bundle');
+    fs.mkdirSync(bundle);
+    const bundled = (description: string): SkillDefinition => ({
+      id: 'runtime-degraded',
+      name: 'Runtime degraded reader',
+      description,
+      source: { type: 'builtin', urls: ['https://example.com/'] },
+      domains: ['example.com'],
+      keywords: ['example'],
+      startUrl: 'https://example.com/search?q={{query}}',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      outputSchema: DOM_EXTRACTION_OUTPUT_SCHEMA,
+      steps: [
+        createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+      ],
+      verification: { tool: 'chrome_read_dom', args: { format: 'compact' }, resultPath: '/text' },
+      tests: [
+        {
+          inputs: { query: 'alpha' },
+          expect: {
+            type: 'object',
+            properties: {
+              fields: { properties: { title: { const: 'alpha' } } },
+              sources: { required: ['page'] },
+            },
+          },
+          observe: { type: 'string', pattern: 'alpha' },
+        },
+        {
+          inputs: { query: 'beta' },
+          expect: {
+            type: 'object',
+            properties: {
+              fields: { properties: { title: { const: 'beta' } } },
+              sources: { required: ['page'] },
+            },
+          },
+          observe: { type: 'string', pattern: 'beta' },
+        },
+      ],
+    });
+    const writeBundle = (description: string) =>
+      fs.writeFileSync(
+        path.join(bundle, 'runtime-degraded.json'),
+        JSON.stringify(bundled(description)),
+      );
+
+    writeBundle('v1');
+    await store.loadBundledSkills(bundle);
+    await store.validate('runtime-degraded');
+    jest.mocked(browser.call).mockResolvedValueOnce(
+      result({
+        success: true,
+        result: JSON.stringify({
+          success: true,
+          fields: { title: 9 },
+          sources: { page: 'https://example.com/' },
+        }),
+      }),
+    );
+    await expect(store.run('runtime-degraded', { query: 'gamma' })).rejects.toThrow(/output/i);
+    expect(store.get('runtime-degraded').degraded).toBe(true);
+
+    writeBundle('v2 with a newer bundled revision');
+    await store.loadBundledSkills(bundle);
+    expect(store.get('runtime-degraded').pendingBundledCandidate).toEqual({
+      version: 2,
+      hash: expect.any(String),
+    });
+
+    await store.disable('runtime-degraded');
+    writeBundle('v3 after the user explicitly disabled the skill');
+    await store.loadBundledSkills(bundle);
+    expect(store.get('runtime-degraded').pendingBundledCandidate).toBeUndefined();
+  });
+
+  it('rejects a skill record that would exceed the readable 4 MiB budget before writing', () => {
+    const writer = store as unknown as { write(record: unknown): void };
+    const oversized = {
+      id: 'oversized-record',
+      versions: [
+        {
+          version: 1,
+          definition: { id: 'oversized-record', name: 'x'.repeat(4 * 1024 * 1024 + 1024) },
+          hash: 'hash',
+          status: 'candidate',
+          evidence: [],
+        },
+      ],
+    };
+    expect(() => writer.write(oversized)).toThrow(/4 MiB/i);
+    expect(fs.existsSync(path.join(root, 'oversized-record.json'))).toBe(false);
   });
 });

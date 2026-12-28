@@ -4,17 +4,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const canonicalDir = 'skills/browserpaw';
-const hermesTemplateDir = 'plugins/browserpaw-hermes/skill-template';
 const targets = {
   portable: 'plugins/browserpaw/skills/browserpaw',
   claude: 'plugins/browserpaw-claude/skills/browserpaw',
   dsh: 'plugins/browserpaw-dsh/skills/browserpaw',
   hermes: 'plugins/browserpaw-hermes/skills/browserpaw',
 };
+const learnedIndexTemplate = 'scripts/templates/learned-index.mjs';
+const learnedIndexTargets = [
+  'plugins/browserpaw-claude/scripts/learned-index.mjs',
+  'plugins/browserpaw-dsh/learned-index.mjs',
+];
 
 const clientLeak = /\b(?:Hermes|Claude|Codex|ChatGPT|DSH)\b|mcp__|\.codex-plugin|mcp-skills/;
 const aliasLeak = /\bbrowserpaw_[a-z]/;
-const excludedNames = new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md']);
+const excludedNames = new Set([
+  'AGENTS.md',
+  'HERMES_PLUGIN_SKILL.md',
+  '.DS_Store',
+  'Thumbs.db',
+  'desktop.ini',
+]);
 const textExtensions = new Set([
   '.md',
   '.json',
@@ -123,10 +133,12 @@ function frontmatter(text) {
 function assertCanonical(root) {
   const skillPath = path.join(root, canonicalDir, 'SKILL.md');
   if (!fs.existsSync(skillPath)) throw new Error('Canonical skills/browserpaw/SKILL.md is missing');
+  if (fs.statSync(skillPath).size > 6 * 1024)
+    throw new Error('Keep the base Skill under 6 KiB and move detailed workflows into references.');
   if (!/^name:\s*browserpaw\s*$/m.test(frontmatter(fs.readFileSync(skillPath, 'utf8')))) {
     throw new Error('Canonical SKILL.md frontmatter must declare name: browserpaw');
   }
-  for (const name of ['references', 'scripts', 'assets/recipes']) {
+  for (const name of ['references', 'assets/recipes']) {
     const full = path.join(root, canonicalDir, name);
     if (!fs.existsSync(full) || !fs.statSync(full).isDirectory()) {
       throw new Error(`Canonical directory missing: ${name}`);
@@ -164,33 +176,20 @@ function assertCanonical(root) {
 function assertPackageIdentity(root) {
   const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
   for (const manifest of [
-    'plugins/browserpaw/plugin.json',
-    'plugins/browserpaw-claude/.claude-plugin/plugin.json',
+    { file: 'plugins/browserpaw/plugin.json', format: 'json' },
+    { file: 'plugins/browserpaw-claude/.claude-plugin/plugin.json', format: 'json' },
+    { file: 'plugins/browserpaw-dsh/package.json', format: 'json' },
+    { file: 'plugins/browserpaw-hermes/plugin.yaml', format: 'yaml' },
   ]) {
-    const actual = JSON.parse(fs.readFileSync(path.join(root, manifest), 'utf8')).version;
+    const raw = fs.readFileSync(path.join(root, manifest.file), 'utf8');
+    const actual =
+      manifest.format === 'yaml'
+        ? raw.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m)?.[1]
+        : JSON.parse(raw).version;
     if (actual !== version)
-      throw new Error(`${manifest} version ${actual} does not match ${version}`);
+      throw new Error(`${manifest.file} version ${actual} does not match ${version}`);
   }
-  const yaml = fs.readFileSync(path.join(root, 'plugins/browserpaw-hermes/plugin.yaml'), 'utf8');
-  const hermesVersion = yaml.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m)?.[1];
-  if (hermesVersion !== version) {
-    throw new Error(`Hermes plugin version ${hermesVersion} does not match ${version}`);
-  }
-
-  const provides = [...yaml.matchAll(/^\s*-\s*(browserpaw_[a-z0-9_]+)\s*$/gm)].map((m) => m[1]);
-  const init = fs.readFileSync(path.join(root, 'plugins/browserpaw-hermes/__init__.py'), 'utf8');
-  const definitions = [...init.matchAll(/^\s*["'](browserpaw_[a-z0-9_]+)["']\s*:/gm)].map(
-    (m) => m[1],
-  );
-  const expectedTools = [...new Set(provides)].sort();
-  const definedTools = [...new Set(definitions)].sort();
-  if (expectedTools.length === 0) {
-    throw new Error('Hermes plugin.yaml must declare at least one browserpaw_* wrapper');
-  }
-  if (JSON.stringify(expectedTools) !== JSON.stringify(definedTools)) {
-    throw new Error('Hermes provides_tools does not match browserpaw_* definitions');
-  }
-  return { version, hermesTools: expectedTools };
+  return { version };
 }
 
 export function syncSkills(root = repoRoot, { check = false } = {}) {
@@ -198,35 +197,36 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
   assertCanonical(absoluteRoot);
   const identity = assertPackageIdentity(absoluteRoot);
   const canonicalTree = readTree(absoluteRoot, canonicalDir);
-  const hermesTree = readTree(absoluteRoot, hermesTemplateDir);
-  const hermesForbidden = excludedFiles(absoluteRoot, hermesTemplateDir);
-  if (hermesForbidden.length) {
-    throw new Error(`Hermes skill development file must be removed: ${hermesForbidden[0]}`);
-  }
-  const hermesSkill = hermesTree.get('SKILL.md');
-  if (!Buffer.isBuffer(hermesSkill)) {
-    throw new Error('Hermes skill template SKILL.md is missing');
-  }
-  for (const [file, content] of hermesTree) {
-    if (content !== null && textExtensions.has(path.extname(file).toLowerCase())) {
-      if (/chrome_/.test(content.toString('utf8'))) {
-        throw new Error(`Hermes skill must use browserpaw_* wrapper names only: ${file}`);
-      }
-    }
-  }
   const expected = {
     portable: canonicalTree,
     claude: canonicalTree,
     dsh: canonicalTree,
-    hermes: hermesTree,
+    hermes: canonicalTree,
     native: canonicalTree,
   };
-  const nativeTarget = 'app/native-server/dist/skill/browserpaw';
+  const nativeTarget = 'app/native-server/dist/v5/skill/browserpaw';
   assertNoLinks(absoluteRoot, path.join(absoluteRoot, nativeTarget));
   const activeTargets = { ...targets };
-  if (fs.existsSync(path.join(absoluteRoot, 'app/native-server/dist'))) {
+  if (fs.existsSync(path.join(absoluteRoot, 'app/native-server/dist/v5'))) {
     activeTargets.native = nativeTarget;
   }
+
+  const templatePath = normalize(absoluteRoot, learnedIndexTemplate);
+  assertNoLinks(absoluteRoot, templatePath);
+  const template = fs.readFileSync(templatePath);
+  const mirrorProblems = () =>
+    learnedIndexTargets.flatMap((file) => {
+      const destination = normalize(absoluteRoot, file);
+      assertNoLinks(absoluteRoot, destination);
+      const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
+      if (!stat) return [{ file, reason: 'Missing' }];
+      if (!stat.isFile()) throw new Error(`Expected a learned-index module file: ${file}`);
+      return template.equals(fs.readFileSync(destination))
+        ? []
+        : [{ file, reason: 'Content drift' }];
+    });
+  const describeMirrorProblems = (problems) =>
+    problems.map(({ file, reason }) => `learned-index: ${reason}: ${file}`);
 
   const collectProblems = () =>
     Object.entries(activeTargets).flatMap(([name, target]) =>
@@ -237,11 +237,16 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
     );
 
   const initialProblems = collectProblems();
-  if (check || initialProblems.length === 0) {
-    return { problems: initialProblems, identity };
+  const initialMirrorProblems = mirrorProblems();
+  if (check) {
+    return {
+      problems: [...initialProblems, ...describeMirrorProblems(initialMirrorProblems)],
+      identity,
+    };
   }
 
   for (const [name, target] of Object.entries(activeTargets)) {
+    if (!initialProblems.some((problem) => problem.startsWith(`${name}: `))) continue;
     const targetPath = normalize(absoluteRoot, target);
     assertNoLinks(absoluteRoot, targetPath);
     fs.rmSync(targetPath, { recursive: true, force: true });
@@ -256,7 +261,15 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
       }
     }
   }
-  return { problems: collectProblems(), identity };
+  for (const { file } of initialMirrorProblems) {
+    const destination = normalize(absoluteRoot, file);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, template);
+  }
+  return {
+    problems: [...collectProblems(), ...describeMirrorProblems(mirrorProblems())],
+    identity,
+  };
 }
 
 function main() {

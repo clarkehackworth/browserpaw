@@ -2,6 +2,13 @@ import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/co
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { interactIndexTool } from './interact-index';
+import { isCloudMetadataUrl } from '@/utils/restricted-url';
+import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteUrl,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
 import {
   ScopedDownloadError,
   waitForDownload,
@@ -9,13 +16,18 @@ import {
   type DownloadDetails,
   type WaitForDownloadOptions,
 } from './download-waiter';
+import { sanitizeDownloadFilename } from './media-discovery';
 
 export { waitForDownload, type WaitForDownloadOptions, type DownloadDetails };
 
 interface HandleDownloadParams {
+  directUrl?: string;
+  filename?: string;
+  downloadId?: number;
   tabId?: number;
   guid?: string;
   clickTargetIndex?: number;
+  index?: number;
   frameId?: number;
   filenameContains?: string;
   timeoutMs?: number;
@@ -33,12 +45,28 @@ function validGuid(value: unknown): value is string {
 }
 
 function isScoped(args: HandleDownloadParams): boolean {
+  const clickTargetIndex = args?.clickTargetIndex ?? (args as any)?.index;
   return (
     args?.tabId !== undefined ||
     args?.guid !== undefined ||
-    args?.clickTargetIndex !== undefined ||
+    clickTargetIndex !== undefined ||
     args?.frameId !== undefined
   );
+}
+
+function downloadAllowed(policy: AgentSitePolicy, item: chrome.downloads.DownloadItem): boolean {
+  const urls = [item.url, item.finalUrl, item.referrer].filter(
+    (url): url is string => typeof url === 'string' && url.length > 0,
+  );
+  if (!urls.length) return false;
+  return urls.every((url) => {
+    try {
+      assertAgentSiteUrl(policy, url);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function scopedFailure(
@@ -100,8 +128,9 @@ function scopedArgs(args: HandleDownloadParams):
   });
   if (!positiveInt(args.tabId))
     return blocked('tabId must be a positive integer for a scoped download');
+  const clickTargetIndex = args.clickTargetIndex ?? (args as any).index;
   const hasGuid = args.guid !== undefined;
-  const hasClick = args.clickTargetIndex !== undefined;
+  const hasClick = clickTargetIndex !== undefined;
   if (hasGuid && hasClick) return blocked('guid and clickTargetIndex are mutually exclusive');
   if (args.frameId !== undefined && !hasClick) {
     return blocked('frameId is only valid with clickTargetIndex');
@@ -109,7 +138,7 @@ function scopedArgs(args: HandleDownloadParams):
   if (args.frameId !== undefined && (!Number.isSafeInteger(args.frameId) || args.frameId < 0)) {
     return blocked('frameId must be a non-negative integer');
   }
-  if (hasClick && !positiveInt(args.clickTargetIndex)) {
+  if (hasClick && !positiveInt(clickTargetIndex)) {
     return blocked('clickTargetIndex must be a positive integer');
   }
   if (hasGuid && !validGuid(args.guid)) return blocked('guid must be a 1-128 character string');
@@ -124,7 +153,7 @@ function scopedArgs(args: HandleDownloadParams):
     return {
       tabId: args.tabId,
       guid: hasGuid ? args.guid : undefined,
-      clickTargetIndex: hasClick ? args.clickTargetIndex : undefined,
+      clickTargetIndex: hasClick ? clickTargetIndex : undefined,
       frameId: args.frameId,
       filenameContains: args.filenameContains?.trim() || undefined,
       waitForComplete: args.waitForComplete !== false,
@@ -137,7 +166,7 @@ function scopedArgs(args: HandleDownloadParams):
   return {
     tabId: args.tabId,
     guid: hasGuid ? args.guid : undefined,
-    clickTargetIndex: hasClick ? args.clickTargetIndex : undefined,
+    clickTargetIndex: hasClick ? clickTargetIndex : undefined,
     frameId: args.frameId,
     filenameContains: args.filenameContains?.trim() || undefined,
     waitForComplete: args.waitForComplete !== false,
@@ -149,12 +178,34 @@ class HandleDownloadTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.HANDLE_DOWNLOAD as any;
 
   async execute(args: HandleDownloadParams, context?: ToolCallContext): Promise<ToolResult> {
+    if (args?.downloadId !== undefined && (args.directUrl !== undefined || isScoped(args))) {
+      return scopedFailure('downloadId cannot be combined with a URL or a scoped download.', {
+        status: 'blocked',
+        dispatched: false,
+      });
+    }
+    if (args?.directUrl !== undefined) return this.downloadUrl(args, context);
     if (isScoped(args || {})) return this.executeScoped(args || {}, context);
+    if (!positiveInt(args?.downloadId)) {
+      return scopedFailure('Provide an explicit downloadId or use a tab-scoped download.', {
+        status: 'blocked',
+        dispatched: false,
+      });
+    }
+    if (context?.agentSitePolicy) {
+      const [item] = await chrome.downloads
+        .search({ id: args.downloadId })
+        .catch(() => [] as chrome.downloads.DownloadItem[]);
+      if (!item || !downloadAllowed(context.agentSitePolicy, item)) {
+        return agentSitePolicyResult(new AgentSitePolicyError());
+      }
+    }
     const filenameContains = String(args?.filenameContains || '').trim();
     const waitForComplete = args?.waitForComplete !== false;
     const timeoutMs = Math.max(50, Math.min(Number(args?.timeoutMs ?? 60000), 300000));
     try {
       const result = await waitForDownload({
+        id: args.downloadId,
         filenameContains,
         waitForComplete,
         timeoutMs,
@@ -166,6 +217,49 @@ class HandleDownloadTool extends BaseBrowserToolExecutor {
       };
     } catch (e: any) {
       return createErrorResponse(`Handle download failed: ${e?.message || String(e)}`);
+    }
+  }
+
+  private async downloadUrl(
+    args: HandleDownloadParams,
+    context?: ToolCallContext,
+  ): Promise<ToolResult> {
+    let id: number | undefined;
+    try {
+      const url = new URL(args.directUrl!);
+      if (!['http:', 'https:'].includes(url.protocol) || isCloudMetadataUrl(url.href))
+        return scopedFailure('Expected an HTTP or HTTPS file URL.', { dispatched: false });
+      if (context?.signal?.aborted)
+        return scopedFailure('Download cancelled before dispatch.', { dispatched: false });
+      const safeFilename =
+        typeof args.filename === 'string' && args.filename.trim()
+          ? sanitizeDownloadFilename(args.filename)
+          : undefined;
+      id = await chrome.downloads.download({
+        url: url.href,
+        ...(safeFilename ? { filename: safeFilename } : {}),
+        conflictAction: 'uniquify',
+        saveAs: false,
+      });
+      const download = await waitForDownload({
+        id,
+        timeoutMs: args.timeoutMs,
+        signal: context?.signal,
+      });
+      return mergeSource(undefined, {
+        success: true,
+        download,
+        browserCompleted: true,
+        verifiedPath: Boolean(download.filename && download.exists !== false),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return scopedFailure(message, {
+        status:
+          id !== undefined && !message.startsWith('Download interrupted') ? 'unknown' : 'failed',
+        requestDispatched: id !== undefined,
+        ...(id !== undefined ? { downloadId: id } : {}),
+      });
     }
   }
 

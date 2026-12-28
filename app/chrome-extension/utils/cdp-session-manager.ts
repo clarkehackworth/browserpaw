@@ -1,4 +1,11 @@
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import {
+  CdpFrameSessions,
+  type CdpFrameSessionInfo as FrameSessionInfo,
+} from './cdp-frame-sessions';
+import { CdpPageEvents, type CdpPendingDialogInfo as PendingDialogInfo } from './cdp-page-events';
+import { CDP_IDLE_ALARM_PREFIX, CdpSessionStore } from './cdp-session-store';
+
+export type { FrameSessionInfo, PendingDialogInfo };
 
 type OwnerTag = string;
 
@@ -9,45 +16,14 @@ export type CdpEventObserver = (
   source?: chrome.debugger.Debuggee & { sessionId?: string },
 ) => void;
 
-export interface FrameSessionInfo {
-  sessionId: string;
-  targetId: string;
-  parentSessionId?: string;
-}
-
-interface FrameSessionState extends FrameSessionInfo {
-  initialized: boolean;
-  setup?: Promise<void>;
-}
-
-export interface PendingDialogInfo {
-  dialogId: string;
-  type: string;
-  message: string;
-  defaultPrompt: string;
-  openedAtMs: number;
-  sessionId?: string;
-}
-
 interface TabSessionState {
   refCount: number;
   owners: Map<OwnerTag, number>;
   attachedByUs: boolean;
 }
 
-type DialogSource = string | undefined;
-
-interface PendingDialogEntry extends PendingDialogInfo {
-  sequence: number;
-}
-
-interface DialogBucket {
-  dialogs: PendingDialogEntry[];
-}
-
 const DEBUGGER_PROTOCOL_VERSION = '1.3';
 export const CDP_IDLE_DETACH_TIMEOUT_MS = 600000; // 10 minutes session-aware retention to prevent infobar flicker and viewport shift
-
 const CDP_READ_METHODS = new Set([
   'DOM.getDocument',
   'DOM.getBoxModel',
@@ -78,25 +54,160 @@ class CDPSessionManager {
   private tabQueues = new Map<number, Promise<void>>();
   private idleTimers = new Map<number, any>();
   private eventObservers = new Set<CdpEventObserver>();
-  private dialogStates = new Map<number, Map<DialogSource, DialogBucket>>();
-  private dialogSequence = 0;
-  private inFlightRequests = new Map<number, Map<string, number>>();
+  private pageEvents = new CdpPageEvents();
   private domainRefCounts = new Map<number, Map<string, number>>();
   private domainEnablesInFlight = new Map<string, Promise<void>>();
   private activeCommands = new Map<number, number>();
   private tabEpochs = new Map<number, number>();
-  private frameSessions = new Map<number, Map<string, FrameSessionState>>();
-  private autoAttachEnabledTabs = new Set<number>();
-  private autoAttachInFlight = new Map<number, Promise<void>>();
-  private pendingChildSetups = new Map<number, Set<Promise<void>>>();
-  private childSetupErrors = new Map<number, Error>();
+  private tabEpochCounter = 0;
+  private sessionStore = new CdpSessionStore();
+  private frames = new CdpFrameSessions({
+    getTabEpoch: (tabId) => this.getTabEpoch(tabId),
+    isAttached: (tabId) => this.isAttached(tabId),
+    sendDebuggerCommand: (tabId, method, params, timeoutMs) =>
+      this.sendDebuggerCommand(tabId, method, params, timeoutMs),
+    sendFrameCommandRaw: (tabId, sessionId, method, params, timeoutMs) =>
+      this.sendFrameCommandRaw(tabId, sessionId, method, params, timeoutMs),
+  });
 
-  private getTabEpoch(tabId: number): number {
-    return this.tabEpochs.get(tabId) || 0;
+  getTabEpoch(tabId: number): number {
+    let epoch = this.tabEpochs.get(tabId);
+    if (epoch === undefined) {
+      // Allocate a globally unique epoch for a tab the first time it is
+      // observed. Because epochs are never reused, deleting the entry for a
+      // closed tab can never make a stale operation's captured epoch match.
+      epoch = ++this.tabEpochCounter;
+      this.tabEpochs.set(tabId, epoch);
+    }
+    return epoch;
+  }
+
+  private getActiveDomainList(tabId: number): string[] {
+    const tabDomains = this.domainRefCounts.get(tabId);
+    if (!tabDomains) return ['Page', 'Network'];
+    const active = new Set<string>(['Page', 'Network']);
+    for (const [domain, count] of tabDomains.entries()) {
+      if (count > 0) active.add(domain);
+    }
+    return Array.from(active);
+  }
+
+  private persistTabSession(tabId: number, idleDetachAt?: number): void {
+    this.sessionStore.persistTabSession(tabId, this.getActiveDomainList(tabId), idleDetachAt);
+  }
+
+  async handleIdleDetachAlarm(tabId: number): Promise<void> {
+    if (!Number.isInteger(tabId)) return;
+    await this.serializeTabOp(tabId, async () => {
+      const curState = this.getState(tabId);
+      if (curState) {
+        if (curState.refCount > 0 || !curState.attachedByUs) {
+          this.sessionStore.clearIdleDetachAlarm(tabId);
+          return;
+        }
+        const expectedDeadline = this.sessionStore.deadline(tabId);
+        if (expectedDeadline && expectedDeadline > Date.now() + 1000) {
+          this.sessionStore.scheduleIdleDetachAlarm(tabId, expectedDeadline);
+          return;
+        }
+        const activeCmdCount = this.activeCommands.get(tabId) || 0;
+        if (this.pageEvents.hasPendingDialog(tabId) || activeCmdCount > 0) {
+          const nextDeadline = Date.now() + CDP_IDLE_DETACH_TIMEOUT_MS;
+          this.sessionStore.scheduleIdleDetachAlarm(tabId, nextDeadline);
+          this.persistTabSession(tabId, nextDeadline);
+          return;
+        }
+        if (this.idleTimers.has(tabId)) {
+          clearTimeout(this.idleTimers.get(tabId));
+          this.idleTimers.delete(tabId);
+        }
+        this.sessionStore.clearIdleDetachAlarm(tabId);
+        try {
+          await chrome.debugger.detach({ tabId });
+        } catch {
+        } finally {
+          this.bumpTabEpoch(tabId);
+          this.clearFlightEnables(tabId);
+          this.frames.clear(tabId);
+          this.pageEvents.clearPendingDialog(tabId);
+          this.sessions.delete(tabId);
+          this.domainRefCounts.delete(tabId);
+          this.sessionStore.removePersistedTabSession(tabId);
+        }
+        return;
+      }
+
+      const persisted = await this.sessionStore.readPersistedTabSession(tabId);
+      if (!persisted || !persisted.attachedByUs) {
+        this.sessionStore.clearIdleDetachAlarm(tabId);
+        this.sessionStore.removePersistedTabSession(tabId);
+        return;
+      }
+      if (
+        typeof persisted.idleDetachAt === 'number' &&
+        persisted.idleDetachAt > Date.now() + 1000
+      ) {
+        this.sessionStore.scheduleIdleDetachAlarm(tabId, persisted.idleDetachAt);
+        return;
+      }
+      this.sessionStore.clearIdleDetachAlarm(tabId);
+      const rawTargets =
+        typeof chrome !== 'undefined' && typeof chrome.debugger?.getTargets === 'function'
+          ? await Promise.resolve(chrome.debugger.getTargets()).catch(() => [])
+          : [];
+      const targets = Array.isArray(rawTargets) ? rawTargets : [];
+      const isStillAttached = targets.some((target) => target.tabId === tabId && target.attached);
+      if (!isStillAttached) {
+        this.sessionStore.removePersistedTabSession(tabId);
+        return;
+      }
+      try {
+        await this.sendDebuggerCommand(tabId, 'Page.getLayoutMetrics', {}, 1000);
+        await chrome.debugger.detach({ tabId });
+      } catch {
+      } finally {
+        this.sessionStore.removePersistedTabSession(tabId);
+      }
+    });
+  }
+
+  async reconcilePersistedSessions(): Promise<void> {
+    const records = await this.sessionStore.readPersistedSessions();
+    const entries = Object.values(records);
+    if (entries.length === 0) return;
+    const rawTargets =
+      typeof chrome !== 'undefined' && typeof chrome.debugger?.getTargets === 'function'
+        ? await Promise.resolve(chrome.debugger.getTargets()).catch(() => [])
+        : [];
+    const attachedTabIds = new Set(
+      (Array.isArray(rawTargets) ? rawTargets : [])
+        .filter((target) => typeof target.tabId === 'number' && target.attached)
+        .map((target) => target.tabId as number),
+    );
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!entry || typeof entry.tabId !== 'number') continue;
+      if (!attachedTabIds.has(entry.tabId)) {
+        this.sessionStore.clearIdleDetachAlarm(entry.tabId);
+        this.sessionStore.removePersistedTabSession(entry.tabId);
+        continue;
+      }
+      if (typeof entry.idleDetachAt === 'number') {
+        if (entry.idleDetachAt <= now) {
+          void this.handleIdleDetachAlarm(entry.tabId);
+        } else {
+          this.sessionStore.scheduleIdleDetachAlarm(entry.tabId, entry.idleDetachAt);
+        }
+      } else if (!this.sessions.has(entry.tabId)) {
+        const fallbackDeadline = now + CDP_IDLE_DETACH_TIMEOUT_MS;
+        this.sessionStore.scheduleIdleDetachAlarm(entry.tabId, fallbackDeadline);
+        this.persistTabSession(entry.tabId, fallbackDeadline);
+      }
+    }
   }
 
   private bumpTabEpoch(tabId: number): void {
-    this.tabEpochs.set(tabId, (this.tabEpochs.get(tabId) || 0) + 1);
+    this.tabEpochs.set(tabId, ++this.tabEpochCounter);
   }
 
   private clearFlightEnables(tabId: number): void {
@@ -106,28 +217,6 @@ class CDPSessionManager {
         this.domainEnablesInFlight.delete(key);
       }
     }
-  }
-
-  private clearFrameSessions(tabId: number): void {
-    this.frameSessions.delete(tabId);
-    this.autoAttachEnabledTabs.delete(tabId);
-    this.autoAttachInFlight.delete(tabId);
-    this.pendingChildSetups.delete(tabId);
-    this.childSetupErrors.delete(tabId);
-  }
-
-  private trackChildSetup(tabId: number, setupPromise: Promise<void>): void {
-    let setups = this.pendingChildSetups.get(tabId);
-    if (!setups) {
-      setups = new Set<Promise<void>>();
-      this.pendingChildSetups.set(tabId, setups);
-    }
-    setups.add(setupPromise);
-    // Suppress unhandled rejection warning while pending child setups are being drained by ensureFrameSessions
-    setupPromise.catch(() => {});
-    setupPromise.finally(() => {
-      setups?.delete(setupPromise);
-    });
   }
 
   constructor() {
@@ -152,7 +241,17 @@ class CDPSessionManager {
       if (chrome.tabs?.onUpdated) {
         chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
           if (changeInfo.status === 'loading') {
-            this.inFlightRequests.delete(tabId);
+            this.pageEvents.clearInFlightRequests(tabId);
+          }
+        });
+      }
+      if (chrome.alarms?.onAlarm?.addListener) {
+        chrome.alarms.onAlarm.addListener((alarm) => {
+          if (alarm?.name?.startsWith(CDP_IDLE_ALARM_PREFIX)) {
+            const parsedTabId = Number(alarm.name.slice(CDP_IDLE_ALARM_PREFIX.length));
+            if (Number.isInteger(parsedTabId)) {
+              void this.handleIdleDetachAlarm(parsedTabId);
+            }
           }
         });
       }
@@ -168,101 +267,14 @@ class CDPSessionManager {
   handleCdpEvent(source: any, method: string, params: any): void {
     const tabId = source?.tabId;
     if (typeof tabId !== 'number') return;
-    if (method === 'Page.javascriptDialogOpening') {
-      const sessionId = source?.sessionId || undefined;
-      let tabDialogs = this.dialogStates.get(tabId);
-      if (!tabDialogs) {
-        tabDialogs = new Map();
-        this.dialogStates.set(tabId, tabDialogs);
-      }
-      let bucket = tabDialogs.get(sessionId);
-      if (!bucket) {
-        bucket = { dialogs: [] };
-        tabDialogs.set(sessionId, bucket);
-      }
-      const sequence = ++this.dialogSequence;
-      bucket.dialogs.push({
-        dialogId: `dialog-${tabId}-${sequence}`,
-        sequence,
-        type: String(params?.type || 'alert'),
-        message: String(params?.message || ''),
-        defaultPrompt: String(params?.defaultPrompt || ''),
-        openedAtMs: Date.now(),
-        sessionId,
-      });
-    } else if (method === 'Page.javascriptDialogClosed') {
-      const eventSessionId = source?.sessionId || undefined;
-      const tabDialogs = this.dialogStates.get(tabId);
-      const bucket = tabDialogs?.get(eventSessionId);
-      if (bucket?.dialogs.length) {
-        bucket.dialogs.shift();
-      }
-      if (bucket?.dialogs.length === 0) {
-        tabDialogs?.delete(eventSessionId);
-      }
-      if (tabDialogs?.size === 0) {
-        this.dialogStates.delete(tabId);
-      }
-    } else if (method === 'Network.requestWillBeSent' && !source?.sessionId) {
-      const reqId = params?.requestId;
-      if (reqId) {
-        let reqMap = this.inFlightRequests.get(tabId);
-        if (!reqMap) {
-          reqMap = new Map<string, number>();
-          this.inFlightRequests.set(tabId, reqMap);
-        }
-        reqMap.set(String(reqId), Date.now());
-      }
-    } else if (
-      (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') &&
-      !source?.sessionId
-    ) {
-      const reqId = params?.requestId;
-      if (reqId) {
-        this.inFlightRequests.get(tabId)?.delete(String(reqId));
-      }
-    } else if (method === 'Page.frameNavigated' && !source?.sessionId && !params?.frame?.parentId) {
-      this.inFlightRequests.delete(tabId);
-    } else if (method === 'Target.attachedToTarget') {
-      const childSessionId = params?.sessionId;
-      const targetInfo = params?.targetInfo;
-      const parentSessionId = source?.sessionId || undefined;
-      const currentEpoch = this.getTabEpoch(tabId);
-
-      const isRootDirect = !parentSessionId;
-      const rootAllowed =
-        isRootDirect &&
-        (this.autoAttachEnabledTabs.has(tabId) || this.autoAttachInFlight.has(tabId));
-      const childAllowed =
-        !isRootDirect && Boolean(this.frameSessions.get(tabId)?.has(parentSessionId));
-
-      if (childSessionId && targetInfo && this.isAttached(tabId) && (rootAllowed || childAllowed)) {
-        this.recordFrameSession(tabId, {
-          sessionId: childSessionId,
-          targetId: targetInfo.targetId,
-          parentSessionId,
-        });
-
-        if (targetInfo.type === 'iframe')
-          this.initializeFrameSession(tabId, childSessionId, currentEpoch);
-        else this.frameSessions.get(tabId)!.get(childSessionId)!.initialized = true;
-      }
+    this.pageEvents.handle(tabId, source, method, params);
+    if (method === 'Target.attachedToTarget') {
+      this.frames.handleAttached(tabId, source, params);
     } else if (method === 'Target.detachedFromTarget') {
-      const detachedSessionId = params?.sessionId;
-      const detachedSessions = new Set<string>();
-      if (detachedSessionId && this.frameSessions.get(tabId)?.has(detachedSessionId)) {
-        for (const sessionId of this.removeFrameSessionRecursively(tabId, detachedSessionId)) {
-          detachedSessions.add(sessionId);
-        }
-      }
-      if (detachedSessionId) {
-        detachedSessions.add(detachedSessionId);
-        const tabDialogs = this.dialogStates.get(tabId);
-        for (const sessionId of detachedSessions) {
-          tabDialogs?.delete(sessionId);
-        }
-        if (tabDialogs?.size === 0) this.dialogStates.delete(tabId);
-      }
+      this.pageEvents.clearFrameDialogs(
+        tabId,
+        this.frames.handleDetached(tabId, params?.sessionId),
+      );
     }
     for (const observer of this.eventObservers) {
       try {
@@ -276,9 +288,7 @@ class CDPSessionManager {
   }
 
   getKnownFrameSessions(tabId: number): FrameSessionInfo[] {
-    return Array.from(this.frameSessions.get(tabId)?.values() || []).map(
-      ({ sessionId, targetId, parentSessionId }) => ({ sessionId, targetId, parentSessionId }),
-    );
+    return this.frames.list(tabId);
   }
 
   removeCdpEventObserver(observer: CdpEventObserver): void {
@@ -286,58 +296,31 @@ class CDPSessionManager {
   }
 
   getPendingDialog(tabId: number): PendingDialogInfo | undefined {
-    const dialogs = this.getPendingDialogs(tabId);
-    return dialogs[dialogs.length - 1];
+    return this.pageEvents.getPendingDialog(tabId);
   }
 
   getPendingDialogs(tabId: number): PendingDialogInfo[] {
-    const tabDialogs = this.dialogStates.get(tabId);
-    if (!tabDialogs) return [];
-    return Array.from(tabDialogs.values())
-      .flatMap((bucket) => bucket.dialogs)
-      .sort((a, b) => a.sequence - b.sequence)
-      .map(({ sequence: _sequence, ...dialog }) => dialog);
+    return this.pageEvents.getPendingDialogs(tabId);
   }
 
   clearPendingDialog(tabId: number, dialogId?: string): void {
-    const tabDialogs = this.dialogStates.get(tabId);
-    if (!tabDialogs) return;
-    if (!dialogId) {
-      this.dialogStates.delete(tabId);
-      return;
-    }
-    for (const [sessionId, bucket] of tabDialogs) {
-      bucket.dialogs = bucket.dialogs.filter((dialog) => dialog.dialogId !== dialogId);
-      if (bucket.dialogs.length === 0) tabDialogs.delete(sessionId);
-    }
-    if (tabDialogs.size === 0) this.dialogStates.delete(tabId);
+    this.pageEvents.clearPendingDialog(tabId, dialogId);
   }
 
   getInFlightRequests(tabId: number): Set<string> {
-    const m = this.inFlightRequests.get(tabId);
-    return m ? new Set(m.keys()) : new Set();
+    return this.pageEvents.getInFlightRequests(tabId);
   }
 
   hasInFlightRequests(tabId: number): boolean {
-    const s = this.inFlightRequests.get(tabId);
-    if (!s || s.size === 0) return false;
-    const now = Date.now();
-    for (const [id, start] of s.entries()) {
-      if (now - start > 5000) {
-        s.delete(id);
-      }
-    }
-    return s.size > 0;
+    return this.pageEvents.hasInFlightRequests(tabId);
   }
 
   clearInFlightRequests(tabId: number): void {
-    this.inFlightRequests.delete(tabId);
+    this.pageEvents.clearInFlightRequests(tabId);
   }
 
   describePendingDialog(tabId: number): string {
-    const d = this.getPendingDialog(tabId);
-    if (!d) return '';
-    return ` [dialog open: ${d.type} "${d.message}"]`;
+    return this.pageEvents.describePendingDialog(tabId);
   }
 
   /**
@@ -381,87 +364,30 @@ class CDPSessionManager {
   }
 
   private handleDetachOrRemoved(tabId: number, reason: string) {
-    this.bumpTabEpoch(tabId);
+    // Drop the per-tab epoch entry so closed tabs cannot grow this map without
+    // bound. The next access allocates a fresh globally unique epoch, so any
+    // operation that captured the old value still fails its epoch check.
+    this.tabEpochs.delete(tabId);
     this.clearFlightEnables(tabId);
-    this.clearFrameSessions(tabId);
+    this.frames.clear(tabId);
     if (this.idleTimers.has(tabId)) {
       clearTimeout(this.idleTimers.get(tabId));
       this.idleTimers.delete(tabId);
     }
-    this.dialogStates.delete(tabId);
-    this.inFlightRequests.delete(tabId);
+    this.sessionStore.clearIdleDetachAlarm(tabId);
+    this.pageEvents.clearPendingDialog(tabId);
+    this.pageEvents.clearInFlightRequests(tabId);
     this.domainRefCounts.delete(tabId);
     this.activeCommands.delete(tabId);
+    // Never drop the serialization queue here: queued/running operations still
+    // depend on it. serializeTabOp() removes the entry once its tail settles.
     if (this.sessions.has(tabId)) {
       console.warn(
         `[CDPSessionManager] Tab ${tabId} disconnected/closed via ${reason}. Cleaning up session.`,
       );
       this.sessions.delete(tabId);
     }
-  }
-
-  private recordFrameSession(tabId: number, info: FrameSessionInfo): void {
-    if (!this.isAttached(tabId)) return;
-    let tabSessions = this.frameSessions.get(tabId);
-    if (!tabSessions) {
-      tabSessions = new Map<string, FrameSessionState>();
-      this.frameSessions.set(tabId, tabSessions);
-    }
-    tabSessions.set(info.sessionId, { ...info, initialized: false });
-  }
-
-  private initializeFrameSession(tabId: number, sessionId: string, epoch: number): void {
-    const state = this.frameSessions.get(tabId)?.get(sessionId);
-    if (!state || state.initialized || state.setup) return;
-    const isCurrent = () =>
-      this.getTabEpoch(tabId) === epoch && this.frameSessions.get(tabId)?.get(sessionId) === state;
-    const setup = (async () => {
-      try {
-        await this.sendFrameCommandRaw(tabId, sessionId, 'Page.enable', {}, 3000);
-        if (!isCurrent()) return;
-        await this.sendFrameCommandRaw(
-          tabId,
-          sessionId,
-          'Target.setAutoAttach',
-          {
-            autoAttach: true,
-            waitForDebuggerOnStart: false,
-            flatten: true,
-            filter: [{ type: 'iframe', exclude: false }],
-          },
-          3000,
-        );
-        if (isCurrent()) state.initialized = true;
-      } catch (error: any) {
-        // Keep the attached child available for a later discovery attempt.
-        if (isCurrent()) this.childSetupErrors.set(tabId, error);
-      } finally {
-        state.setup = undefined;
-      }
-    })();
-    state.setup = setup;
-    this.trackChildSetup(tabId, setup);
-  }
-
-  private removeFrameSessionRecursively(tabId: number, rootSessionId: string): Set<string> {
-    const tabSessions = this.frameSessions.get(tabId);
-    if (!tabSessions) return new Set();
-
-    const toRemove = new Set<string>([rootSessionId]);
-    let added = true;
-    while (added) {
-      added = false;
-      for (const [sId, info] of tabSessions.entries()) {
-        if (!toRemove.has(sId) && info.parentSessionId && toRemove.has(info.parentSessionId)) {
-          toRemove.add(sId);
-          added = true;
-        }
-      }
-    }
-    for (const sId of toRemove) {
-      tabSessions.delete(sId);
-    }
-    return toRemove;
+    this.sessionStore.removePersistedTabSession(tabId);
   }
 
   private getState(tabId: number): TabSessionState | undefined {
@@ -501,11 +427,13 @@ class CDPSessionManager {
         clearTimeout(this.idleTimers.get(tabId));
         this.idleTimers.delete(tabId);
       }
+      this.sessionStore.clearIdleDetachAlarm(tabId);
 
       const state = this.getState(tabId);
       if (state && state.attachedByUs) {
         state.refCount += 1;
         state.owners.set(owner, (state.owners.get(owner) || 0) + 1);
+        this.persistTabSession(tabId);
         return;
       }
 
@@ -541,6 +469,7 @@ class CDPSessionManager {
         ).catch(() => {});
         await this.enablePageDomain(tabId);
         await this.enableNetworkDomain(tabId);
+        this.persistTabSession(tabId);
       } catch (initErr) {
         try {
           await chrome.debugger.detach({ tabId });
@@ -549,6 +478,7 @@ class CDPSessionManager {
         this.clearFlightEnables(tabId);
         this.sessions.delete(tabId);
         this.domainRefCounts.delete(tabId);
+        this.sessionStore.removePersistedTabSession(tabId);
         throw initErr;
       }
     });
@@ -580,6 +510,7 @@ class CDPSessionManager {
       attachedByUs: true,
     });
 
+    let persistedAttachedByUs = false;
     try {
       await Promise.resolve(
         chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', {
@@ -587,11 +518,39 @@ class CDPSessionManager {
         }),
       ).catch(() => {});
 
+      const persisted = await this.sessionStore.readPersistedTabSession(tabId);
+      // A persisted record with attachedByUs proves the physical debugger session
+      // belongs to this manager. Without it the probe may have answered for a tab
+      // attached by another client, so we must not steal/detach it below.
+      persistedAttachedByUs = Boolean(persisted?.attachedByUs);
+      if (persisted && Array.isArray(persisted.domains) && persisted.domains.length > 0) {
+        let tabDomains = this.domainRefCounts.get(tabId);
+        if (!tabDomains) {
+          tabDomains = new Map<string, number>();
+          this.domainRefCounts.set(tabId, tabDomains);
+        }
+        for (const domain of persisted.domains) {
+          if (typeof domain === 'string' && domain && !tabDomains.has(domain)) {
+            tabDomains.set(domain, 1);
+          }
+        }
+      }
+
       await this.restoreActiveDomains(tabId);
+      this.persistTabSession(tabId);
       return true;
     } catch (restoreErr) {
-      // Clean up adopted manager state on restore failure without detaching the underlying physical session
+      // Restoring domains failed. If the (persisted) record proves the physical
+      // debugger session is ours, leaving it attached while dropping our ledger
+      // would orphan it (nobody can release it), so best-effort detach first.
+      if (persistedAttachedByUs) {
+        try {
+          await chrome.debugger.detach({ tabId }).catch(() => {});
+        } catch {}
+      }
       this.sessions.delete(tabId);
+      this.domainRefCounts.delete(tabId);
+      this.sessionStore.removePersistedTabSession(tabId);
       throw restoreErr;
     }
   }
@@ -658,6 +617,9 @@ class CDPSessionManager {
       if (this.getTabEpoch(tabId) !== epoch) {
         throw new Error(`Tab ${tabId} detached during domain enable`);
       }
+      if (this.sessions.has(tabId)) {
+        this.persistTabSession(tabId, this.sessionStore.deadline(tabId));
+      }
     } catch (e: any) {
       if (this.getTabEpoch(tabId) === epoch) {
         const currentCount = tabDomains.get(domain) || 0;
@@ -677,7 +639,17 @@ class CDPSessionManager {
    * in-flight request tracking, waitForPageSettle) and are NEVER physically disabled
    * while the CDP session is attached.
    */
-  async disableDomain(tabId: number, domain: string, force = false): Promise<void> {
+  async disableDomain(
+    tabId: number,
+    domain: string,
+    force = false,
+    expectedEpoch?: number,
+  ): Promise<void> {
+    // A stale release (captured before a detach/reconnect) must not touch the
+    // ledger or the wire for a newer attachment on the same tab.
+    if (expectedEpoch !== undefined && this.getTabEpoch(tabId) !== expectedEpoch) {
+      return;
+    }
     const tabDomains = this.domainRefCounts.get(tabId);
     if (!tabDomains) return;
     const current = tabDomains.get(domain) || 0;
@@ -694,11 +666,21 @@ class CDPSessionManager {
       return;
     }
 
+    // No matching reference was ever acquired through this manager (current === 0),
+    // so a physical <domain>.disable would risk turning off a domain another caller
+    // or a raw <domain>.enable owns. Only explicit force may bypass this.
+    if (!force && current === 0) {
+      return;
+    }
+
     if (next === 0 || force) {
       if ((chrome.runtime as any)?.id === 'test-ext-id') return;
       try {
         await this.sendDebuggerCommand(tabId, `${domain}.disable`, {}, 3000);
       } catch {}
+    }
+    if (this.sessions.has(tabId)) {
+      this.persistTabSession(tabId, this.sessionStore.deadline(tabId));
     }
   }
 
@@ -727,23 +709,44 @@ class CDPSessionManager {
     await this.enableDomain(tabId, 'Network');
   }
 
-  async detach(tabId: number, owner: OwnerTag = 'unknown'): Promise<void> {
+  async detach(
+    tabId: number,
+    owner: OwnerTag = 'unknown',
+    timedOutOwner?: OwnerTag,
+  ): Promise<void> {
     return this.serializeTabOp(tabId, async () => {
       if (owner === 'timeout-guard') {
-        // Anti-hang guard: immediately detach physical debugger and clear session without refCount underflow
+        const state = this.getState(tabId);
+        if (!state) return;
+
+        if (timedOutOwner) {
+          const count = state.owners.get(timedOutOwner) || 0;
+          if (count > 0) {
+            if (count === 1) state.owners.delete(timedOutOwner);
+            else state.owners.set(timedOutOwner, count - 1);
+            state.refCount = Math.max(0, state.refCount - 1);
+          }
+        }
+
+        // Never steal a shared session from another active owner.
+        if (state.refCount > 0) return;
+
+        // Anti-hang guard: the timed-out caller was the last owner.
         this.bumpTabEpoch(tabId);
         this.clearFlightEnables(tabId);
-        this.clearFrameSessions(tabId);
-        this.dialogStates.delete(tabId);
+        this.frames.clear(tabId);
+        this.pageEvents.clearPendingDialog(tabId);
         if (this.idleTimers.has(tabId)) {
           clearTimeout(this.idleTimers.get(tabId));
           this.idleTimers.delete(tabId);
         }
+        this.sessionStore.clearIdleDetachAlarm(tabId);
         try {
           await chrome.debugger.detach({ tabId });
         } catch {}
         this.sessions.delete(tabId);
         this.domainRefCounts.delete(tabId);
+        this.sessionStore.removePersistedTabSession(tabId);
         return;
       }
 
@@ -774,15 +777,21 @@ class CDPSessionManager {
       if (this.idleTimers.has(tabId)) {
         clearTimeout(this.idleTimers.get(tabId));
       }
+      const initialIdleDeadline = Date.now() + CDP_IDLE_DETACH_TIMEOUT_MS;
+      this.sessionStore.scheduleIdleDetachAlarm(tabId, initialIdleDeadline);
+      this.persistTabSession(tabId, initialIdleDeadline);
       const idleDetach = async (): Promise<void> => {
         this.idleTimers.delete(tabId);
         await this.serializeTabOp(tabId, async () => {
           const curState = this.getState(tabId);
           if (curState && curState.refCount === 0 && curState.attachedByUs) {
             const activeCmdCount = this.activeCommands.get(tabId) || 0;
-            if (this.dialogStates.has(tabId) || activeCmdCount > 0) {
+            if (this.pageEvents.hasPendingDialog(tabId) || activeCmdCount > 0) {
               // Renderer is blocked by a pending JS dialog or active commands are running:
               // re-arm the idle timer instead of detaching out from under the caller.
+              const nextDeadline = Date.now() + CDP_IDLE_DETACH_TIMEOUT_MS;
+              this.sessionStore.scheduleIdleDetachAlarm(tabId, nextDeadline);
+              this.persistTabSession(tabId, nextDeadline);
               const rearm = setTimeout(() => {
                 this.idleTimers.delete(tabId);
                 void idleDetach();
@@ -790,17 +799,19 @@ class CDPSessionManager {
               this.idleTimers.set(tabId, rearm);
               return;
             }
+            this.sessionStore.clearIdleDetachAlarm(tabId);
             try {
               await chrome.debugger.detach({ tabId });
-            } catch (e) {
+            } catch {
               // Best-effort detach; ignore
             } finally {
               this.bumpTabEpoch(tabId);
               this.clearFlightEnables(tabId);
-              this.clearFrameSessions(tabId);
-              this.dialogStates.delete(tabId);
+              this.frames.clear(tabId);
+              this.pageEvents.clearPendingDialog(tabId);
               this.sessions.delete(tabId);
               this.domainRefCounts.delete(tabId);
+              this.sessionStore.removePersistedTabSession(tabId);
             }
           }
         });
@@ -834,15 +845,17 @@ class CDPSessionManager {
         clearTimeout(this.idleTimers.get(tabId));
         this.idleTimers.delete(tabId);
       }
+      this.sessionStore.clearIdleDetachAlarm(tabId);
       try {
         await chrome.debugger.detach({ tabId });
       } catch {}
       this.bumpTabEpoch(tabId);
       this.clearFlightEnables(tabId);
-      this.clearFrameSessions(tabId);
-      this.dialogStates.delete(tabId);
+      this.frames.clear(tabId);
+      this.pageEvents.clearPendingDialog(tabId);
       this.sessions.delete(tabId);
       this.domainRefCounts.delete(tabId);
+      this.sessionStore.removePersistedTabSession(tabId);
     });
   }
 
@@ -1086,82 +1099,8 @@ class CDPSessionManager {
    * Drains all pending child setups within the current epoch and rejects on any partial failure.
    * Uses withSession so ownership refCount is balanced and retains 10-minute idle retention without leak.
    */
-  async ensureFrameSessions(tabId: number): Promise<
-    Array<{
-      sessionId: string;
-      targetId: string;
-      parentSessionId?: string;
-    }>
-  > {
-    return this.withSession(tabId, 'frame-sessions', async () => {
-      const startEpoch = this.getTabEpoch(tabId);
-
-      if (!this.autoAttachEnabledTabs.has(tabId)) {
-        let inflight = this.autoAttachInFlight.get(tabId);
-        if (!inflight) {
-          inflight = (async () => {
-            await this.sendDebuggerCommand(
-              tabId,
-              'Target.setAutoAttach',
-              {
-                autoAttach: true,
-                waitForDebuggerOnStart: false,
-                flatten: true,
-                filter: [{ type: 'iframe', exclude: false }],
-              },
-              3000,
-            );
-            if (this.getTabEpoch(tabId) === startEpoch) {
-              this.autoAttachEnabledTabs.add(tabId);
-            }
-          })().finally(() => {
-            this.autoAttachInFlight.delete(tabId);
-          });
-          this.autoAttachInFlight.set(tabId, inflight);
-        }
-        await inflight;
-      }
-
-      if (!this.childSetupErrors.has(tabId)) {
-        for (const session of this.frameSessions.get(tabId)?.values() || []) {
-          this.initializeFrameSession(tabId, session.sessionId, startEpoch);
-        }
-      }
-
-      // Drain all pending child setups recursively within this epoch
-      while (true) {
-        if (this.getTabEpoch(tabId) !== startEpoch) {
-          throw new Error(`Tab ${tabId} detached or restarted during ensureFrameSessions`);
-        }
-        if (this.childSetupErrors.has(tabId)) {
-          const err = this.childSetupErrors.get(tabId)!;
-          this.childSetupErrors.delete(tabId);
-          throw err;
-        }
-        const pending = Array.from(this.pendingChildSetups.get(tabId) || []);
-        if (pending.length === 0) {
-          await Promise.resolve();
-          if (this.childSetupErrors.has(tabId)) {
-            const err = this.childSetupErrors.get(tabId)!;
-            this.childSetupErrors.delete(tabId);
-            throw err;
-          }
-          const recheck = Array.from(this.pendingChildSetups.get(tabId) || []);
-          if (recheck.length === 0) break;
-          continue;
-        }
-        // Fail-fast on any partial setup failure (no incomplete success)
-        await Promise.all(pending);
-      }
-
-      const tabSessions = this.frameSessions.get(tabId);
-      if (!tabSessions || tabSessions.size === 0) return [];
-      return Array.from(tabSessions.values()).map(({ sessionId, targetId, parentSessionId }) => ({
-        sessionId,
-        targetId,
-        parentSessionId,
-      }));
-    });
+  async ensureFrameSessions(tabId: number): Promise<FrameSessionInfo[]> {
+    return this.withSession(tabId, 'frame-sessions', () => this.frames.ensure(tabId));
   }
 
   /**
@@ -1180,8 +1119,7 @@ class CDPSessionManager {
       return this.sendCommand<T>(tabId, method, params);
     }
 
-    const tabSessions = this.frameSessions.get(tabId);
-    if (!tabSessions?.has(sessionId)) {
+    if (!this.frames.has(tabId, sessionId)) {
       throw new Error(`Child session ${sessionId} not found or detached on tab ${tabId}`);
     }
 

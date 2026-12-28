@@ -1,1034 +1,850 @@
-/**
- * HTTP Server - Core server implementation.
- *
- * Responsibilities:
- * - Fastify instance management
- * - Plugin registration (CORS, etc.)
- * - Route delegation to specialized modules
- * - MCP transport handling
- * - Server lifecycle management
- */
-import Fastify, { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import cors from '@fastify/cors';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
-  NATIVE_SERVER_PORT,
-  TIMEOUTS,
-  SERVER_CONFIG,
-  HTTP_STATUS,
-  ERROR_MESSAGES,
-  getAllowedExtensionIds,
-} from '../constant';
-import { NativeMessagingHost } from '../native-messaging-host';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { randomUUID } from 'node:crypto';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import { mcpSessionManager } from '../mcp/session-manager';
-import { handleToolCall } from '../mcp/register-tools';
-import { NativeMessageType } from 'chrome-mcp-shared';
+  commandLockKeys,
+  NativeMessageType,
+  parseCommand,
+  CURRENT_VERSION,
+  TOOL_NAMES,
+  type ParsedCommand,
+} from 'chrome-mcp-shared';
+import type { NativeMessagingHost } from '../native-messaging-host';
+import {
+  batchCommands,
+  CommandError,
+  dispatchCommand,
+  resolveBatchInput,
+} from '../command-dispatch';
+import { commandTabReservation } from '../command-tab-reservation';
+import { captureCliLearning } from '../learning-cli-capture';
+import { tryParseCallResult } from '../browser-tasks';
+import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
+import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 
-import { initializeBridgeToken, getBridgeToken, isValidBridgeToken } from './token';
-import { jevModelManager, JevMode } from './jev-model-manager';
-export { getBridgeToken, isValidBridgeToken, jevModelManager };
+export { getBridgeToken, isValidBridgeToken } from './token';
 
-export function safeWriteError(
-  reply: FastifyReply,
-  statusCode: number,
-  payload: Record<string, unknown> | string,
-): void {
-  const raw = reply.raw;
-  if (raw.writableEnded || raw.destroyed) {
-    return;
+class CommandLockError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CommandLockError';
   }
-  if (raw.headersSent) {
-    try {
-      raw.end();
-    } catch {
-      // Socket already closed
-    }
-    return;
-  }
+}
+
+const EXTENSION_STATUS_TTL_MS = 2000;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const BODY_READ_TIMEOUT_MS = 15_000;
+
+type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+type ServerLifecycle = 'stopped' | 'starting' | 'running' | 'stopping';
+
+interface RequestState {
+  controller: AbortController;
+  command: string;
+  startedAt: number;
+  stage: RequestStage;
+  stageStartedAt: number;
+  stages: Array<{ stage: RequestStage; at: number }>;
+}
+
+type ExtensionStatusProbe = {
+  promise: Promise<Record<string, unknown> | undefined>;
+  controller: AbortController;
+  expiresAt?: number;
+};
+
+function send(reply: ServerResponse, code: number, payload: unknown) {
+  if (reply.destroyed || reply.writableEnded) return;
+  reply.writeHead(code, { 'content-type': 'application/json' });
+  reply.end(JSON.stringify(payload));
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  if (Number(request.headers['content-length']) > MAX_BODY_BYTES)
+    throw new CommandError('Request body is too large.');
+  let size = 0;
+  const chunks: Buffer[] = [];
+  let timedOut = false;
+  // Absolute deadline for the whole body read so a slow/stalled client cannot
+  // pin a connection open through the keep-alive window.
+  const timer = setTimeout(() => {
+    timedOut = true;
+    request.destroy(new Error('Request body read timed out.'));
+  }, BODY_READ_TIMEOUT_MS);
+  timer.unref?.();
   try {
-    const body =
-      typeof payload === 'string' ? JSON.stringify({ error: payload }) : JSON.stringify(payload);
-    raw.writeHead(statusCode, {
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(body),
-    });
-    raw.end(body);
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) throw new CommandError('Request body is too large.');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (timedOut) throw new CommandError('Request body read timed out.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (timedOut) throw new CommandError('Request body read timed out.');
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+    return value as Record<string, unknown>;
   } catch {
-    // Ignore network drop
+    throw new CommandError('Expected a JSON request object.');
   }
 }
 
-// ============================================================
-// Types
-// ============================================================
-
-interface ExtensionRequestPayload {
-  data?: unknown;
+function abortedError(): Error {
+  return Object.assign(new Error('Request cancelled.'), { name: 'AbortError' });
 }
 
-import { MediaAssetEntry, mediaAssetStore } from '../media-asset-store';
-export { MediaAssetEntry, mediaAssetStore };
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
 
-// ============================================================
-// Server Class
-// ============================================================
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        !code ||
+        !['EPERM', 'EBUSY', 'EACCES'].includes(code) ||
+        attempt >= RENAME_RETRY_DELAYS_MS.length
+      )
+        throw error;
+      await delay(RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
 
 export class Server {
-  private fastify: FastifyInstance;
-  public isRunning = false;
-  private startPromise: Promise<void> | null = null;
-  private nativeHost: NativeMessagingHost | null = null;
+  readonly instanceId = randomUUID();
+  private host: NativeMessagingHost | null = null;
+  private lifecycle: ServerLifecycle = 'stopped';
+  private starting?: Promise<void>;
+  private stopping?: Promise<void>;
+  private startAbort?: AbortController;
+  private discoveryOwned = false;
+  private restarting = false;
+  private buildFingerprint?: string;
+  private extensionStatus?: ExtensionStatusProbe;
+  private readonly requests = new Map<string, RequestState>();
+  private readonly context = new Set<string>();
+  private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
+  private readonly server = createServer((request, reply) => {
+    void this.dispatch(request, reply).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      // A body-read timeout destroys the request/socket; never write a
+      // response to an already-destroyed or completed reply.
+      if (reply.destroyed || reply.writableEnded) return;
+      if (error instanceof CommandLockError)
+        send(reply, error.status, { code: error.code, message });
+      else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
+      else send(reply, 500, { code: 'command_failed', message });
+    });
+  });
 
   constructor() {
-    this.fastify = Fastify({ logger: SERVER_CONFIG.LOGGER_ENABLED });
-    this.setupPlugins();
-    this.setupRoutes();
+    this.server.headersTimeout = 10_000;
+    this.server.requestTimeout = 300_000;
+    this.server.maxConnections = 128;
   }
 
-  /**
-   * Associate NativeMessagingHost instance.
-   */
-  public setNativeHost(nativeHost: NativeMessagingHost): void {
-    this.nativeHost = nativeHost;
+  get isRunning() {
+    return this.server.listening;
   }
 
-  private setupPlugins(): void {
-    this.fastify.register(cors, {
-      origin: (origin, cb) => {
-        // Allow requests with no origin (e.g., curl, server-to-server)
-        if (!origin) {
-          return cb(null, true);
-        }
+  get port() {
+    const address = this.server.address();
+    return address && typeof address !== 'string' ? address.port : undefined;
+  }
+
+  setNativeHost(host: NativeMessagingHost) {
+    if (this.host !== host) this.invalidateExtensionStatus();
+    this.host = host;
+  }
+
+  async start(port: number, host: NativeMessagingHost): Promise<void> {
+    if (this.lifecycle === 'running') return;
+    if (this.lifecycle === 'starting' && this.starting) return this.starting;
+    if (this.lifecycle === 'stopping' && this.stopping) await this.stopping;
+    // `lifecycle` may have become 'running' while we awaited a concurrent stop.
+    if ((this.lifecycle as ServerLifecycle) === 'running') return;
+
+    this.lifecycle = 'starting';
+    this.setNativeHost(host);
+    const abort = new AbortController();
+    this.startAbort = abort;
+    const run = this.performStart(port, abort.signal);
+    this.starting = run;
+    try {
+      await run;
+      if (!abort.signal.aborted && this.lifecycle === 'starting') this.lifecycle = 'running';
+    } catch (error) {
+      if (this.lifecycle === 'starting') this.lifecycle = 'stopped';
+      throw error;
+    } finally {
+      if (this.starting === run) this.starting = undefined;
+      if (this.startAbort === abort) this.startAbort = undefined;
+      if (abort.signal.aborted && this.lifecycle === 'starting') this.lifecycle = 'stopped';
+    }
+  }
+
+  private async performStart(port: number, signal: AbortSignal): Promise<void> {
+    try {
+      await initializeBridgeToken();
+      if (signal.aborted) return;
+      const maxAttempts = port > 0 ? 15 : 1;
+      for (let attempt = 1; ; attempt++) {
         try {
-          const parsed = new URL(origin);
-          // Strict matching for browser extension origins
-          if (parsed.protocol === 'chrome-extension:') {
-            const extId = parsed.hostname.toLowerCase();
-            const allowedIds = getAllowedExtensionIds().map((id) => id.toLowerCase());
-            if (allowedIds.includes(extId)) {
-              return cb(null, true);
-            }
-            return cb(null, false);
+          await new Promise<void>((resolve, reject) => {
+            const onError = (error: unknown) => reject(error);
+            this.server.once('error', onError);
+            this.server.listen(port, '127.0.0.1', () => {
+              this.server.removeListener('error', onError);
+              resolve();
+            });
+          });
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && attempt < maxAttempts) {
+            await delay(150);
+            if (signal.aborted) return;
+            continue;
           }
-        } catch {
-          return cb(null, false);
+          throw error;
         }
-        return cb(null, false);
-      },
-      methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-      credentials: true,
-    });
-
-    // Global preHandler hook for Fastify 12306 token authorization
-    this.fastify.addHook('preHandler', async (request: FastifyRequest, reply: FastifyReply) => {
-      // 1. Allow CORS preflight requests
-      if (request.method === 'OPTIONS') {
+      }
+      if (signal.aborted) {
+        await this.closeServerConnections();
         return;
       }
-
-      // 1.1 Capability exemption: /media-asset/* allows cross-origin browser asset streaming
-      const pathOnly = (request.raw.url || request.url || '').split('?')[0];
-      const isMediaAsset = pathOnly.startsWith('/media-asset/');
-
-      // Strict Host header validation using Fastify's robust parsed hostname: Disallow DNS rebinding / host spoofing
-      const host = (request.hostname || '').toLowerCase();
-      const configuredHost = SERVER_CONFIG.HOST.toLowerCase();
-      if (
-        host &&
-        host !== '127.0.0.1' &&
-        host !== 'localhost' &&
-        host !== '::1' &&
-        host !== '[::1]' &&
-        host !== configuredHost
-      ) {
-        return reply.status(HTTP_STATUS.FORBIDDEN || 403).send({
-          error: 'Forbidden: Invalid or untrusted Host header',
-        });
-      }
-
-      // Origin verification: Exact allowed chrome-extension:// origins or requests without Origin (CLI / stdio)
-      // Normal web origins are rejected across the board, EXCEPT for short-lived /media-asset/ capability URLs
-      const rawOrigin = request.headers['origin'];
-      if (rawOrigin && !isMediaAsset) {
-        try {
-          const parsedOrigin = new URL(rawOrigin);
-          // Origin must not carry arbitrary path, query, hash or userinfo
-          if (
-            (parsedOrigin.pathname !== '/' && parsedOrigin.pathname !== '') ||
-            parsedOrigin.search ||
-            parsedOrigin.hash ||
-            parsedOrigin.username ||
-            parsedOrigin.password
-          ) {
-            return reply.status(HTTP_STATUS.FORBIDDEN || 403).send({
-              error: 'Forbidden: Malformed Origin header',
-            });
-          }
-          if (parsedOrigin.protocol === 'chrome-extension:') {
-            const extId = parsedOrigin.hostname.toLowerCase();
-            const allowedIds = getAllowedExtensionIds().map((id) => id.toLowerCase());
-            const exactExpected = `chrome-extension://${extId}`;
-            const normalizedRaw = rawOrigin.toLowerCase().replace(/\/$/, '');
-            if (!allowedIds.includes(extId) || normalizedRaw !== exactExpected) {
-              return reply.status(HTTP_STATUS.FORBIDDEN || 403).send({
-                error: 'Forbidden: Extension origin not allowed',
-              });
-            }
-          } else {
-            // Reject normal web origins (including localhost / 127.0.0.1 webpages)
-            return reply.status(HTTP_STATUS.FORBIDDEN || 403).send({
-              error: 'Forbidden: Web page Origin is not permitted to access this endpoint',
-            });
-          }
-        } catch {
-          return reply.status(HTTP_STATUS.FORBIDDEN || 403).send({
-            error: 'Forbidden: Invalid Origin header',
-          });
-        }
-      }
-
-      // 2. Allow health check endpoint (handshake), temporary media assets, and Jev model routes
-      if (
-        pathOnly === '/ping' ||
-        pathOnly.startsWith('/media-asset/') ||
-        pathOnly === '/jev/model-status' ||
-        (request.method === 'GET' && pathOnly === '/jev/mode-state') ||
-        pathOnly === '/jev/download-progress'
-      ) {
+      this.buildFingerprint ??= await this.computeBuildFingerprint();
+      if (signal.aborted) {
+        await this.closeServerConnections();
         return;
       }
-
-      // 2. Extract candidate token
-      let candidateToken: string | undefined;
-      const authHeader = request.headers['authorization'];
-      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-        candidateToken = authHeader.slice(7).trim();
-      } else if (typeof request.headers['x-mcp-token'] === 'string') {
-        candidateToken = request.headers['x-mcp-token'].trim();
-      } else if (typeof (request.query as any)?.token === 'string') {
-        candidateToken = (request.query as any).token.trim();
-      }
-
-      if (candidateToken && isValidBridgeToken(candidateToken)) {
-        return;
-      }
-
-      return reply.status(HTTP_STATUS.UNAUTHORIZED || 401).send({
-        error: 'Unauthorized: Valid bridge token required. Provide Authorization: Bearer <token>',
-      });
-    });
-  }
-
-  private setupRoutes(): void {
-    // Health check
-    this.setupHealthRoutes();
-
-    // Extension communication
-    this.setupExtensionRoutes();
-
-    // Jev model routes
-    this.setupJevRoutes();
-
-    // MCP routes
-    this.setupMcpRoutes();
-  }
-
-  // ============================================================
-  // Health Routes
-  // ============================================================
-
-  private setupHealthRoutes(): void {
-    this.fastify.get('/ping', async (_request: FastifyRequest, reply: FastifyReply) => {
-      const host = this.nativeHost;
-      reply.status(HTTP_STATUS.OK).send({
-        status: 'ok',
-        message: 'pong',
-        // Identity of the extension instance that owns this bridge, so other
-        // extension instances can verify ownership before self-heal attach.
-        ...(host?.extensionOrigin ? { bridgeOrigin: host.extensionOrigin } : {}),
-        ...(host?.extensionInstanceName ? { bridgeInstanceName: host.extensionInstanceName } : {}),
-      });
-    });
-  }
-
-  // ============================================================
-  // Extension Routes
-  // ============================================================
-
-  private setupExtensionRoutes(): void {
-    this.fastify.get(
-      '/ask-extension',
-      async (request: FastifyRequest<{ Body: ExtensionRequestPayload }>, reply: FastifyReply) => {
-        if (!this.nativeHost) {
-          return reply
-            .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-            .send({ error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-        }
-        if (!this.isRunning) {
-          return reply
-            .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-            .send({ error: ERROR_MESSAGES.SERVER_NOT_RUNNING });
-        }
-
-        try {
-          const messageType = ((request.query as any)?.type as string) || 'process_data';
-          const extensionResponse = await this.nativeHost.sendRequestToExtensionAndWait(
-            request.query,
-            messageType,
-            TIMEOUTS.EXTENSION_REQUEST_TIMEOUT,
-          );
-          return reply.status(HTTP_STATUS.OK).send({ status: 'success', data: extensionResponse });
-        } catch (error: unknown) {
-          const err = error as Error;
-          if (err.message.includes('timed out')) {
-            return reply
-              .status(HTTP_STATUS.GATEWAY_TIMEOUT)
-              .send({ status: 'error', message: ERROR_MESSAGES.REQUEST_TIMEOUT });
-          } else {
-            return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-              status: 'error',
-              message: `Failed to get response from extension: ${err.message}`,
-            });
-          }
-        }
-      },
-    );
-
-    // GET /agent-control: Query current Agent Control switch status
-    this.fastify.get('/agent-control', async (_request: FastifyRequest, reply: FastifyReply) => {
-      if (!this.nativeHost) {
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-      }
-      if (!this.isRunning) {
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ error: ERROR_MESSAGES.SERVER_NOT_RUNNING });
-      }
-
+      const temporary = this.discoveryPath + '.' + process.pid + '.' + randomUUID() + '.tmp';
       try {
-        const response = await this.nativeHost.sendRequestToExtensionAndWait(
-          {},
-          'get_agent_control',
-          TIMEOUTS.EXTENSION_REQUEST_TIMEOUT,
+        await writeFile(
+          temporary,
+          JSON.stringify({
+            port: this.port,
+            pid: process.pid,
+            version: CURRENT_VERSION,
+            protocol: 1,
+            service: 'browserpaw-native-host',
+            instanceId: this.instanceId,
+            ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
+          }),
+          { flag: 'wx', mode: 0o600 },
         );
-        const enabled = response?.agentControlEnabled !== false;
-        return reply.status(HTTP_STATUS.OK).send({ status: 'success', enabled });
-      } catch (error: unknown) {
-        const err = error as Error;
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          status: 'error',
-          message: `Failed to query agent control: ${err.message}`,
-        });
-      }
-    });
-
-    // Fork: managed URL policy for MControlProgram. Plain routes behind the bridge token, deliberately
-    // not MCP tools (agents must not be able to change their own rules). Stateless relay to the extension.
-    const urlPolicy = async (type: string, payload: unknown, reply: FastifyReply) => {
-      if (!this.nativeHost || !this.isRunning)
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ status: 'error', error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-      try {
-        const r = await this.nativeHost.sendRequestToExtensionAndWait(
-          payload ?? {},
-          type,
-          TIMEOUTS.EXTENSION_REQUEST_TIMEOUT,
-        );
-        return reply
-          .status(r?.status === 'error' ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.OK)
-          .send(r);
-      } catch (error) {
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ status: 'error', error: (error as Error).message });
-      }
-    };
-    this.fastify.put(
-      '/url-policy',
-      async (req: FastifyRequest<{ Body: unknown }>, reply: FastifyReply) =>
-        urlPolicy('url_policy_set', req.body, reply),
-    );
-    this.fastify.get('/url-policy/state', async (_req: FastifyRequest, reply: FastifyReply) =>
-      urlPolicy('url_policy_state', {}, reply),
-    );
-    this.fastify.get(
-      '/url-policy/events',
-      async (req: FastifyRequest<{ Querystring: Record<string, string> }>, reply: FastifyReply) =>
-        urlPolicy(
-          'url_policy_events',
-          { after: req.query.after, epoch: req.query.epoch, limit: req.query.limit },
-          reply,
-        ),
-    );
-
-    // POST /agent-control: Update Agent Control switch status
-    this.fastify.post(
-      '/agent-control',
-      async (request: FastifyRequest<{ Body: { enabled?: unknown } }>, reply: FastifyReply) => {
-        if (!this.nativeHost) {
-          return reply
-            .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-            .send({ error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-        }
-        if (!this.isRunning) {
-          return reply
-            .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-            .send({ error: ERROR_MESSAGES.SERVER_NOT_RUNNING });
-        }
-
-        try {
-          const raw = (request.body as any)?.enabled;
-          const enabled = raw === true || raw === 'true' || raw === 1 || raw === '1';
-          const response = await this.nativeHost.sendRequestToExtensionAndWait(
-            { enabled },
-            'set_agent_control',
-            TIMEOUTS.EXTENSION_REQUEST_TIMEOUT,
-          );
-          return reply.status(HTTP_STATUS.OK).send({
-            status: 'success',
-            enabled: response?.agentControlEnabled ?? enabled,
-          });
-        } catch (error: unknown) {
-          const err = error as Error;
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            status: 'error',
-            message: `Failed to set agent control: ${err.message}`,
-          });
-        }
-      },
-    );
-
-    // POST /reload-extension: Hot reload extension from disk
-    this.fastify.post(
-      '/reload-extension',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        if (!this.nativeHost) {
-          return reply
-            .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-            .send({ error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-        }
-        try {
-          const response = await this.nativeHost.sendRequestToExtensionAndWait(
-            {},
-            'reload_extension',
-            TIMEOUTS.EXTENSION_REQUEST_TIMEOUT,
-          );
-          return reply.status(HTTP_STATUS.OK).send(response);
-        } catch (error: unknown) {
-          const err = error as Error;
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            status: 'error',
-            message: `Failed to reload extension: ${err.message}`,
-          });
-        }
-      },
-    );
-
-    // GET /media-asset/:assetId: Stream media asset for extension chrome_insert_media
-    this.fastify.get(
-      '/media-asset/:assetId',
-      async (request: FastifyRequest<{ Params: { assetId: string } }>, reply: FastifyReply) => {
-        // Capability URL: Allow browser cross-origin asset loading
-        reply.header('Access-Control-Allow-Origin', '*');
-        reply.header('Access-Control-Allow-Methods', 'GET, OPTIONS');
-        const { assetId } = request.params;
-        const entry = mediaAssetStore.get(assetId);
-        if (!entry) {
-          return reply.status(404).send({ error: 'Media asset not found or expired' });
-        }
-        reply.header('Content-Type', entry.mimeType || 'application/octet-stream');
-        reply.header('Content-Disposition', `inline; filename="${entry.fileName}"`);
-        if (entry.buffer) {
-          return reply.send(entry.buffer);
-        }
-        if (entry.filePath) {
-          const fs = await import('fs');
-          return reply.send(fs.createReadStream(entry.filePath));
-        }
-        return reply.status(404).send({ error: 'No media content' });
-      },
-    );
-
-    // POST /eval and POST /execute-script: High-privilege script evaluation for local Hermes / scripts
-    const handleScriptEval = async (
-      request: FastifyRequest<{ Body: { script: string; tabId?: number; timeoutMs?: number } }>,
-      reply: FastifyReply,
-    ) => {
-      jevModelManager.onToolInvocation();
-      if (!this.nativeHost) {
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ error: ERROR_MESSAGES.NATIVE_HOST_NOT_AVAILABLE });
-      }
-      if (!this.isRunning) {
-        return reply
-          .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
-          .send({ error: ERROR_MESSAGES.SERVER_NOT_RUNNING });
-      }
-
-      const script = (request.body as any)?.script ?? (request.body as any)?.code;
-      if (!script || typeof script !== 'string') {
-        return reply
-          .status(HTTP_STATUS.BAD_REQUEST || 400)
-          .send({ error: 'script or code parameter is required in request body' });
-      }
-
-      try {
-        const timeoutMs = (request.body as any)?.timeoutMs || 30000;
-        const response = await this.nativeHost.sendRequestToExtensionAndWait(
-          {
-            name: 'chrome_javascript',
-            args: {
-              code: script,
-              script,
-              ...((request.body as any)?.tabId ? { tabId: (request.body as any).tabId } : {}),
-            },
-          },
-          NativeMessageType.CALL_TOOL,
-          timeoutMs,
-        );
-        return reply.status(HTTP_STATUS.OK).send({ status: 'success', data: response });
-      } catch (error: unknown) {
-        const err = error as Error;
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          status: 'error',
-          message: `Failed to evaluate script: ${err.message}`,
-        });
-      }
-    };
-
-    this.fastify.post('/eval', handleScriptEval);
-    this.fastify.post('/execute-script', handleScriptEval);
-
-    // POST /call-tool: Direct tool invocation through full MCP pipeline (supporting local Jev micro-loop)
-    const handleCallTool = async (
-      request: FastifyRequest<{ Body: { name: string; args?: any; timeoutMs?: number } }>,
-      reply: FastifyReply,
-    ) => {
-      const name = (request.body as any)?.name;
-      const args = (request.body as any)?.args || {};
-
-      if (!name || typeof name !== 'string') {
-        return reply.status(HTTP_STATUS.BAD_REQUEST).send({ error: 'Tool name is required' });
-      }
-
-      try {
-        const response = await handleToolCall(name, args);
-        return reply.status(HTTP_STATUS.OK).send({ status: 'success', data: response });
-      } catch (error: any) {
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          status: 'error',
-          message: error?.message || 'Failed to call tool',
-        });
-      }
-    };
-
-    this.fastify.post('/call-tool', handleCallTool);
-  }
-
-  // ============================================================
-  // Jev Model Management & Routing Routes
-  // ============================================================
-
-  private setupJevRoutes(): void {
-    // GET /jev/model-status: Returns model downloaded state, disk path, active mode, and local service health
-    this.fastify.get('/jev/model-status', async (_request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const status = await jevModelManager.getStatus();
-        return reply.status(HTTP_STATUS.OK).send(status);
-      } catch (err: any) {
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          error: err?.message || 'Failed to query Jev model status',
-        });
-      }
-    });
-
-    // GET /jev/models: Returns list of installed local models and current active model
-    this.fastify.get('/jev/models', async (_request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const models = jevModelManager.listModels();
-        const activeModel = jevModelManager.getActiveModel();
-        return reply.status(HTTP_STATUS.OK).send({ models, activeModel });
-      } catch (err: any) {
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          error: err?.message || 'Failed to list models',
-        });
-      }
-    });
-
-    // POST /jev/select-model: Switches active local model
-    this.fastify.post(
-      '/jev/select-model',
-      async (request: FastifyRequest<{ Body: { model: string } }>, reply: FastifyReply) => {
-        const model = (request.body as any)?.model;
-        if (!model || typeof model !== 'string') {
-          return reply.status(HTTP_STATUS.BAD_REQUEST).send({ error: 'Model name required' });
-        }
-        jevModelManager.setActiveModel(model);
-        mcpSessionManager.broadcastToolListChanged();
-        return reply
-          .status(HTTP_STATUS.OK)
-          .send({ success: true, activeModel: jevModelManager.getActiveModel() });
-      },
-    );
-
-    // POST /jev/delete-model: Deletes a local model directory and falls back to remaining
-    this.fastify.post(
-      '/jev/delete-model',
-      async (request: FastifyRequest<{ Body: { model: string } }>, reply: FastifyReply) => {
-        const model = (request.body as any)?.model;
-        if (!model || typeof model !== 'string') {
-          return reply.status(HTTP_STATUS.BAD_REQUEST).send({ error: 'Model name required' });
-        }
-        const res = await jevModelManager.deleteModel(model);
-        mcpSessionManager.broadcastToolListChanged();
-        return reply.status(HTTP_STATUS.OK).send(res);
-      },
-    );
-
-    // POST /jev/download-start: Triggers silent network probe and starts background streaming download
-    this.fastify.post(
-      '/jev/download-start',
-      async (
-        request: FastifyRequest<{ Body?: { customUrl?: string; url?: string; model?: string } }>,
-        reply: FastifyReply,
-      ) => {
-        try {
-          const custom =
-            (request.body as any)?.customUrl ||
-            (request.body as any)?.url ||
-            (request.body as any)?.model;
-          const result = jevModelManager.startDownload(custom);
-          return reply.status(HTTP_STATUS.OK).send(result);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            success: false,
-            message: err?.message || 'Failed to start Jev model download',
-          });
-        }
-      },
-    );
-
-    // GET /jev/download-progress: Returns live download progress, percentage, speed, and active file
-    this.fastify.get(
-      '/jev/download-progress',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const progress = jevModelManager.getProgress();
-          return reply.status(HTTP_STATUS.OK).send(progress);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            status: 'error',
-            error: err?.message || 'Failed to query download progress',
-          });
-        }
-      },
-    );
-
-    // POST /jev/download-cancel: Cancels active streaming download and resets state
-    this.fastify.post(
-      '/jev/download-cancel',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const result = jevModelManager.cancelDownload();
-          return reply.status(HTTP_STATUS.OK).send(result);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            success: false,
-            message: err?.message || 'Failed to cancel Jev model download',
-          });
-        }
-      },
-    );
-
-    // GET /jev/mode-state: Returns active mode, revision, disabled reason, and timestamp
-    this.fastify.get('/jev/mode-state', async (_request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const modeState = jevModelManager.getModeState();
-        return reply.status(HTTP_STATUS.OK).send(modeState);
-      } catch (err: any) {
-        return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-          error: err?.message || 'Failed to query Jev mode state',
-        });
-      }
-    });
-
-    // POST /jev/set-mode: Validates configuration and updates active in-memory routing mode
-    this.fastify.post(
-      '/jev/set-mode',
-      async (request: FastifyRequest<{ Body: { mode: JevMode } }>, reply: FastifyReply) => {
-        const mode = (request.body as any)?.mode;
-        if (mode !== 'off' && mode !== 'local' && mode !== 'remote') {
-          return reply.status(HTTP_STATUS.BAD_REQUEST).send({
-            error: 'Invalid Jev mode. Must be one of: "off", "local", "remote"',
-          });
-        }
-        const state = jevModelManager.setActiveMode(mode, undefined, { validate: true });
-        mcpSessionManager.broadcastToolListChanged();
-        return reply.status(HTTP_STATUS.OK).send({
-          success: true,
-          mode: state.activeMode,
-          modeState: state,
-        });
-      },
-    );
-
-    // POST /jev/service-start: Triggers model hot-load and starts background resident service
-    this.fastify.post(
-      '/jev/service-start',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const res = await jevModelManager.ensureLocalServiceRunning();
-          mcpSessionManager.broadcastToolListChanged();
-          return reply.status(HTTP_STATUS.OK).send(res);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            success: false,
-            message: err?.message || 'Failed to start local Jev service',
-          });
-        }
-      },
-    );
-
-    // POST /jev/service-stop: Stops local service and unloads model from GPU VRAM
-    this.fastify.post(
-      '/jev/service-stop',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const res = await jevModelManager.unloadLocalModel();
-          mcpSessionManager.broadcastToolListChanged();
-          return reply.status(HTTP_STATUS.OK).send(res);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            success: false,
-            message: err?.message || 'Failed to stop local Jev service',
-          });
-        }
-      },
-    );
-
-    // POST /jev/service-unload: Alias for service-stop
-    this.fastify.post(
-      '/jev/service-unload',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const res = await jevModelManager.unloadLocalModel();
-          mcpSessionManager.broadcastToolListChanged();
-          return reply.status(HTTP_STATUS.OK).send(res);
-        } catch (err: any) {
-          return reply.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).send({
-            success: false,
-            message: err?.message || 'Failed to unload local Jev service',
-          });
-        }
-      },
-    );
-
-    // POST /jev/remote-config: Updates remote Jev configuration.
-    this.fastify.post(
-      '/jev/remote-config',
-      async (
-        request: FastifyRequest<{
-          Body: { baseUrl?: string; apiKey?: string; modelId?: string };
-        }>,
-        reply: FastifyReply,
-      ) => {
-        const body = request.body || {};
-        const updatePayload: {
-          baseUrl?: string;
-          apiKey?: string;
-          modelId?: string;
-        } = {};
-        if (body.baseUrl !== undefined) updatePayload.baseUrl = body.baseUrl;
-        if (body.modelId !== undefined) updatePayload.modelId = body.modelId;
-        // Don't overwrite existing API key if client omitted it, passed masked key, or passed empty string (preserve existing)
-        // Explicit clear requires explicit clearApiKey: true
-        if ((body as any).clearApiKey === true) {
-          updatePayload.apiKey = '';
-        } else if (
-          body.apiKey !== undefined &&
-          body.apiKey.trim().length > 0 &&
-          !body.apiKey.includes('...')
-        ) {
-          updatePayload.apiKey = body.apiKey.trim();
-        }
-        jevModelManager.setRemoteConfig(updatePayload);
-        mcpSessionManager.broadcastToolListChanged();
-        return reply.status(HTTP_STATUS.OK).send({
-          success: true,
-          remoteConfig: jevModelManager.getPublicRemoteConfig(),
-        });
-      },
-    );
-
-    // GET /jev/remote-config: Returns current remote Jev configuration and env detection
-    this.fastify.get(
-      '/jev/remote-config',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
-        const config = jevModelManager.getRemoteConfig();
-        const envKey = (process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || '').trim();
-        const envKeySource = process.env.TYPESAFE_API_KEY
-          ? 'TYPESAFE_API_KEY'
-          : process.env.JEV_API_KEY
-            ? 'JEV_API_KEY'
-            : undefined;
-
-        const maskedApiKey = config.apiKey
-          ? config.apiKey.length > 8
-            ? `${config.apiKey.slice(0, 4)}...${config.apiKey.slice(-4)}`
-            : '********'
-          : '';
-
-        return reply.status(HTTP_STATUS.OK).send({
-          baseUrl: config.baseUrl || '',
-          modelId: config.modelId || 'jev-latest',
-          hasApiKey: Boolean(config.apiKey || envKey),
-          hasConfiguredApiKey: Boolean(config.apiKey),
-          hasEnvApiKey: Boolean(envKey),
-          envKeySource,
-        });
-      },
-    );
-  }
-
-  // ============================================================
-  // MCP Routes
-  // ============================================================
-
-  private setupMcpRoutes(): void {
-    // SSE endpoint
-    this.fastify.get('/sse', async (req, reply) => {
-      reply.hijack();
-      try {
-        const transport = new SSEServerTransport('/messages', reply.raw);
-        const { sessionId } = await mcpSessionManager.createSession(transport, transport.sessionId);
-        reply.raw.on('close', () => {
-          mcpSessionManager.closeSession(sessionId).catch(() => {});
-        });
-        req.raw.on('close', () => {
-          mcpSessionManager.closeSession(sessionId).catch(() => {});
-        });
-      } catch (error) {
-        safeWriteError(
-          reply,
-          HTTP_STATUS.INTERNAL_SERVER_ERROR,
-          ERROR_MESSAGES.INTERNAL_SERVER_ERROR,
-        );
-      }
-    });
-
-    // SSE messages endpoint
-    this.fastify.post('/messages', async (req, reply) => {
-      reply.hijack();
-      try {
-        const { sessionId } = req.query as { sessionId?: string };
-        const session = sessionId ? mcpSessionManager.getSession(sessionId) : undefined;
-        const transport = session?.transport as SSEServerTransport | undefined;
-        if (!sessionId || !transport) {
-          safeWriteError(reply, HTTP_STATUS.BAD_REQUEST, 'No transport found for sessionId');
+        if (signal.aborted) {
+          await this.closeServerConnections();
           return;
         }
-
-        await transport.handlePostMessage(req.raw, reply.raw, req.body);
+        await renameWithRetry(temporary, this.discoveryPath);
+        this.discoveryOwned = true;
       } catch (error) {
-        safeWriteError(
-          reply,
-          HTTP_STATUS.INTERNAL_SERVER_ERROR,
-          ERROR_MESSAGES.INTERNAL_SERVER_ERROR,
+        await this.closeServerConnections();
+        throw error;
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    } catch (error) {
+      await this.closeServerConnections();
+      throw error;
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.lifecycle === 'stopping' && this.stopping) return this.stopping;
+    const wasStarting = this.lifecycle === 'starting';
+    this.lifecycle = 'stopping';
+    this.startAbort?.abort();
+    const run = (async () => {
+      if (wasStarting && this.starting) {
+        try {
+          await this.starting;
+        } catch {
+          // start() reports its own failure to the original caller.
+        }
+      }
+      this.invalidateExtensionStatus();
+      for (const request of this.requests.values()) request.controller.abort();
+      await this.closeServerConnections();
+      await this.removeHostJson();
+      if (this.lifecycle === 'stopping') this.lifecycle = 'stopped';
+    })();
+    this.stopping = run;
+    try {
+      await run;
+    } finally {
+      if (this.stopping === run) this.stopping = undefined;
+      this.restarting = false;
+    }
+  }
+
+  private async closeServerConnections(): Promise<void> {
+    if (!this.server.listening) return;
+    await new Promise<void>((resolve, reject) => {
+      this.server.close((error) => (error ? reject(error) : resolve()));
+      this.server.closeAllConnections?.();
+    });
+  }
+
+  private async removeHostJson(): Promise<void> {
+    try {
+      const raw = await readFile(this.discoveryPath, 'utf8');
+      let info: { instanceId?: unknown; pid?: unknown } | undefined;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        info =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as { instanceId?: unknown; pid?: unknown })
+            : undefined;
+      } catch {
+        info = undefined;
+      }
+      // A newer Host may have replaced host.json with its own instanceId. In
+      // that case we must never delete it, even if this process originally
+      // owned the file.
+      const hasForeignInstance =
+        info !== undefined &&
+        typeof info.instanceId === 'string' &&
+        info.instanceId !== this.instanceId;
+      const matchesInstance = info !== undefined && info.instanceId === this.instanceId;
+      const matchesLegacyPid =
+        info !== undefined && info.instanceId === undefined && info.pid === process.pid;
+      // When the file is unreadable but we did write it and it was not replaced,
+      // it is still safe to remove.
+      const ownedButUnreadable = info === undefined && this.discoveryOwned;
+      if (!hasForeignInstance && (matchesInstance || matchesLegacyPid || ownedButUnreadable))
+        await rm(this.discoveryPath, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // Never fail shutdown because of a discovery-file race.
+      }
+    } finally {
+      this.discoveryOwned = false;
+    }
+  }
+
+  private invalidateExtensionStatus() {
+    const probe = this.extensionStatus;
+    this.extensionStatus = undefined;
+    probe?.controller.abort();
+  }
+
+  private getExtensionStatus(fresh: boolean) {
+    const host = this.host;
+    if (!host?.isConnected) {
+      this.invalidateExtensionStatus();
+      return undefined;
+    }
+    const cached = this.extensionStatus;
+    if (cached && (cached.expiresAt === undefined || (!fresh && cached.expiresAt > Date.now())))
+      return cached.promise;
+
+    const controller = new AbortController();
+    const probe: ExtensionStatusProbe = {
+      controller,
+      promise: Promise.resolve()
+        .then(() =>
+          host.sendRequestToExtensionAndWait(
+            { name: TOOL_NAMES.BROWSER.DOCTOR, args: { verbose: true } },
+            NativeMessageType.CALL_TOOL,
+            2500,
+            controller.signal,
+          ),
+        )
+        .then((response) =>
+          response?.status === 'success' && response.data && !response.data.isError
+            ? (tryParseCallResult(response.data) ?? undefined)
+            : undefined,
+        )
+        .catch(() => undefined)
+        .then((extension) => {
+          if (this.extensionStatus !== probe) return undefined;
+          if (!host.isConnected || typeof extension?.manifestVersion !== 'string') {
+            this.extensionStatus = undefined;
+            return undefined;
+          }
+          probe.expiresAt = Date.now() + EXTENSION_STATUS_TTL_MS;
+          return extension;
+        }),
+    };
+    this.extensionStatus = probe;
+    return probe.promise;
+  }
+
+  private async computeBuildFingerprint(): Promise<string | undefined> {
+    const entry = process.argv[1];
+    const candidates = [
+      ...(entry && (basename(entry) === 'host.cjs' || basename(entry) === 'index.ts')
+        ? [entry]
+        : []),
+      join(__dirname, 'host.cjs'),
+    ];
+    for (const candidate of candidates) {
+      try {
+        const bytes = await readFile(candidate);
+        return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+      } catch {
+        // Try the next candidate; source tests do not ship a bundled host.cjs.
+      }
+    }
+    return undefined;
+  }
+
+  private async dispatch(request: IncomingMessage, reply: ServerResponse) {
+    const host = request.headers.host;
+    const port = this.port;
+    const allowedHosts = port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : [`127.0.0.1:${port}`];
+    if (!host || !allowedHosts.includes(host) || request.headers.origin)
+      return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+    if (request.method === 'GET' && request.url === '/ping') {
+      const fetchSite = request.headers['sec-fetch-site'];
+      if (fetchSite !== undefined && (Array.isArray(fetchSite) || fetchSite !== 'none'))
+        return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+      return send(reply, 200, {
+        status: 'ok',
+        service: 'browserpaw-native-host',
+        version: CURRENT_VERSION,
+        protocol: 1,
+        instanceId: this.instanceId,
+        pid: process.pid,
+      });
+    }
+    const token = request.headers['x-browserpaw-token'];
+    if (typeof token !== 'string' || !isValidBridgeToken(token))
+      return send(reply, 401, {
+        code: 'unauthorized',
+        message: 'Local BrowserPaw credentials are invalid.',
+      });
+
+    if (
+      request.method === 'GET' &&
+      (request.url === '/v1/status' || request.url === '/v1/status?fresh=1')
+    ) {
+      const statusHost = this.host;
+      const extension = await this.getExtensionStatus(request.url === '/v1/status?fresh=1');
+      const connected = this.host?.isConnected === true;
+      return send(reply, 200, {
+        protocol: 1,
+        version: CURRENT_VERSION,
+        service: 'browserpaw-native-host',
+        instanceId: this.instanceId,
+        ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
+        connected,
+        pid: process.pid,
+        port: this.port,
+        extension: connected && this.host === statusHost ? extension : undefined,
+      });
+    }
+    const requestMatch =
+      request.method === 'GET'
+        ? /^\/v1\/requests\/([a-f0-9-]{36})$/i.exec(request.url ?? '')
+        : null;
+    if (requestMatch) {
+      const state = this.requests.get(requestMatch[1]);
+      if (!state) return send(reply, 404, { code: 'request_not_found' });
+      const now = Date.now();
+      return send(reply, 200, {
+        requestId: requestMatch[1],
+        command: state.command,
+        stage: state.stage,
+        startedAt: state.startedAt,
+        stageStartedAt: state.stageStartedAt,
+        elapsedMs: Math.max(0, now - state.startedAt),
+        stages: state.stages,
+      });
+    }
+    if (request.method !== 'POST') return send(reply, 404, { code: 'not_found' });
+    if (request.url === '/v1/restart') {
+      if (this.restarting)
+        return send(reply, 409, {
+          code: 'restarting',
+          message: 'Native host is already restarting.',
+        });
+      if (this.requests.size)
+        return send(reply, 409, { message: 'Browser commands are in flight.' });
+      const host = this.host;
+      if (!host?.isConnected)
+        return send(reply, 503, { message: 'Browser extension is disconnected.' });
+      this.restarting = true;
+      reply.once('finish', () => {
+        void host
+          .sendRequestToExtensionAndWait({}, 'reload_extension', 2000)
+          .catch((error: unknown) => {
+            console.error('Extension reload was not acknowledged:', error);
+          })
+          .finally(() => {
+            void this.stop().catch(() => {});
+          });
+      });
+      return send(reply, 202, { reloadRequested: true });
+    }
+    if (request.url !== '/v1/run' && request.url !== '/v1/cancel')
+      return send(reply, 404, { code: 'not_found' });
+    if (request.url === '/v1/run' && this.restarting)
+      return send(reply, 503, {
+        code: 'restarting',
+        message: 'Native host is restarting.',
+      });
+    const { requestId, argv, input } = await readJsonBody(request);
+    if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
+      throw new CommandError('Expected a valid request ID.');
+    if (request.url === '/v1/cancel') {
+      const state = this.requests.get(requestId);
+      if (state && state.stage === 'dispatching') {
+        state.stage = 'cancelling';
+        state.stageStartedAt = Date.now();
+        state.stages.push({ stage: 'cancelling', at: state.stageStartedAt });
+      }
+      state?.controller.abort();
+      return send(reply, 200, { cancelled: Boolean(state) });
+    }
+    if (!Array.isArray(argv) || !argv.length || argv.some((part) => typeof part !== 'string'))
+      throw new CommandError('Expected a CLI argument array.');
+    let command;
+    try {
+      command = parseCommand(argv);
+    } catch (error) {
+      throw new CommandError(error instanceof Error ? error.message : String(error));
+    }
+    const batch =
+      command.name === 'batch'
+        ? batchCommands(resolveBatchInput(command, input), command.options)
+        : undefined;
+    if (this.requests.has(requestId))
+      return send(reply, 409, {
+        code: 'busy',
+        message: 'A command is already running for this page, task, or profile command group.',
+      });
+
+    // Register request state and the disconnect hook BEFORE resolving locks so
+    // that /v1/cancel and /v1/restart observe in-flight requests immediately,
+    // even while lock resolution is still awaiting the task ledger or extension.
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const requestState: RequestState = {
+      controller,
+      command: command.name,
+      startedAt,
+      stage: 'dispatching',
+      stageStartedAt: startedAt,
+      stages: [{ stage: 'dispatching', at: startedAt }],
+    };
+    const markCancelled = () => {
+      if (requestState.stage !== 'cancelled') {
+        requestState.stage = 'cancelled';
+        requestState.stageStartedAt = Date.now();
+        requestState.stages.push({ stage: 'cancelled', at: requestState.stageStartedAt });
+      }
+      controller.abort();
+    };
+    const abort = () => {
+      if (requestState.stage === 'dispatching') markCancelled();
+      else controller.abort();
+    };
+    let active = true;
+    const owned = new Set<string>();
+    let keys = new Set<string>();
+    const reserveTab = (tabId: number) => {
+      if (!active) return false;
+      const key = `tab:${tabId}`;
+      if (keys.has(key) || owned.has(key)) return true;
+      if (this.context.has(key)) return false;
+      this.context.add(key);
+      owned.add(key);
+      keys.add(key);
+      return true;
+    };
+    this.requests.set(requestId, requestState);
+    reply.once('close', abort);
+    try {
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      try {
+        keys = await this.resolveCommandLocks(
+          batch ? [command, ...batch] : [command],
+          controller.signal,
+        );
+      } catch (error) {
+        if (controller.signal.aborted) {
+          markCancelled();
+          return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+        }
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      if ([...keys].some((key) => this.context.has(key)))
+        return send(reply, 409, {
+          code: 'busy',
+          message: 'A command is already running for this page, task, or profile command group.',
+        });
+      for (const key of keys) {
+        this.context.add(key);
+        owned.add(key);
+      }
+      const result = await commandTabReservation.run(reserveTab, () =>
+        captureCliLearning(
+          command,
+          controller.signal,
+          () => dispatchCommand(command, controller.signal, input, batch),
+          batch,
+        ),
+      );
+      requestState.stage = 'completed';
+      requestState.stageStartedAt = Date.now();
+      requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });
+      send(reply, 200, { result });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      requestState.stage = 'failed';
+      requestState.stageStartedAt = Date.now();
+      requestState.stages.push({ stage: 'failed', at: requestState.stageStartedAt });
+      throw error;
+    } finally {
+      active = false;
+      reply.removeListener('close', abort);
+      this.requests.delete(requestId);
+      for (const key of owned) this.context.delete(key);
+    }
+  }
+
+  private async resolveCommandLocks(
+    commands: ParsedCommand[],
+    signal?: AbortSignal,
+  ): Promise<Set<string>> {
+    const checkAbort = () => {
+      if (signal?.aborted) throw abortedError();
+    };
+    const keys = new Set<string>();
+    const taskIds = new Set<string>();
+    for (const { name, operands, options } of commands) {
+      if (name === 'task cancel') continue;
+      for (const key of commandLockKeys(options, name, operands)) keys.add(key);
+      if (typeof options.task === 'string') taskIds.add(options.task);
+    }
+    let ledger: Awaited<ReturnType<typeof readTaskLedger>>['ledger'] | undefined;
+    if (taskIds.size > 0) {
+      try {
+        ledger = (await readTaskLedger(taskLedgerFile())).ledger;
+      } catch {
+        // A missing or unreadable ledger still keeps the task-level lock.
+      }
+    }
+    checkAbort();
+    if (ledger) {
+      for (const taskId of taskIds) {
+        const task = ledger.tasks[taskId];
+        if (!task) continue;
+        for (const page of task.pages) {
+          if (page.state === 'active' && Number.isSafeInteger(page.tabId) && page.tabId > 0)
+            keys.add(`tab:${page.tabId}`);
+        }
+        for (const pending of task.pendingCreations) {
+          const tabId = pending.tabId;
+          if (typeof tabId === 'number' && Number.isSafeInteger(tabId) && tabId > 0)
+            keys.add(`tab:${tabId}`);
+        }
+      }
+    }
+
+    checkAbort();
+    const mutation = await this.resolveCommandMutationTabs(commands, signal);
+    checkAbort();
+    if (mutation.tabIds.size > 0) {
+      try {
+        ledger ??= (await readTaskLedger(taskLedgerFile())).ledger;
+      } catch (error) {
+        throw new CommandLockError(
+          409,
+          'task_ledger_unavailable',
+          `Cannot verify active task pages before ${mutation.command}; refusing to mutate their tabs: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
-    });
-
-    // MCP POST endpoint
-    this.fastify.post('/mcp', async (request, reply) => {
-      reply.hijack();
-      const sessionId = request.headers['mcp-session-id'] as string | undefined;
-      const session = sessionId ? mcpSessionManager.getSession(sessionId) : undefined;
-      let transport: StreamableHTTPServerTransport | undefined = session?.transport as
-        StreamableHTTPServerTransport | undefined;
-
-      const body = request.body;
-      const isInit = Array.isArray(body)
-        ? body.some(isInitializeRequest)
-        : isInitializeRequest(body);
-
-      if (!transport && !sessionId && isInit) {
-        const newSessionId = randomUUID();
-        transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => newSessionId,
-        });
-        await mcpSessionManager.createSession(transport, newSessionId);
-      } else if (!transport) {
-        const status = sessionId ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.BAD_REQUEST;
-        const message = sessionId
-          ? ERROR_MESSAGES.INVALID_SESSION_ID
-          : ERROR_MESSAGES.INVALID_MCP_REQUEST;
-        const hint = !sessionId
-          ? 'MCP 2024-11-05 Streamable HTTP transport requires an initialize handshake first, followed by passing the mcp-session-id header on subsequent requests.'
-          : 'The specified MCP session ID was not found or has expired. Please re-initialize.';
-        safeWriteError(reply, status, { error: message, hint });
-        return;
-      }
-
-      try {
-        await transport.handleRequest(request.raw, reply.raw, request.body);
-      } catch (error) {
-        safeWriteError(reply, HTTP_STATUS.INTERNAL_SERVER_ERROR, {
-          error: ERROR_MESSAGES.MCP_REQUEST_PROCESSING_ERROR,
-        });
-      }
-    });
-
-    // MCP GET endpoint (SSE stream)
-    this.fastify.get('/mcp', async (request, reply) => {
-      reply.hijack();
-      const sessionId = request.headers['mcp-session-id'] as string | undefined;
-      const session = sessionId ? mcpSessionManager.getSession(sessionId) : undefined;
-      const transport = session?.transport as StreamableHTTPServerTransport | undefined;
-
-      if (!transport) {
-        safeWriteError(reply, HTTP_STATUS.BAD_REQUEST, {
-          error: ERROR_MESSAGES.INVALID_SSE_SESSION,
-        });
-        return;
-      }
-
-      try {
-        await transport.handleRequest(request.raw, reply.raw);
-      } catch (error) {
-        if (!reply.raw.writableEnded) {
-          try {
-            reply.raw.end();
-          } catch {}
-        }
-      }
-
-      request.socket.on('close', () => {
-        request.log.info(`SSE client disconnected for session: ${sessionId}`);
-        // Streamable HTTP transport: socket close only ends this SSE stream transport,
-        // the logical MCP session is kept alive until explicit DELETE or timeout.
+      checkAbort();
+      const conflicts = [...mutation.tabIds].flatMap((tabId) => {
+        const owners = Object.values(ledger!.tasks).filter(
+          (task) =>
+            task.status === 'active' &&
+            task.pages.some(
+              (page) =>
+                page.state === 'active' &&
+                page.tabId === tabId &&
+                page.browserInstanceId === mutation.browserInstanceId,
+            ),
+        );
+        return owners.length > 0
+          ? [`tab ${tabId} is held by active task ${owners.map((task) => task.id).join(', ')}`]
+          : [];
       });
-    });
-
-    // MCP DELETE endpoint
-    this.fastify.delete('/mcp', async (request, reply) => {
-      reply.hijack();
-      const sessionId = request.headers['mcp-session-id'] as string | undefined;
-      const session = sessionId ? mcpSessionManager.getSession(sessionId) : undefined;
-      const transport = session?.transport as StreamableHTTPServerTransport | undefined;
-
-      if (!transport) {
-        safeWriteError(reply, HTTP_STATUS.NOT_FOUND, { error: ERROR_MESSAGES.INVALID_SESSION_ID });
-        return;
+      if (conflicts.length > 0) {
+        throw new CommandLockError(
+          409,
+          'active_task_tab',
+          `Refusing ${mutation.command} while ${conflicts.join('; ')}.`,
+        );
       }
-
-      try {
-        await transport.handleRequest(request.raw, reply.raw);
-        if (!reply.raw.writableEnded && !reply.raw.headersSent) {
-          reply.raw.writeHead(HTTP_STATUS.NO_CONTENT);
-          reply.raw.end();
-        } else if (!reply.raw.writableEnded) {
-          reply.raw.end();
-        }
-      } catch (error) {
-        safeWriteError(reply, HTTP_STATUS.INTERNAL_SERVER_ERROR, {
-          error: ERROR_MESSAGES.MCP_SESSION_DELETION_ERROR,
-        });
-      } finally {
-        if (sessionId) {
-          await mcpSessionManager.closeSession(sessionId);
-        }
-      }
-    });
+      for (const tabId of mutation.tabIds) keys.add(`tab:${tabId}`);
+    }
+    return keys;
   }
 
-  // ============================================================
-  // Server Lifecycle
-  // ============================================================
+  private async resolveCommandMutationTabs(
+    commands: ParsedCommand[],
+    signal?: AbortSignal,
+  ): Promise<{ command: string; tabIds: Set<number>; browserInstanceId?: string }> {
+    const checkAbort = () => {
+      if (signal?.aborted) throw abortedError();
+    };
+    const tabIds = new Set<number>();
+    const windowIds = new Set<number>();
+    const groupIds = new Set<number>();
+    const names = new Set<string>();
+    let explicitGroupTabs = false;
+    for (const command of commands) {
+      const name = String(command.name);
+      if (name === 'group create' || name === 'group ungroup') {
+        names.add(name);
+        explicitGroupTabs = true;
+        for (const operand of command.operands) {
+          if (/^\d+$/.test(operand)) {
+            const tabId = Number(operand);
+            if (Number.isSafeInteger(tabId) && tabId > 0) tabIds.add(tabId);
+          }
+        }
+      } else if (name === 'group close' || name === 'window close') {
+        names.add(name);
+        const operand = command.operands[0];
+        if (!operand || !/^\d+$/.test(operand)) continue;
+        const id = Number(operand);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        if (name === 'group close') groupIds.add(id);
+        else windowIds.add(id);
+      }
+    }
+    if (names.size === 0) return { command: 'tab mutation', tabIds };
 
-  /** The port the listening socket actually holds, or null when not listening. */
-  public get boundPort(): number | null {
-    const addr = this.fastify.server?.address();
-    return addr && typeof addr === 'object' ? addr.port : null;
+    const commandLabel = [...names].join('/');
+    let browserInstanceId: string | undefined;
+    if (windowIds.size > 0 || groupIds.size > 0 || (explicitGroupTabs && tabIds.size > 0)) {
+      const inventory = await this.extensionCommandData('get_windows_and_tabs', {}, signal);
+      checkAbort();
+      browserInstanceId =
+        typeof inventory.browserInstanceId === 'string' && inventory.browserInstanceId
+          ? inventory.browserInstanceId
+          : undefined;
+      if (!browserInstanceId) {
+        throw new CommandLockError(
+          409,
+          'tab_scope_unresolved',
+          `Cannot identify the current browser instance; refusing ${commandLabel}.`,
+        );
+      }
+      if (windowIds.size > 0) {
+        const windows = Array.isArray(inventory.windows) ? inventory.windows : [];
+        for (const windowId of windowIds) {
+          const window = windows.find(
+            (candidate) =>
+              candidate &&
+              typeof candidate === 'object' &&
+              (candidate as { windowId?: unknown }).windowId === windowId,
+          ) as { tabs?: Array<{ tabId?: unknown }> } | undefined;
+          if (!window || !Array.isArray(window.tabs)) {
+            throw new CommandLockError(
+              409,
+              'tab_scope_unresolved',
+              `Cannot resolve tabs for window ${windowId}; refusing ${commandLabel}.`,
+            );
+          }
+          for (const tab of window.tabs) {
+            if (typeof tab?.tabId === 'number' && Number.isSafeInteger(tab.tabId) && tab.tabId > 0)
+              tabIds.add(tab.tabId);
+          }
+        }
+      }
+    }
+    if (groupIds.size > 0) {
+      const listing = await this.extensionCommandData('chrome_tab_group_list', {}, signal);
+      checkAbort();
+      const groups = Array.isArray(listing.groups) ? listing.groups : [];
+      for (const groupId of groupIds) {
+        const group = groups.find(
+          (candidate) =>
+            candidate &&
+            typeof candidate === 'object' &&
+            ((candidate as { id?: unknown }).id === groupId ||
+              (candidate as { groupId?: unknown }).groupId === groupId),
+        ) as { tabIds?: unknown } | undefined;
+        if (!group || !Array.isArray(group.tabIds)) {
+          throw new CommandLockError(
+            409,
+            'tab_scope_unresolved',
+            `Cannot resolve tabs for group ${groupId}; refusing ${commandLabel}.`,
+          );
+        }
+        for (const tabId of group.tabIds) {
+          if (typeof tabId === 'number' && Number.isSafeInteger(tabId) && tabId > 0)
+            tabIds.add(tabId);
+        }
+      }
+    }
+    return { command: commandLabel, tabIds, browserInstanceId };
   }
 
-  public async start(port = NATIVE_SERVER_PORT, nativeHost: NativeMessagingHost): Promise<void> {
-    if (!this.nativeHost) {
-      this.nativeHost = nativeHost;
-    } else if (this.nativeHost !== nativeHost) {
-      this.nativeHost = nativeHost;
-    }
-
-    if (this.isRunning) {
-      return;
-    }
-    if (this.startPromise) {
-      // A bind (e.g. the boot-time default port) is already in flight. Wait for
-      // it instead of adopting its outcome as if it were for `port`: if it bound,
-      // we're running (callers read boundPort); if it failed, try `port` ourselves.
-      await this.startPromise.catch(() => {});
-      if (this.isRunning) return;
-    }
-
-    this.startPromise = (async () => {
-      try {
-        await initializeBridgeToken();
-
-        await this.fastify.listen({ port, host: SERVER_CONFIG.HOST });
-
-        // Set port environment variables after successful listen for Chrome MCP URL resolution
-        process.env.CHROME_MCP_PORT = String(port);
-        process.env.MCP_HTTP_PORT = String(port);
-
-        this.isRunning = true;
-
-        // Eager background warm-up of local Jev decider service if model is present and mode is local
-        if (jevModelManager.getActiveMode() === 'local' && jevModelManager.isModelDownloaded()) {
-          jevModelManager.ensureLocalServiceRunning().catch(() => {});
-        }
-      } catch (err) {
-        this.isRunning = false;
-        throw err;
-      }
-    })();
+  private async extensionCommandData(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (!this.host?.isConnected)
+      throw new CommandLockError(
+        409,
+        'tab_scope_unresolved',
+        `Chrome extension is disconnected; refusing to ${name} without resolvable tab locks.`,
+      );
     try {
-      await this.startPromise;
-    } finally {
-      this.startPromise = null;
+      const response = await this.host.sendRequestToExtensionAndWait(
+        { name, args },
+        NativeMessageType.CALL_TOOL,
+        15000,
+        signal,
+      );
+      if (signal?.aborted) throw abortedError();
+      if (response?.status !== 'success' || !response.data)
+        throw new Error(response?.error || 'extension request failed');
+      if (response.data.isError === true) throw new Error('extension tool returned an error');
+      const data = tryParseCallResult(response.data);
+      if (!data) throw new Error('extension tool returned no JSON payload');
+      return data;
+    } catch (error) {
+      if (signal?.aborted) throw abortedError();
+      throw new CommandLockError(
+        409,
+        'tab_scope_unresolved',
+        `Cannot resolve tab locks for ${name}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-  }
-
-  public async stop(): Promise<void> {
-    try {
-      await mcpSessionManager.closeAllSessions();
-      if (this.fastify.server) {
-        if (typeof (this.fastify.server as any).closeAllConnections === 'function') {
-          (this.fastify.server as any).closeAllConnections();
-        }
-        if (typeof (this.fastify.server as any).closeIdleConnections === 'function') {
-          (this.fastify.server as any).closeIdleConnections();
-        }
-      }
-      if (this.isRunning || (this.fastify.server && (this.fastify.server as any).listening)) {
-        await this.fastify.close();
-      }
-      this.isRunning = false;
-    } catch (err) {
-      this.isRunning = false;
-      throw err;
-    }
-  }
-
-  public getInstance(): FastifyInstance {
-    return this.fastify;
   }
 }
 
-const serverInstance = new Server();
-export default serverInstance;
+export default new Server();

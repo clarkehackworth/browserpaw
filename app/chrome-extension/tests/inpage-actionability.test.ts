@@ -79,9 +79,18 @@ describe('inPageWaitForActionable pre-flight & stability watchdog', () => {
       btn.textContent = 'Submit';
       attachBox(btn, 80, 40, 100, 200);
       document.body.appendChild(btn);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: (x: number, y: number) => (x === 115 && y === 225 ? [btn] : []),
+      });
 
       const idx = indexElement(btn);
-      const res = await inPageWaitForActionable(idx, 'click', 500);
+      let res;
+      try {
+        res = await inPageWaitForActionable(idx, 'click', 500);
+      } finally {
+        Reflect.deleteProperty(document, 'elementsFromPoint');
+      }
 
       expect(res.success).toBe(true);
       expect(res.actionable).toBe(true);
@@ -585,6 +594,109 @@ describe('inPageWaitForActionable pre-flight & stability watchdog', () => {
       expect(result.actionable).toBe(false);
       expect(result.notFound).toBe(false);
       expect(result.reason).toBe('out_of_view');
+    });
+
+    it('scrolls a container-clipped element into view even when within window bounds', async () => {
+      const pane = document.createElement('div');
+      pane.style.overflowY = 'auto';
+      Object.defineProperty(pane, 'clientHeight', { configurable: true, value: 100 });
+      Object.defineProperty(pane, 'scrollHeight', { configurable: true, value: 500 });
+      let scrollTop = 0;
+      Object.defineProperty(pane, 'scrollTop', {
+        configurable: true,
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v;
+        },
+      });
+      attachBox(pane, 300, 100, 50, 100);
+
+      const button = document.createElement('button');
+      button.textContent = 'Scrollable action';
+      let buttonTop = 300;
+      button.getBoundingClientRect = () =>
+        ({
+          x: 100,
+          y: buttonTop,
+          left: 100,
+          top: buttonTop,
+          right: 200,
+          bottom: buttonTop + 40,
+          width: 100,
+          height: 40,
+          toJSON: () => {},
+        }) as DOMRect;
+      pane.scrollBy = ({ top }: ScrollToOptions) => {
+        const delta = Number(top || 0);
+        scrollTop += delta;
+        buttonTop -= delta;
+      };
+      pane.append(button);
+      document.body.append(pane);
+
+      const idx = indexElement(button);
+      const result = await inPageWaitForActionable(idx, 'click', 300);
+
+      expect(result.success).toBe(true);
+      expect(result.actionable).toBe(true);
+      expect(scrollTop).toBeGreaterThan(0);
+    });
+
+    it('does not treat a position:fixed control as clipped by a non-containing overflow:hidden ancestor', async () => {
+      const wrapper = document.createElement('div');
+      wrapper.style.overflow = 'hidden';
+      attachBox(wrapper, 100, 40, 0, 0);
+
+      const button = document.createElement('button');
+      button.style.position = 'fixed';
+      button.textContent = 'Floating CTA';
+      attachBox(button, 120, 40, 300, 300);
+      wrapper.append(button);
+      document.body.append(wrapper);
+
+      const idx = indexElement(button);
+      const result = await inPageWaitForActionable(idx, 'click', 300);
+
+      expect(result.success).toBe(true);
+      expect(result.actionable).toBe(true);
+    });
+
+    it('settles via external poll hook when rAF and setTimeout are throttled, respecting minimum frame spacing', async () => {
+      const button = document.createElement('button');
+      button.textContent = 'Throttled Target';
+      attachBox(button, 100, 36, 40, 60);
+      document.body.append(button);
+
+      let now = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation((() => 999) as any);
+      vi.spyOn(globalThis, 'clearTimeout').mockImplementation((() => {}) as any);
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 888);
+        vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+      }
+
+      const idx = indexElement(button);
+      const pending = inPageWaitForActionable(idx, 'click', 500);
+      const poll = (pending as any)[Symbol.for('__mcp_inpage_poll__')] as () => any;
+      expect(typeof poll).toBe('function');
+
+      now = 105;
+      expect(poll()).toBeUndefined();
+      now = 120;
+      expect(poll()).toBeUndefined();
+      now = 130;
+      expect(poll()).toBeUndefined();
+      now = 140;
+      const polled = poll();
+      expect(polled).toMatchObject({
+        success: true,
+        actionable: true,
+        stableFrames: 2,
+        method: 'timer',
+      });
+      const resolved = await pending;
+      expect(resolved).toEqual(polled);
     });
   });
 });

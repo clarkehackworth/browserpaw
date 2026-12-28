@@ -8,8 +8,10 @@ Welcome to the **BrowserPaw** release archive. This directory contains individua
 
 | Version        | Status         | Release Notes                    | Description                                                         |
 | :------------- | :------------- | :------------------------------- | :------------------------------------------------------------------ |
+| **v5.2.0** | Release candidate (GitHub tag pending) | [v5.2.0.md](./v5.2.0.md) | Security hardening (CDP/SSRF/Fake-IP/recipe/loopback), Windows setup/lock reliability, strict CDP/DOM types, and modular `browser-tasks` + Options Center |
+| **v5.1.1** | npm release (GitHub tag pending) | [v5.1.1.md](./v5.1.1.md) | Microsoft Edge CLI/Host setup (`--browser edge`, `--extension-id`), semantic refs, fast webfetch/websearch, local self-learning, and redesigned Options Insights |
+| **v5.1.0** | Chrome Web Store + npm (GitHub tag pending) | [v5.1.0.md](./v5.1.0.md) | Chrome Web Store distribution, redesigned Settings Center, managed upgrades, and recipe workflows |
 | **Unreleased** | In Development | [unreleased.md](./unreleased.md) | Queued features, documentation governance, and quality gates        |
-| **v3.3.0**     | Local Draft    | [v3.3.0.md](./v3.3.0.md)         | Third-party download coexistence, tab signature guards & compliance |
 
 ---
 
@@ -19,6 +21,8 @@ The following versions correspond to git tags recorded in repository history:
 
 | Tag          | Date       | Release Record           | Summary                                                                                                                   |
 | :----------- | :--------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------ |
+| **`v5.0.1`** | 2026-11-22 | [v5.0.1.md](./v5.0.1.md) | On-demand CLI auto-update, 17 built-in read-only recipes, URL/CDP/MV3 hardening, DOM hot-path modularization, and AGPL license alignment |
+| **`v5.0.0`** | 2026-11-21 | [v5.0.0.md](./v5.0.0.md) | CLI-first BrowserPaw, Native loopback host, Chrome MV3 connector and unified Agent Skills/plugins                         |
 | **`v4.1.2`** | 2026-11-02 | [v4.1.2.md](./v4.1.2.md) | Interaction scope parity, delayed page recovery and expected-page restrictions                                            |
 | **`v4.1.1`** | 2026-11-02 | [v4.1.1.md](./v4.1.1.md) | Explicit interaction outcomes, form step boundaries and observation scope parity                                          |
 | **`v4.1.0`** | 2026-11-01 | [v4.1.0.md](./v4.1.0.md) | Reliable execution, task resources, persistent sessions and standardized client plugins                                   |
@@ -59,5 +63,6 @@ The following versions correspond to git tags recorded in repository history:
 
 ## 📖 Governance & Policy
 
+For release creation procedures and quality gates, consult [RELEASING.md](./RELEASING.md) and [TEMPLATE.md](./TEMPLATE.md).
 For details on release recording procedures and documentation ownership, consult [docs/DOCUMENTATION.md](../DOCUMENTATION.md).
 For engineering acceptance and delivery verification gates, consult [docs/QUALITY.md](../QUALITY.md).

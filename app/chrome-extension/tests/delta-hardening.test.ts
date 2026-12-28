@@ -57,6 +57,13 @@ describe('Delta Hardening (Anti-Explosion & Noise Gating)', () => {
     });
 
     it('preserves user input and form elements even with noisy classes', () => {
+      expect(
+        isNoiseElement({
+          tagName: 'span',
+          isInteractive: true,
+          attributes: { id: 'ad-banner-close' },
+        }),
+      ).toBe(false);
       expect(isNoiseElement({ tagName: 'input', attributes: { class: 'feed-item' } })).toBe(false);
       expect(
         isNoiseElement({ tagName: 'textarea', attributes: { id: 'recommend-feedback' } }),
@@ -106,14 +113,14 @@ describe('Delta Hardening (Anti-Explosion & Noise Gating)', () => {
     it('filters out ticking timer countdowns so DOM reports unchanged', () => {
       const baseline = [
         { index: 1, tagName: 'button', text: 'Clean Cart', isInteractive: true },
-        { index: 2, tagName: 'span', text: '00:15:23', isInteractive: false },
+        { index: 2, tagName: 'span', role: 'timer', text: '00:15:23', isInteractive: false },
       ];
       manager.setSnapshot(1, { url: 'https://jd.com/cart', elementCount: 2, elements: baseline });
 
       // Only the countdown timer ticked down by 1 second
       const next = [
         { index: 1, tagName: 'button', text: 'Clean Cart', isInteractive: true },
-        { index: 2, tagName: 'span', text: '00:15:22', isInteractive: false },
+        { index: 2, tagName: 'span', role: 'timer', text: '00:15:22', isInteractive: false },
       ];
 
       const diff = manager.diffWithPrevious(1, next);

@@ -5,143 +5,39 @@ import * as crypto from 'crypto';
 import * as net from 'net';
 import * as http from 'http';
 import * as https from 'https';
-import fetch from 'node-fetch';
 
 import * as dns from 'dns';
-import { mediaAssetStore } from './media-asset-store';
-import { getChromeMcpPort, SERVER_CONFIG } from './constant';
+import { isPrivateOrLoopbackIp, isPublicHostnameForFakeIp } from 'chrome-mcp-shared';
 import { FileLeaseStore } from './file-lease-store';
 
 /**
- * Parses IPv6 address into 8 16-bit numeric blocks, supporting compression (::)
- * and embedded IPv4 notations (::ffff:127.0.0.1 or ::ffff:7f00:1).
+ * Reject symbolic links and Windows junctions before a path is created or used.
+ * Missing paths are allowed; every other lstat failure is propagated.
  */
-function parseIpv6Blocks(ip: string): number[] | null {
-  const norm = ip.toLowerCase();
-  const doubleColon = norm.indexOf('::');
-  const leftParts =
-    doubleColon !== -1 ? norm.slice(0, doubleColon).split(':').filter(Boolean) : norm.split(':');
-  const rightParts =
-    doubleColon !== -1
-      ? norm
-          .slice(doubleColon + 2)
-          .split(':')
-          .filter(Boolean)
-      : [];
-
-  // Handle embedded IPv4 (e.g., ::ffff:127.0.0.1)
-  const lastPart =
-    rightParts.length > 0 ? rightParts[rightParts.length - 1] : leftParts[leftParts.length - 1];
-  let embeddedV4: number[] | null = null;
-  if (lastPart && lastPart.includes('.')) {
-    if (net.isIPv4(lastPart)) {
-      const v4Bytes = lastPart.split('.').map((p) => Number.parseInt(p, 10));
-      embeddedV4 = [(v4Bytes[0] << 8) | v4Bytes[1], (v4Bytes[2] << 8) | v4Bytes[3]];
-      if (rightParts.length > 0) rightParts.pop();
-      else leftParts.pop();
-    } else {
-      return null;
+function assertNotLinkOrJunction(target: string): void {
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to use a linked or junctioned temporary path: ${target}`);
     }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
+}
 
-  const leftNums = leftParts.map((p) => Number.parseInt(p, 16));
-  const rightNums = rightParts.map((p) => Number.parseInt(p, 16));
-  if (leftNums.some(isNaN) || rightNums.some(isNaN)) return null;
-  if (embeddedV4) rightNums.push(...embeddedV4);
-
-  const missing = 8 - (leftNums.length + rightNums.length);
-  if (missing < 0) return null;
-  if (doubleColon === -1 && missing !== 0) return null;
-  const middle = new Array(missing).fill(0);
-  return [...leftNums, ...middle, ...rightNums];
+function comparablePath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 /**
  * Check whether an IP string belongs to private, loopback, or link-local ranges.
  */
-export function isPrivateOrBlockedIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
-    if (parts.length !== 4 || parts.some(isNaN)) return true;
-
-    // 0.0.0.0/8 (Current network)
-    if (parts[0] === 0) return true;
-    // 10.0.0.0/8 (Private RFC 1918)
-    if (parts[0] === 10) return true;
-    // 100.64.0.0/10 (Shared Address Space / CGNAT RFC 6598)
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-    // 127.0.0.0/8 (Loopback)
-    if (parts[0] === 127) return true;
-    // 169.254.0.0/16 (Link-Local & Cloud Metadata e.g. 169.254.169.254)
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    // 172.16.0.0/12 (Private RFC 1918)
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    // 192.0.0.0/24 (IETF Protocol Assignments)
-    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true;
-    // 192.0.2.0/24 (TEST-NET-1)
-    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 2) return true;
-    // 192.168.0.0/16 (Private RFC 1918)
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    // 198.18.0.0/15 (Network Benchmark Tests)
-    if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true;
-    // 198.51.100.0/24 (TEST-NET-2)
-    if (parts[0] === 198 && parts[1] === 51 && parts[2] === 100) return true;
-    // 203.0.113.0/24 (TEST-NET-3)
-    if (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) return true;
-    // 224.0.0.0/4 (Multicast/Reserved 224-255, including broadcast)
-    if (parts[0] >= 224) return true;
-
-    return false;
-  }
-
-  if (net.isIPv6(ip)) {
-    const blocks = parseIpv6Blocks(ip);
-    if (!blocks) return true; // Malformed IPv6 representation: fail-safe block
-
-    // Unspecified :: (all 0)
-    if (blocks.every((b) => b === 0)) return true;
-
-    // Loopback ::1
-    if (blocks.every((b, i) => (i === 7 ? b === 1 : b === 0))) return true;
-
-    // IPv4-mapped IPv6 (::ffff:w.x.y.z or ::ffff:hex:hex)
-    if (
-      blocks[0] === 0 &&
-      blocks[1] === 0 &&
-      blocks[2] === 0 &&
-      blocks[3] === 0 &&
-      blocks[4] === 0 &&
-      blocks[5] === 0xffff
-    ) {
-      const v4 = `${(blocks[6] >> 8) & 0xff}.${blocks[6] & 0xff}.${(blocks[7] >> 8) & 0xff}.${blocks[7] & 0xff}`;
-      return isPrivateOrBlockedIp(v4);
-    }
-
-    // 6to4 encapsulation (2002::/16) - embeds IPv4 in blocks 1 and 2
-    if (blocks[0] === 0x2002) {
-      const v4 = `${(blocks[1] >> 8) & 0xff}.${blocks[1] & 0xff}.${(blocks[2] >> 8) & 0xff}.${blocks[2] & 0xff}`;
-      if (isPrivateOrBlockedIp(v4)) return true;
-    }
-
-    // Unique local address fc00::/7 (0xfc00 - 0xfdff)
-    if ((blocks[0] & 0xfe00) === 0xfc00) return true;
-
-    // Link-local unicast fe80::/10 (0xfe80 - 0xfebf)
-    if ((blocks[0] & 0xffc0) === 0xfe80) return true;
-
-    // Discard-only 100::/64 (RFC 6666)
-    if (blocks[0] === 0x0100 && blocks[1] === 0 && blocks[2] === 0 && blocks[3] === 0) return true;
-
-    // Documentation 2001:db8::/32 (RFC 3849)
-    if (blocks[0] === 0x2001 && blocks[1] === 0x0db8) return true;
-
-    // Multicast ff00::/8
-    if ((blocks[0] & 0xff00) === 0xff00) return true;
-
-    return false;
-  }
-
-  return false;
+export function isPrivateOrBlockedIp(
+  ip: string,
+  options?: { allowBenchmarkRange?: boolean },
+): boolean {
+  return isPrivateOrLoopbackIp(ip, options);
 }
 
 /**
@@ -169,8 +65,10 @@ export function assertSafeUrl(fileUrl: string): URL {
     cleanHost === 'localhost' ||
     cleanHost.endsWith('.localhost') ||
     cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.localdomain') ||
     cleanHost.endsWith('.internal') ||
-    cleanHost.endsWith('.localdomain')
+    cleanHost.endsWith('.lan') ||
+    cleanHost.endsWith('.home.arpa')
   ) {
     throw new Error(`SSRF Protection: Access to local domain '${hostname}' is forbidden.`);
   }
@@ -196,8 +94,11 @@ export async function assertSafeUrlAsync(fileUrl: string): Promise<URL> {
   if (!net.isIP(cleanHost)) {
     try {
       const addresses = await dns.promises.lookup(cleanHost, { all: true });
+      const allowBenchmarkRange = isPublicHostnameForFakeIp(cleanHost, {
+        strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+      });
       for (const record of addresses) {
-        if (isPrivateOrBlockedIp(record.address)) {
+        if (isPrivateOrBlockedIp(record.address, { allowBenchmarkRange })) {
           throw new Error(
             `SSRF Protection: Hostname '${cleanHost}' resolves to private/internal IP address '${record.address}'.`,
           );
@@ -219,36 +120,87 @@ export async function assertSafeUrlAsync(fileUrl: string): Promise<URL> {
  */
 export const MAX_DOWNLOAD_SIZE = 50 * 1024 * 1024;
 
-const SENSITIVE_PATH_PATTERN =
-  /([/\\])(\.ssh|\.aws|\.gnupg|\.config|\.chrome-mcp|\.browserpaw|\.env)(?:[/\\]|$|\.)/i;
+const SENSITIVE_PATH_ERROR = 'Access to sensitive directories is prohibited';
+const SYMLINK_PATH_ERROR = 'Access to symlinked paths is prohibited';
+const SENSITIVE_PATH_PATTERN = new RegExp(
+  [
+    String.raw`[/\\](?:\.ssh|\.aws|\.gnupg|\.config|\.chrome-mcp|\.browserpaw|\.kube|\.docker|\.env|\.npmrc|\.netrc|\.pypirc|\.git-credentials)(?:[/\\]|$|\.)`,
+    String.raw`[/\\]\.config[/\\]gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]appdata[/\\]roaming[/\\]gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]\.gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]library[/\\]keychains[/\\]`,
+    String.raw`[/\\]library[/\\]application support[/\\]firefox[/\\]profiles[/\\]`,
+    String.raw`[/\\]appdata[/\\]roaming[/\\]mozilla[/\\]firefox[/\\]profiles[/\\]`,
+    String.raw`^\/etc\/shadow(?:\/|$)`,
+    String.raw`^\/proc\/[^/]+\/environ(?:\/|$)`,
+    String.raw`[/\\]snap[/\\]chromium[/\\]common[/\\]chromium[/\\]`,
+    String.raw`[/\\]\.var[/\\]app[/\\][^/\\]+[/\\]config[/\\]`,
+  ].join('|'),
+  'i',
+);
+const BROWSER_PROFILE_ROOT =
+  /\/(?:appdata\/local\/(?:google\/chrome(?: beta| dev| sxs)?|chromium|microsoft\/edge(?: beta| dev| sxs)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi)\/user data|library\/application support\/(?:google\/chrome(?: beta| dev| canary)?|chromium|microsoft edge(?: beta| dev| canary)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi))\//i;
+const BROWSER_CREDENTIAL_FILE =
+  /\/(?:local state|login data(?: for account)?|cookies|web data)(?:-(?:journal|wal|shm))?$/i;
+
+function sensitivePathVariants(candidatePath: string): string[] {
+  const normalized = path.posix.normalize(candidatePath.replace(/\\/g, '/'));
+  const variants = [normalized];
+  const withoutDrive = normalized.replace(/^[a-z]:\//i, '/');
+  if (withoutDrive !== normalized) variants.push(withoutDrive);
+  return variants;
+}
 
 export function isSensitivePath(candidatePath: string): boolean {
   if (!candidatePath) return false;
-  const normalized = path.normalize(candidatePath);
-  if (SENSITIVE_PATH_PATTERN.test(normalized)) {
-    return true;
+  return sensitivePathVariants(candidatePath).some(
+    (normalized) =>
+      SENSITIVE_PATH_PATTERN.test(normalized) ||
+      (BROWSER_PROFILE_ROOT.test(normalized) && BROWSER_CREDENTIAL_FILE.test(normalized)),
+  );
+}
+
+function lstatIfExists(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
   }
-  const base = path.basename(normalized).toLowerCase();
-  if (base === 'bridge-token' || base === 'jev-remote.json') {
-    return true;
-  }
-  return false;
 }
 
 export function assertNotSensitivePath(candidatePath: string): void {
   const resolved = path.resolve(candidatePath);
   if (isSensitivePath(resolved)) {
-    throw new Error('Access to sensitive directories is prohibited');
+    throw new Error(SENSITIVE_PATH_ERROR);
   }
 
-  let canonical: string | null = null;
-  try {
-    canonical = fs.realpathSync(resolved);
-  } catch {
-    // Best-effort resolution: missing or unreadable paths fall through to the caller's own checks
+  let existing = resolved;
+  let existingStats = lstatIfExists(existing);
+  if (existingStats?.isSymbolicLink()) {
+    throw new Error(SYMLINK_PATH_ERROR);
   }
-  if (canonical && isSensitivePath(canonical)) {
-    throw new Error('Access to sensitive directories is prohibited');
+
+  const nonExistentTail: string[] = [];
+  while (!existingStats) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    nonExistentTail.unshift(path.basename(existing));
+    existing = parent;
+    existingStats = lstatIfExists(existing);
+  }
+
+  let canonicalBase = existing;
+  try {
+    canonicalBase = fs.realpathSync(existing);
+  } catch {
+    // Best-effort resolution: unreadable paths fall through to the caller's own checks.
+  }
+  const canonicalResolved =
+    nonExistentTail.length > 0 ? path.join(canonicalBase, ...nonExistentTail) : canonicalBase;
+  if (isSensitivePath(canonicalResolved)) {
+    throw new Error(SENSITIVE_PATH_ERROR);
   }
 }
 
@@ -277,8 +229,10 @@ export function safeLookup(
     cleanHost === 'localhost' ||
     cleanHost.endsWith('.localhost') ||
     cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.localdomain') ||
     cleanHost.endsWith('.internal') ||
-    cleanHost.endsWith('.localdomain')
+    cleanHost.endsWith('.lan') ||
+    cleanHost.endsWith('.home.arpa')
   ) {
     cb(
       new Error(`SSRF Protection: Access to local domain '${hostname}' is forbidden.`),
@@ -310,9 +264,12 @@ export function safeLookup(
       cb(notFoundErr, '' as any, 4);
       return;
     }
+    const allowBenchmarkRange = isPublicHostnameForFakeIp(cleanHost, {
+      strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+    });
     for (const record of records) {
       const addr = typeof record === 'string' ? record : record?.address;
-      if (!addr || isPrivateOrBlockedIp(addr)) {
+      if (!addr || isPrivateOrBlockedIp(addr, { allowBenchmarkRange })) {
         cb(
           new Error(
             `SSRF Protection: Hostname '${hostname}' resolves to private/internal IP address '${addr || 'unknown'}'.`,
@@ -341,9 +298,60 @@ export function getSafeAgent(parsedUrl: URL): http.Agent | https.Agent {
   return parsedUrl.protocol === 'https:' ? safeHttpsAgent : safeHttpAgent;
 }
 
+interface NativeDownloadResponse {
+  status: number;
+  statusText: string;
+  ok: boolean;
+  headers: { get(name: string): string | null };
+  body: http.IncomingMessage;
+}
+
+/**
+ * Minimal GET client built on Node's native http/https stack. node-fetch@2
+ * pulled whatwg-url/tr46 into the bundled host and emitted a DEP0040 punycode
+ * warning on every invocation; the native client keeps the same SSRF-safe
+ * agent/lookup and manual redirect handling without that dependency.
+ */
+function requestDownload(url: string, signal: AbortSignal): Promise<NativeDownloadResponse> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const request = client.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: getSafeAgent(parsed),
+        signal,
+        headers: {
+          'user-agent': 'BrowserPaw',
+          accept: '*/*',
+        },
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        resolve({
+          status,
+          statusText: response.statusMessage || `HTTP ${status}`,
+          ok: status >= 200 && status < 300,
+          headers: {
+            get(name: string) {
+              const value = response.headers[name.toLowerCase()];
+              return Array.isArray(value) ? value.join(', ') : (value ?? null);
+            },
+          },
+          body: response,
+        });
+      },
+    );
+    request.on('error', reject);
+    request.end();
+  });
+}
+
 export interface FileHandlerOptions {
   tempDir?: string;
   now?: () => number;
+  downloadTimeoutMs?: number;
 }
 
 /**
@@ -353,13 +361,21 @@ export class FileHandler {
   private tempDir: string;
   private leaseStore: FileLeaseStore;
   private now: () => number;
+  private downloadTimeoutMs: number;
 
   constructor(options: FileHandlerOptions = {}) {
     // Create a temp directory for file operations
     this.tempDir = path.resolve(options.tempDir || path.join(os.tmpdir(), 'chrome-mcp-uploads'));
     this.now = options.now || Date.now;
+    this.downloadTimeoutMs =
+      Number.isFinite(options.downloadTimeoutMs) && Number(options.downloadTimeoutMs) > 0
+        ? Number(options.downloadTimeoutMs)
+        : 30000;
+    assertNotLinkOrJunction(this.tempDir);
     if (!fs.existsSync(this.tempDir)) {
-      fs.mkdirSync(this.tempDir, { recursive: true });
+      fs.mkdirSync(this.tempDir, { recursive: true, mode: 0o700 });
+    } else if (process.platform !== 'win32') {
+      fs.chmodSync(this.tempDir, 0o700);
     }
     this.leaseStore = new FileLeaseStore({
       rootDir: this.tempDir,
@@ -397,8 +413,11 @@ export class FileHandler {
     const resolvedTempDir = path.resolve(this.tempDir);
     // Isolate each request inside its own unique subdirectory using randomUUID
     // to preserve the original filename/extension on disk without collision across concurrent requests.
+    assertNotLinkOrJunction(resolvedTempDir);
     const requestDir = path.join(resolvedTempDir, crypto.randomUUID());
-    fs.mkdirSync(requestDir, { recursive: true });
+    assertNotLinkOrJunction(requestDir);
+    fs.mkdirSync(requestDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(requestDir, 0o700);
 
     const resolvedPath = path.resolve(requestDir, rawName);
 
@@ -425,8 +444,6 @@ export class FileHandler {
       base64Data,
       fileName,
       filePath,
-      traceFilePath,
-      insightName,
       assetId,
       leaseId,
       delivery,
@@ -459,11 +476,6 @@ export class FileHandler {
           return await this.readBase64File(filePath);
         }
 
-        case 'readMediaFile': {
-          if (!filePath) return { success: false, error: 'filePath is required' };
-          return await this.readMediaFile(filePath);
-        }
-
         case 'cleanupFile':
           return await this.cleanupFile(filePath);
 
@@ -491,33 +503,6 @@ export class FileHandler {
             leases,
             leaseIds,
           });
-
-        case 'analyzeTrace': {
-          const targetPath = traceFilePath || filePath;
-          if (!targetPath) {
-            return { success: false, error: 'traceFilePath is required' };
-          }
-          const resolvedPath = path.resolve(targetPath);
-          const resolvedTempDir = path.resolve(this.tempDir);
-          const normalizedPath =
-            process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
-          const normalizedTempDir =
-            process.platform === 'win32' ? resolvedTempDir.toLowerCase() : resolvedTempDir;
-          if (!normalizedPath.startsWith(normalizedTempDir + path.sep)) {
-            return {
-              success: false,
-              error: 'Access denied: traceFilePath must be strictly within the temp directory',
-            };
-          }
-          try {
-            // With tsconfig moduleResolution=NodeNext, relative ESM imports need explicit .js extension
-            const { analyzeTraceFile } = await import('./trace-analyzer.js');
-            const res = await analyzeTraceFile(resolvedPath, insightName);
-            return { success: true, ...res };
-          } catch (e: any) {
-            return { success: false, error: e?.message || String(e) };
-          }
-        }
 
         default:
           return {
@@ -572,19 +557,42 @@ export class FileHandler {
    * Download a file from URL and save to temp directory
    */
   private async downloadFile(fileUrl: string, fileName?: string): Promise<any> {
+    const DOWNLOAD_TIMEOUT_MS = this.downloadTimeoutMs;
+    const controller = new AbortController();
+    let response: any;
+    let fileStream: ReturnType<typeof fs.createWriteStream> | undefined;
+    let filePath: string | undefined;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      response?.body?.destroy?.();
+      fileStream?.destroy();
+      controller.abort();
+    }, DOWNLOAD_TIMEOUT_MS);
+    const assertSafeDownloadUrl = (url: string) =>
+      new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(controller.signal.reason);
+        if (controller.signal.aborted) {
+          onAbort();
+          return;
+        }
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        void assertSafeUrlAsync(url)
+          .then(() => resolve(), reject)
+          .finally(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+          });
+      });
+
     try {
       let currentUrl = fileUrl;
       const MAX_REDIRECTS = 5;
       let redirectCount = 0;
-      let response: any;
 
       while (true) {
-        await assertSafeUrlAsync(currentUrl);
-        const parsed = new URL(currentUrl);
-        response = await fetch(currentUrl, {
-          redirect: 'manual',
-          agent: getSafeAgent(parsed),
-        });
+        await assertSafeDownloadUrl(currentUrl);
+        response = await requestDownload(currentUrl, controller.signal);
+        controller.signal.throwIfAborted();
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           try {
             response.body?.destroy?.();
@@ -619,76 +627,91 @@ export class FileHandler {
       }
 
       const candidateName = fileName || this.generateFileName(currentUrl);
-      const { filePath, fileName: finalFileName } = this.getSafeTempFilePath(
-        candidateName,
-        'download',
-      );
+      const destination = this.getSafeTempFilePath(candidateName, 'download');
+      const finalFilePath = destination.filePath;
+      filePath = finalFilePath;
+      const finalFileName = destination.fileName;
+      if (!response.body) throw new Error('Download response has no body');
 
       // Stream response to disk with running size counter to avoid OOM and event loop blocking
-      const fileStream = fs.createWriteStream(filePath);
+      const stream = fs.createWriteStream(finalFilePath, { mode: 0o600 });
+      fileStream = stream;
       let downloadedBytes = 0;
 
-      try {
-        await new Promise<void>((resolve, reject) => {
-          let aborted = false;
+      await new Promise<void>((resolve, reject) => {
+        let completed = false;
+        const cleanup = () => {
+          if (completed) return false;
+          completed = true;
+          controller.signal.removeEventListener('abort', onAbort);
+          return true;
+        };
+        const fail = (error: unknown) => {
+          if (!cleanup()) return;
+          response.body.destroy();
+          stream.destroy();
+          controller.abort();
+          reject(error);
+        };
+        const onAbort = () => fail(new Error(`Download timed out after ${DOWNLOAD_TIMEOUT_MS}ms`));
 
-          response.body.on('data', (chunk: Buffer) => {
-            downloadedBytes += chunk.length;
-            if (downloadedBytes > MAX_DOWNLOAD_SIZE) {
-              aborted = true;
-              response.body.destroy();
-              fileStream.destroy();
-              reject(
-                new Error(
-                  `Download exceeded maximum allowed size of ${MAX_DOWNLOAD_SIZE} bytes (50MB)`,
-                ),
-              );
-            }
-          });
-
-          response.body.on('error', (err: Error) => {
-            if (!aborted) {
-              fileStream.destroy();
-              reject(err);
-            }
-          });
-
-          fileStream.on('error', (err: Error) => {
-            if (!aborted) {
-              response.body.destroy();
-              reject(err);
-            }
-          });
-
-          fileStream.on('finish', () => {
-            if (!aborted) {
-              resolve();
-            }
-          });
-
-          response.body.pipe(fileStream);
-        });
-      } catch (streamErr) {
-        try {
-          if (fs.existsSync(filePath)) {
-            await fs.promises.unlink(filePath);
+        response.body.on('data', (chunk: Buffer) => {
+          downloadedBytes += chunk.length;
+          if (downloadedBytes > MAX_DOWNLOAD_SIZE) {
+            fail(
+              new Error(
+                `Download exceeded maximum allowed size of ${MAX_DOWNLOAD_SIZE} bytes (50MB)`,
+              ),
+            );
           }
-        } catch {
-          // ignore cleanup errors
-        }
-        throw streamErr;
-      }
+        });
+
+        response.body.on('error', (err: Error) => {
+          fail(err);
+        });
+
+        stream.on('error', (err: Error) => {
+          fail(err);
+        });
+
+        stream.on('finish', () => {
+          if (cleanup()) resolve();
+        });
+
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        if (controller.signal.aborted) onAbort();
+        response.body.pipe(stream);
+      });
 
       return {
         success: true,
-        filePath: filePath,
+        filePath: finalFilePath,
         fileName: finalFileName,
         size: downloadedBytes,
       };
     } catch (error) {
+      controller.abort();
+      response?.body?.destroy?.();
+      fileStream?.destroy();
+      if (fileStream) {
+        await new Promise<void>((resolve) => {
+          if (fileStream!.closed) return resolve();
+          fileStream!.once('close', () => resolve());
+        });
+      }
+      if (filePath) {
+        try {
+          if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
+          const parent = path.dirname(filePath);
+          if (parent !== path.resolve(this.tempDir))
+            await fs.promises.rmdir(parent).catch(() => {});
+        } catch {}
+      }
       throw new Error(
-        `Failed to download file from URL: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to download file from URL: ${timedOut ? `Download timed out after ${DOWNLOAD_TIMEOUT_MS}ms` : error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -720,7 +743,7 @@ export class FileHandler {
       );
 
       // Save to file asynchronously to prevent blocking the event loop
-      await fs.promises.writeFile(filePath, buffer);
+      await fs.promises.writeFile(filePath, buffer, { mode: 0o600 });
 
       return {
         success: true,
@@ -740,6 +763,7 @@ export class FileHandler {
    */
   private async verifyFile(filePath: string): Promise<any> {
     try {
+      assertNotSensitivePath(filePath);
       // Check if file exists
       if (!fs.existsSync(filePath)) {
         throw new Error(`File does not exist: ${filePath}`);
@@ -764,80 +788,6 @@ export class FileHandler {
       };
     } catch (error) {
       throw new Error(`Failed to verify file: ${error}`);
-    }
-  }
-
-  /**
-   * Read media file from local disk (images, videos, documents)
-   * Supports files up to MAX_DOWNLOAD_SIZE (50MB).
-   */
-  async readMediaFile(filePath: string): Promise<any> {
-    try {
-      assertNotSensitivePath(filePath);
-      const resolvedPath = path.resolve(filePath);
-      if (!fs.existsSync(resolvedPath)) {
-        throw new Error(`Media file does not exist: ${filePath}`);
-      }
-      const stats = fs.statSync(resolvedPath);
-      if (!stats.isFile()) {
-        throw new Error(`Path is not a file: ${filePath}`);
-      }
-      if (stats.size > MAX_DOWNLOAD_SIZE) {
-        throw new Error(`File size (${stats.size} bytes) exceeds limit of 50MB`);
-      }
-      const ext = path.extname(resolvedPath).toLowerCase();
-      const MEDIA_MIMES: Record<string, string> = {
-        '.png': 'image/png',
-        '.jpg': 'image/jpeg',
-        '.jpeg': 'image/jpeg',
-        '.gif': 'image/gif',
-        '.webp': 'image/webp',
-        '.svg': 'image/svg+xml',
-        '.mp4': 'video/mp4',
-        '.webm': 'video/webm',
-        '.pdf': 'application/pdf',
-      };
-      const mimeType = MEDIA_MIMES[ext];
-      if (!mimeType) {
-        throw new Error(
-          `Unsupported media file extension: ${ext}. Only image, video, and PDF files are allowed.`,
-        );
-      }
-
-      if (stats.size > 650 * 1024) {
-        const assetId = crypto.randomUUID();
-        mediaAssetStore.set(assetId, {
-          filePath: resolvedPath,
-          mimeType,
-          fileName: path.basename(resolvedPath),
-        });
-        const port = getChromeMcpPort();
-        return {
-          success: true,
-          filePath: resolvedPath,
-          fileName: path.basename(resolvedPath),
-          size: stats.size,
-          mimeType,
-          mediaUrl: `http://${SERVER_CONFIG.HOST}:${port}/media-asset/${assetId}`,
-        };
-      }
-
-      const buf = await fs.promises.readFile(resolvedPath);
-      const base64 = buf.toString('base64');
-
-      return {
-        success: true,
-        filePath: resolvedPath,
-        fileName: path.basename(resolvedPath),
-        size: stats.size,
-        mimeType,
-        base64Data: base64,
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `Failed to read media file: ${error instanceof Error ? error.message : String(error)}`,
-      };
     }
   }
 
@@ -985,14 +935,20 @@ export class FileHandler {
       const now = this.now();
       const oneHour = 60 * 60 * 1000;
       const activeDirectories = new Set(
-        this.leaseStore.list().map((lease) => path.dirname(path.resolve(lease.filePath))),
+        this.leaseStore
+          .list()
+          .map((lease) => comparablePath(path.dirname(path.resolve(lease.filePath)))),
       );
 
+      assertNotLinkOrJunction(this.tempDir);
       const entries = fs.readdirSync(this.tempDir);
       for (const entry of entries) {
         const entryPath = path.join(this.tempDir, entry);
         try {
-          if (this.leaseStore.isMetadataPath(entryPath) || activeDirectories.has(entryPath)) {
+          if (
+            this.leaseStore.isMetadataPath(entryPath) ||
+            activeDirectories.has(comparablePath(entryPath))
+          ) {
             continue;
           }
           const lstats = fs.lstatSync(entryPath);

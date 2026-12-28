@@ -7,6 +7,7 @@ import os from 'node:os';
 import {
   stripCodeBlocks,
   extractLocalLinks,
+  collectMarkdownAnchors,
   resolveLocalLink,
   checkPackageVersions,
   checkTagReleaseRecords,
@@ -56,6 +57,55 @@ test('stripCodeBlocks removes fenced code and inline code', () => {
   assert.ok(!stripped.includes('./also-fake.md'));
 });
 
+test('stripCodeBlocks removes tilde fences, longer fences, and nested examples', () => {
+  const md = [
+    '# Test',
+    '~~~markdown',
+    '[ignored tilde](./tilde-fake.md)',
+    '~~~',
+    '````markdown',
+    '[ignored long](./long-fake.md)',
+    '```',
+    '````',
+    '[active](./real.md)',
+  ].join('\n');
+
+  const stripped = stripCodeBlocks(md);
+  assert.ok(stripped.includes('[active](./real.md)'));
+  assert.ok(!stripped.includes('tilde-fake.md'));
+  assert.ok(!stripped.includes('long-fake.md'));
+});
+
+test('extractLocalLinks resolves reference-style links and reports undefined references', () => {
+  const content = ['See [quality][q] and [missing][nope].', '', '[q]: docs/QUALITY.md'].join('\n');
+  const links = extractLocalLinks(content);
+  assert.ok(links.some((item) => item.pathPart === 'docs/QUALITY.md'));
+  assert.ok(
+    links.some((item) => item.undefinedReference === 'nope' && item.raw.includes('[missing]')),
+  );
+});
+
+test('collectMarkdownAnchors normalizes headings and explicit HTML anchors', () => {
+  const anchors = collectMarkdownAnchors(
+    [
+      '```md',
+      '## Ignored heading',
+      '```',
+      '## Extension Build, Deploy, and Reload Rules',
+      '### `browserpaw` CLI & Flags',
+      '## Repeat',
+      '## Repeat',
+      '<a name="explicit-anchor"></a>',
+    ].join('\n'),
+  );
+  assert.ok(anchors.has('extension-build-deploy-and-reload-rules'));
+  assert.ok(anchors.has('browserpaw-cli--flags'));
+  assert.ok(anchors.has('repeat'));
+  assert.ok(anchors.has('repeat-1'));
+  assert.ok(anchors.has('explicit-anchor'));
+  assert.ok(!anchors.has('ignored-heading'));
+});
+
 test('extractLocalLinks extracts markdown and html links while ignoring external', () => {
   const content = [
     'Check [docs](docs/README.md) and <a href="docs/QUALITY.md">Quality</a>.',
@@ -65,9 +115,11 @@ test('extractLocalLinks extracts markdown and html links while ignoring external
   ].join('\n');
 
   const links = extractLocalLinks(content);
-  assert.equal(links.length, 2);
+  assert.equal(links.length, 3);
   assert.equal(links[0].pathPart, 'docs/README.md');
-  assert.equal(links[1].pathPart, 'docs/QUALITY.md');
+  assert.equal(links[1].pathPart, '');
+  assert.equal(links[1].hashPart, '#heading');
+  assert.equal(links[2].pathPart, 'docs/QUALITY.md');
 });
 
 test('resolveLocalLink detects existing files, handles hashes, and rejects missing', () => {
@@ -109,15 +161,154 @@ test('checkTextIntegrity rejects illegal control characters, literal newlines, a
 test('checkPackageVersions verifies consistency across monorepo packages', () => {
   const repoRoot = process.cwd();
   const res = checkPackageVersions(repoRoot);
-  assert.equal(res.matched, true);
-  assert.equal(res.canonicalVersion, '4.1.2');
-  assert.equal(res.versions.root, '4.1.2');
-  assert.equal(res.versions['native-server'], '4.1.2');
-  assert.equal(res.versions.shared, '4.1.2');
-  assert.equal(res.versions['chrome-extension'], '4.1.2');
-  assert.equal(res.versions['portable-plugin'], '4.1.2');
-  assert.equal(res.versions['hermes-plugin'], '4.1.2');
-  assert.equal(res.versions['claude-plugin'], '4.1.2');
+  assert.equal(res.matched, true, res.errors.join('\n'));
+  const expected = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version;
+  assert.equal(res.canonicalVersion, expected);
+  assert.equal(Object.keys(res.versions).length, 8);
+  for (const [name, version] of Object.entries(res.versions)) {
+    assert.equal(version, expected, name);
+  }
+});
+
+function writeVersionFixture(root, version) {
+  const files = {
+    'package.json': JSON.stringify({ version }),
+    'app/native-server/package.json': JSON.stringify({ version }),
+    'packages/shared/package.json': JSON.stringify({ version }),
+    'app/chrome-extension/package.json': JSON.stringify({ version }),
+    'plugins/browserpaw/plugin.json': JSON.stringify({ version }),
+    'plugins/browserpaw-claude/.claude-plugin/plugin.json': JSON.stringify({ version }),
+    'plugins/browserpaw-dsh/package.json': JSON.stringify({
+      version,
+      dependencies: { browserpaw: `^${version}` },
+    }),
+    'plugins/browserpaw-hermes/plugin.yaml': `version: '${version}'\n`,
+    'packages/shared/src/version.ts': [
+      `export const CURRENT_VERSION = '${version}';`,
+      `export const LATEST_EXTENSION_VERSION = '${version}';`,
+      "export const MIN_COMPATIBLE_EXTENSION_VERSION = '5.0.0';",
+    ].join('\n'),
+    'skills/browserpaw/assets/marketplace/catalog.json': JSON.stringify({
+      version: 1,
+      appVersion: version,
+      plugins: [{ id: 'demo', version }],
+    }),
+    'plugins/browserpaw-claude/README.md': `# Claude\n\nBrowserPaw plugin **v${version}**.`,
+    'plugins/browserpaw-dsh/README.md': [
+      '# DeepSeek Harness',
+      '',
+      `Bundle for **BrowserPaw v${version}**.`,
+      '',
+      `\`dependencies.browserpaw\` declares \`^${version}\`.`,
+    ].join('\n'),
+    'plugins/browserpaw-hermes/README.md': [
+      '# Hermes',
+      '',
+      `Plugin for BrowserPaw v${version}.`,
+      '',
+      `Install \`browserpaw@${version}\`.`,
+    ].join('\n'),
+  };
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, 'utf8');
+  }
+}
+
+test('checkPackageVersions enforces single-digit major and ecosystem version parity', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-doc-version-policy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  writeVersionFixture(root, '5.3.0');
+  let res = checkPackageVersions(root);
+  assert.equal(res.matched, true, res.errors.join('\n'));
+
+  writeVersionFixture(root, '10.0.0');
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('double-digit major')));
+
+  writeVersionFixture(root, '5.3.0');
+  fs.writeFileSync(
+    path.join(root, 'plugins/browserpaw-dsh/package.json'),
+    JSON.stringify({ version: '5.3.0', dependencies: { browserpaw: '^5.2.0' } }),
+  );
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('dependencies.browserpaw')));
+
+  writeVersionFixture(root, '5.3.0');
+  fs.writeFileSync(
+    path.join(root, 'skills/browserpaw/assets/marketplace/catalog.json'),
+    JSON.stringify({
+      version: 1,
+      appVersion: '5.2.0',
+      plugins: [{ id: 'demo', version: '5.2.0' }],
+    }),
+  );
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('appVersion')));
+  assert.ok(res.errors.some((error) => error.includes('plugin demo version')));
+});
+
+test('checkPackageVersions rejects runtime constant and plugin README drift', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-doc-versions-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const version = '5.1.0';
+  const stale = '4.9.0';
+  const files = {
+    'package.json': JSON.stringify({ version }),
+    'packages/shared/src/version.ts': [
+      `export const CURRENT_VERSION = '${stale}';`,
+      `export const LATEST_EXTENSION_VERSION = "${stale}";`,
+      `export const MIN_COMPATIBLE_EXTENSION_VERSION = '${version}';`,
+    ].join('\r\n'),
+    'plugins/browserpaw-claude/README.md': `# Claude\n\nBrowserPaw plugin **v${stale}**.`,
+    'plugins/browserpaw-dsh/README.md': [
+      '# DeepSeek Harness',
+      '',
+      `Bundle for **BrowserPaw v${version}**.`,
+      '',
+      `\`dependencies.browserpaw\` declares \`^${stale}\`.`,
+    ].join('\n'),
+    'plugins/browserpaw-hermes/README.md': [
+      '# Hermes',
+      '',
+      `Plugin for BrowserPaw v${version}.`,
+      '',
+      `Install \`browserpaw@${stale}\`.`,
+    ].join('\n'),
+    'plugins/browserpaw-dsh/package.json': JSON.stringify({
+      version,
+      dependencies: { browserpaw: `^${version}` },
+    }),
+    'skills/browserpaw/assets/marketplace/catalog.json': JSON.stringify({
+      version: 1,
+      appVersion: version,
+      plugins: [{ id: 'demo', version }],
+    }),
+  };
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, 'utf8');
+  }
+
+  const res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.deepEqual(
+    res.errors.filter((err) => !err.startsWith('Manifest missing: ')),
+    [
+      `Version mismatch in packages/shared/src/version.ts: CURRENT_VERSION is ${stale}, expected ${version}`,
+      `Version mismatch in packages/shared/src/version.ts: LATEST_EXTENSION_VERSION is ${stale}, expected ${version}`,
+      `Version mismatch in packages/shared/src/version.ts: MIN_COMPATIBLE_EXTENSION_VERSION is ${version}, expected 5.0.0`,
+      `Version mismatch in plugins/browserpaw-claude/README.md: advertised version ${stale}, expected ${version}`,
+      `Stale install example in plugins/browserpaw-dsh/README.md: \`dependencies.browserpaw\` declares \`^${stale}\`; expected version ${version}`,
+      `Stale install example in plugins/browserpaw-hermes/README.md: browserpaw@${stale}; expected version ${version}`,
+    ],
+  );
 });
 
 test('checkTagReleaseRecords asserts all local git tags have release notes', () => {

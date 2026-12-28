@@ -363,17 +363,28 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
 
   // Listener for messages from the extension
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
+    if (!request || typeof request !== 'object') return false;
     if (request.action === 'simulateKeyboard') {
       let targetEl = null;
       if (request.selector) {
-        targetEl = document.querySelector(request.selector);
+        try {
+          targetEl = document.querySelector(request.selector);
+        } catch (error) {
+          sendResponse({
+            success: false,
+            error: `Invalid selector "${request.selector}": ${error?.message || String(error)}`,
+            results: [],
+          });
+          return false;
+        }
         if (!targetEl) {
           sendResponse({
             success: false,
             error: `Element with selector "${request.selector}" not found`,
             results: [],
           });
-          return true; // Keep channel open for async response
+          return false; // Synchronous response
         }
       }
 
@@ -391,7 +402,7 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
       return true; // Indicates async response is expected
     } else if (
       request.action === 'chrome_keyboard_ping' ||
-      String(request.action || '').startsWith('mcp_ping_')
+      request.action === 'mcp_ping_keyboard_helper'
     ) {
       sendResponse({ status: 'pong', initialized: true }); // Respond that it's initialized
       return false; // Synchronous response

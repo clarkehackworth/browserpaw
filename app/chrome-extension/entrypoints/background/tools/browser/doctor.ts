@@ -2,6 +2,7 @@ import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { STORAGE_KEYS, NATIVE_HOST } from '@/common/constants';
+import { readAgentControl } from '@/common/agent-policy';
 
 interface DoctorParams {
   verbose?: boolean;
@@ -16,12 +17,14 @@ class DoctorTool extends BaseBrowserToolExecutor {
 
   async execute(args: DoctorParams): Promise<ToolResult> {
     try {
-      const windowMode =
-        (await chrome.storage.local.get('agentWindowMode'))?.agentWindowMode || 'tab';
-      const cursorMode =
-        (await chrome.storage.local.get('agentCursorMode'))?.agentCursorMode || 'always';
+      const [preferences, control] = await Promise.all([
+        chrome.storage.local.get(['agentWindowMode', 'agentCursorMode']).catch(() => undefined),
+        readAgentControl().catch(() => undefined),
+      ]);
+      const windowMode = preferences?.agentWindowMode || 'tab';
+      const cursorMode = preferences?.agentCursorMode || 'always';
       const controlEnabled =
-        (await chrome.storage.session.get('agentControlEnabled'))?.agentControlEnabled !== false;
+        control !== undefined && !control.persistentPaused && !control.sessionPaused;
 
       // Check Native Server port connectivity
       let serverPort: number = NATIVE_HOST.DEFAULT_PORT;
@@ -54,54 +57,6 @@ class DoctorTool extends BaseBrowserToolExecutor {
         serverStatus = 'offline';
       }
 
-      let jev: Record<string, unknown> = { confirmed: false };
-      if (args?.verbose && serverStatus === 'connected') {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 1200);
-        try {
-          const response = await fetch(`http://127.0.0.1:${serverPort}/jev/mode-state`, {
-            signal: controller.signal,
-          });
-          const state = response.ok ? await response.json() : undefined;
-          if (
-            state &&
-            ['off', 'local', 'remote'].includes(state.activeMode) &&
-            Number.isInteger(state.revision) &&
-            state.revision >= 0
-          ) {
-            const mirror = (await chrome.storage.local.get('jevModeState'))?.jevModeState;
-            jev = {
-              confirmed: true,
-              activeMode: state.activeMode,
-              requestedMode: ['off', 'local', 'remote'].includes(state.requestedMode)
-                ? state.requestedMode
-                : state.activeMode,
-              retryAfter: typeof state.retryAfter === 'number' ? state.retryAfter : null,
-              backend:
-                state.activeMode === 'remote'
-                  ? 'TypeSafe Jev'
-                  : state.activeMode === 'local'
-                    ? 'Local decider'
-                    : 'off',
-              revision: state.revision,
-              disabledReason:
-                typeof state.disabledReason === 'string' ? state.disabledReason : null,
-              changedAt: state.changedAt,
-              mirrorMatches:
-                mirror?.revision === state.revision &&
-                mirror?.activeMode === state.activeMode &&
-                (mirror?.requestedMode ?? mirror?.activeMode) ===
-                  (state.requestedMode ?? state.activeMode) &&
-                (mirror?.retryAfter ?? null) === (state.retryAfter ?? null),
-            };
-          }
-        } catch {
-          // Cached extension settings cannot confirm the Native mode.
-        } finally {
-          clearTimeout(timeout);
-        }
-      }
-
       // Query active tabs and windows
       const tabs = await chrome.tabs.query({});
       const allWindows = await chrome.windows.getAll().catch(() => []);
@@ -119,7 +74,13 @@ class DoctorTool extends BaseBrowserToolExecutor {
         {
           name: 'Agent Automation Switch',
           status: controlEnabled ? 'pass' : 'warn',
-          detail: controlEnabled ? 'Enabled' : 'Disabled via popup toggle',
+          detail: !control
+            ? 'Unavailable. Browser tools are paused until control settings can be verified.'
+            : control.persistentPaused
+              ? 'Paused across browser restarts. Resume in extension options.'
+              : control.sessionPaused
+                ? 'Paused for this browser session. Resume in the extension popup.'
+                : 'Enabled',
         },
         {
           name: 'Virtual Cursor Engine',
@@ -147,6 +108,7 @@ class DoctorTool extends BaseBrowserToolExecutor {
             text: JSON.stringify(
               {
                 success: true,
+                agentControlEnabled: controlEnabled,
                 healthy: allPassed,
                 summary: allPassed
                   ? 'All BrowserPaw core components healthy'
@@ -157,7 +119,6 @@ class DoctorTool extends BaseBrowserToolExecutor {
                       extensionId: chrome.runtime.id,
                       manifestVersion: chrome.runtime.getManifest().version,
                       buildId,
-                      jev,
                     }
                   : {}),
               },

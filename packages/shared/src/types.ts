@@ -1,3 +1,5 @@
+import type { TaskDomainPolicy } from './task-domain-policy';
+
 export enum NativeMessageType {
   START = 'start',
   STARTED = 'started',
@@ -21,6 +23,9 @@ export enum NativeMessageType {
   ENSURE_NATIVE = 'ensure_native',
   PING_NATIVE = 'ping_native',
   DISCONNECT_NATIVE = 'disconnect_native',
+  MANAGEMENT_OPERATION = 'management_operation',
+  MEDIA_INSTALL_PROGRESS = 'media_install_progress',
+  MANAGEMENT_OPERATION_RESPONSE = 'management_operation_response',
 }
 
 export interface NativeMessage<P = any, E = any> {
@@ -30,9 +35,32 @@ export interface NativeMessage<P = any, E = any> {
   error?: E;
 }
 
+export interface TaskExecutionGuard {
+  tabId: number;
+  documentId: string;
+  browserInstanceId: string;
+  domainPolicy?: TaskDomainPolicy;
+}
+
+/**
+ * Compatibility shape consumed by extension builds that still verify exact
+ * task navigation through `taskNavigationTarget`.
+ */
+export interface TaskNavigationTarget extends TaskExecutionGuard {
+  agentManaged: boolean;
+}
+
 // ============================================================
 // browser-use DOM Engine & Batch Pipeline Types
 // ============================================================
+
+export interface RecordedLocator {
+  role?: string;
+  text?: string;
+  label?: string;
+  selector?: string;
+  exact?: boolean;
+}
 
 export interface IndexedElement {
   withinFocusScope?: boolean;
@@ -47,6 +75,7 @@ export interface IndexedElement {
   backendNodeId?: number;
   isOccluded?: boolean;
   occludedBy?: string;
+  scrollToReveal?: 'up' | 'down';
   /** True when the element was reached by piercing one or more shadow roots */
   inShadowDom?: boolean;
   safeClickPoint?: { x: number; y: number };
@@ -61,6 +90,8 @@ export interface IndexedElement {
   /** True when element is an actionable trigger inside a composite card (reply, like, retweet, etc.) */
   isActionTrigger?: boolean;
   actionTriggerType?: string;
+  /** Durable semantic signature (`role::normalizedName::nth`) for cross-rerender ref recovery */
+  semanticRef?: string;
 }
 
 export interface ScrollInfo {
@@ -104,14 +135,25 @@ export interface PageAsset {
   kind: 'img' | 'canvas' | 'video' | 'bg-image';
   /** CSS-space viewport bbox (x,y relative to current scroll) */
   rect: { x: number; y: number; width: number; height: number };
-  /** Resource URL when the asset has one (img src / bg-image url). Empty for canvas/video */
+  /** Resource URL or a bounded source summary. Empty for canvas/video. */
   src?: string;
+  srcKind?: 'url' | 'data-uri';
+  mimeType?: string;
+  /** UTF-8 byte length of the original source URL, including the data URI header. */
+  byteLength?: number;
+  srcTruncated?: boolean;
+  frameId?: number;
   alt?: string;
 }
 
 export interface PrunedDOMTreeResult {
   treeString: string;
   elementCount: number;
+  totalCandidates?: number;
+  omittedCandidates?: number;
+  occlusionBudgetExhausted?: boolean;
+  /** Approximate total DOM nodes in the observed frame, used to bound full-tree CDP AX fusion. */
+  documentNodeCount?: number;
   interactiveCount: number;
   compressionRatio: number;
   indexMap: Record<
@@ -134,6 +176,8 @@ export interface PrunedDOMTreeResult {
   selectorMatched?: boolean;
   /** True if DOM indexing was scoped to an active modal and its whitelisted containers */
   modalIsolated?: boolean;
+  modalContainsFrame?: boolean;
+  blockingOverlays?: Array<{ kind: 'modal' | 'floating'; closeRef?: number; frameId?: number }>;
   /** Total number of repetitive off-viewport nodes pruned/folded into virtualized summaries */
   virtualizedCount?: number;
   /** Summary of virtualized clusters folded during viewport pruning */
@@ -148,6 +192,8 @@ export interface PageSettleResult {
   mutationsObserved: number;
   /** True when network requests reached quiescence during wait */
   networkSettled?: boolean;
+  /** True when network quiescence checks were intentionally skipped (e.g. background fast path) */
+  networkCheckSkipped?: boolean;
   /** Details of active confirmation trap dialog detected during settle, if any */
   confirmationTrap?: { detected: boolean; title?: string };
 }
@@ -179,10 +225,13 @@ export interface BatchActionItem {
   at?: number;
   text?: string;
   value?: string;
+  selectValues?: string[];
   key?: string;
   x?: number;
   y?: number;
   coordinate?: { x: number; y: number };
+  coordinateSpace?: 'viewport' | 'screenshot';
+  captureId?: string;
   fields?: FillFormField[];
   durationMs?: number;
   direction?: 'up' | 'down' | 'left' | 'right';
@@ -237,6 +286,7 @@ export interface BatchActionItem {
 
 export interface CaptureNetworkOptions {
   urlPattern: string;
+  metadataOnly?: boolean;
   method?: string;
   timeoutMs?: number;
   statusCodes?: number[];
@@ -246,6 +296,8 @@ export interface CapturedNetworkResult {
   url: string;
   status: number;
   data: any;
+  metadataOnly?: boolean;
+  timingMs?: number;
   mimeType?: string;
   durationMs?: number;
   error?: string;
@@ -253,13 +305,16 @@ export interface CapturedNetworkResult {
 
 export interface BatchActionResult {
   success: boolean;
-  status?: 'success' | 'partial' | 'unknown';
+  status?: 'success' | 'partial' | 'unknown' | 'blocked' | 'cancelled';
   partial?: boolean;
   retry?: boolean;
   requestDispatched?: boolean;
   executedActions?: number;
   completedActions: number;
   totalActions: number;
+  completedSteps?: number;
+  totalSteps?: number;
+  failedStepIndex?: number;
   extractedData?: Record<string, string>;
   assertions?: Array<{ actionIndex: number; passed: boolean; condition?: string; error?: string }>;
   delta?: any;
@@ -377,7 +432,7 @@ export interface FillFormParams {
 export interface UnifiedLocatorOptions {
   /** Native task scope for process-local semantic judgments. */
   taskId?: string;
-  operation?: 'click' | 'fill' | 'press' | 'locate';
+  operation?: 'click' | 'fill' | 'press' | 'locate' | 'upload';
   frameId?: number;
   ref?: string | number;
   index?: number;
@@ -448,6 +503,8 @@ export interface ScrollUntilFoundOptions {
   direction?: 'down' | 'up';
   timeoutMs?: number;
   containerSelector?: string;
+  containerRef?: number;
+  edge?: 'top' | 'bottom';
   settleMs?: number;
 }
 
@@ -460,6 +517,18 @@ export interface ScrollUntilFoundResult {
   scrolledPx: number;
   coordinates?: { x: number; y: number };
   message: string;
+  reason?:
+    | 'found'
+    | 'not_found'
+    | 'at_edge'
+    | 'max_steps'
+    | 'timeout'
+    | 'stalled'
+    | 'container_not_found'
+    | 'ambiguous';
+  atEdge?: boolean;
+  budgetExhausted?: boolean;
+  ambiguous?: boolean;
 }
 
 export interface DownloadObservation {

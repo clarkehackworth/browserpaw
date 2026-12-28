@@ -1,17 +1,14 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { projectFramePoint } from '@/utils/frame-coordinates';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, resolveToolName } from 'chrome-mcp-shared';
+import { TOOL_NAMES, formatErrorForAgent } from 'chrome-mcp-shared';
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import {
   canvasToDataURL,
   createImageBitmapFromUrl,
-  cropAndResizeImage,
-  stitchImages,
   compressImage,
   overlayCoordinateGrid,
   smartCompressForTransport,
-  prepareImageForJevVision,
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
 import {
@@ -21,302 +18,108 @@ import {
   SCREENSHOT_CAPTURE_VALIDATION_BOUNDARY,
   type ScreenshotPageStateProbe,
 } from '@/utils/screenshot-validity';
-import { diffPerceptiveSignatures } from '@/utils/screenshot-guard';
 import { executeInPage } from './in-page-engine';
-import { screenshotRingBuffer } from '@/utils/screenshot-ring-buffer';
 import { isRestrictedChromeUrl, logUnexpectedToolError } from '@/utils/restricted-url';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import { DialogOpenedError, createDialogInterruptResponse } from '@/utils/race-cdp';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
+import {
+  SCREENSHOT_CONSTANTS,
+  assertValidPageDetails,
+  captureElementScreenshot,
+  captureFullPageScreenshot,
+  resolveRoiCropRect,
+  type ScreenshotCaptureClip,
+  type ScreenshotCaptureTransport,
+  type ScreenshotPageDetails,
+  type ScreenshotToolParams,
+} from './screenshot-capture-modes';
+import {
+  clampBitmapCropRect,
+  clampCanvasDimensions,
+  convertImageToPng,
+  fitScreenshotToBudget,
+  hasBlackBars,
+  normalizeImageToCssDimensions,
+} from './screenshot-image';
+import type {
+  CdpPageCaptureScreenshotResult,
+  CdpPageLayoutMetricsResult,
+} from '@/utils/cdp-protocol-types';
 
-// Screenshot-specific constants
-export const MAX_CANVAS_DIM = 16384;
-export const MAX_CANVAS_AREA = 268435456;
-export const DEFAULT_SCREENSHOT_MAX_DIMENSION = 1568;
-export const DEFAULT_SCREENSHOT_MAX_PIXELS = 1_150_000;
+export {
+  DEFAULT_SCREENSHOT_MAX_DIMENSION,
+  DEFAULT_SCREENSHOT_MAX_PIXELS,
+  MAX_CANVAS_AREA,
+  MAX_CANVAS_DIM,
+  clampCanvasDimensions,
+  fitScreenshotToBudget,
+  normalizeImageToCssDimensions,
+  type ScreenshotSizeBudget,
+} from './screenshot-image';
+
 const BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS = 1500;
 const BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS = 5000;
+const BACKGROUND_BEYOND_CAPTURE_TIMEOUT_MS = 8000;
+const ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS = 10_000;
+const BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS = 1000;
+const BACKGROUND_SCREENCAST_WAKEUP_PARAMS = {
+  format: 'jpeg',
+  quality: 10,
+  maxWidth: 16,
+  maxHeight: 16,
+  everyNthFrame: 1,
+} as const;
 
-export function clampCanvasDimensions(
-  width: number,
-  height: number,
-): { width: number; height: number } {
-  const safeW = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 1;
-  const safeH = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : 1;
-  let w = Math.max(1, Math.round(safeW));
-  let h = Math.max(1, Math.round(safeH));
-  if (w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM || w * h > MAX_CANVAS_AREA) {
-    const dimScale = Math.min(MAX_CANVAS_DIM / w, MAX_CANVAS_DIM / h);
-    const areaScale = Math.sqrt(MAX_CANVAS_AREA / (w * h));
-    const scale = Math.min(dimScale, areaScale);
-    w = Math.max(1, Math.floor(w * scale));
-    h = Math.max(1, Math.floor(h * scale));
-  }
-  return { width: w, height: h };
+interface NativeFileOperationPayload {
+  success?: boolean;
+  filePath?: string;
+  error?: string;
 }
 
-export interface ScreenshotSizeBudget {
-  maxWidth?: number;
-  maxDimension?: number;
-  maxPixels?: number;
-  highClarity?: boolean;
+interface NativeFileOperationMessage {
+  payload?: NativeFileOperationPayload;
 }
 
-/**
- * Fit screenshots to a vision-model budget while preserving aspect ratio.
- * The defaults track the conservative long-edge and total-pixel limits used by
- * current computer-use models; callers can request a larger or smaller budget.
- */
-export function fitScreenshotToBudget(
-  width: number,
-  height: number,
-  options: ScreenshotSizeBudget = {},
-): { width: number; height: number; scale: number } {
-  const sourceWidth = Number.isFinite(width) && width > 0 ? width : 1;
-  const sourceHeight = Number.isFinite(height) && height > 0 ? height : 1;
-  const positive = (value: number | undefined): number | undefined =>
-    Number.isFinite(value) && (value as number) > 0 ? value : undefined;
-  const maxWidth = positive(options.maxWidth);
-  const maxDimension =
-    positive(options.maxDimension) ??
-    (options.highClarity === true ? undefined : DEFAULT_SCREENSHOT_MAX_DIMENSION);
-  const maxPixels =
-    positive(options.maxPixels) ??
-    (options.highClarity === true ? undefined : DEFAULT_SCREENSHOT_MAX_PIXELS);
-
-  let scale = 1;
-  if (maxWidth !== undefined) scale = Math.min(scale, maxWidth / sourceWidth);
-  if (maxDimension !== undefined) {
-    scale = Math.min(scale, maxDimension / Math.max(sourceWidth, sourceHeight));
-  }
-  if (maxPixels !== undefined) {
-    scale = Math.min(scale, Math.sqrt(maxPixels / (sourceWidth * sourceHeight)));
-  }
-  scale = Math.max(0.0001, Math.min(1, scale));
-
-  // Floor rounding keeps every result at or below the requested pixel budget.
-  const targetWidth = Math.max(1, Math.floor(sourceWidth * scale));
-  const targetHeight = Math.max(1, Math.floor(sourceHeight * scale));
-  return {
-    width: targetWidth,
-    height: targetHeight,
-    scale: Math.min(1, targetWidth / sourceWidth, targetHeight / sourceHeight),
-  };
+interface ScreenshotCaptureResults {
+  base64?: string | null;
+  fileSaved: boolean;
+  assetKind?: string;
+  assetSrc?: string;
+  assetSource?: string;
+  assetFallbackReason?: string;
+  roi?: { x0: number; y0: number; x1: number; y1: number; width: number; height: number };
+  cdpCaptureWarmupRetry?: boolean;
+  cdpCaptureWarning?: string;
+  pageRestoreError?: string;
+  filename?: string;
+  fullPath?: string;
+  savedTo?: string;
+  savedMimeType?: string;
+  downloadId?: number;
+  saveError?: string;
 }
 
-const SCREENSHOT_CONSTANTS = {
-  SCROLL_DELAY_MS: 350, // Time to wait after scroll for rendering and lazy loading
-  CAPTURE_STITCH_DELAY_MS: 50, // Small delay between captures in a scroll sequence
-  MAX_CAPTURE_PARTS: 50, // Maximum number of parts to capture (for infinite scroll pages)
-  MAX_CAPTURE_HEIGHT_PX: 50000, // Maximum height in pixels to capture
-  PIXEL_TOLERANCE: 1,
-  SCRIPT_INIT_DELAY: 100, // Delay for script initialization
-} as {
-  readonly SCROLL_DELAY_MS: number;
-  CAPTURE_STITCH_DELAY_MS: number; // This one is mutable
-  readonly MAX_CAPTURE_PARTS: number;
-  readonly MAX_CAPTURE_HEIGHT_PX: number;
-  readonly PIXEL_TOLERANCE: number;
-  readonly SCRIPT_INIT_DELAY: number;
-};
-
-// Adjust CAPTURE_STITCH_DELAY_MS to respect Chrome's capture rate if available in runtime
-// Some TS typings don't expose MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND; use a safe cast with a sane fallback.
-const __MAX_CAP_RATE: number | undefined = (chrome.tabs as any)
-  ?.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
-if (typeof __MAX_CAP_RATE === 'number' && __MAX_CAP_RATE > 0) {
-  // Minimum interval between consecutive captureVisibleTab calls (ms)
-  const minIntervalMs = Math.ceil(1000 / __MAX_CAP_RATE);
-  // Our capture loop already waits SCROLL_DELAY_MS between scroll and capture; add any extra delay needed
-  const requiredExtraDelay = Math.max(0, minIntervalMs - SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS);
-  SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS = Math.max(
-    requiredExtraDelay,
-    SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS,
-  );
+interface ScreenshotHelperMessage {
+  action: string;
+  [key: string]: unknown;
 }
 
-interface ScreenshotToolParams {
-  name?: string;
-  selector?: string;
-  targetIndex?: number;
-  index?: number; // Alias for targetIndex
-  padding?: number;
-  format?: 'png' | 'jpeg';
-  quality?: number; // 0-100
-  tabId?: number;
-  background?: boolean;
-  windowId?: number;
-  width?: number;
-  height?: number;
-  storeBase64?: boolean;
-  fullPage?: boolean;
-  savePng?: boolean;
-  saveToDisk?: boolean;
-  maxHeight?: number; // Maximum height to capture in pixels (for infinite scroll pages)
-  maxWidth?: number; // Maximum width to capture in pixels
-  maxDimension?: number; // Maximum long edge in pixels for vision output
-  maxPixels?: number; // Maximum total pixels for vision output
-  zoom?: number; // Super-sampling / zoom factor for element crop
-  grid?: boolean | string; // Overlay coordinate reference grid ('ruler' | 'crosshair' | 'classic' | '1000' | true)
-  enableGrid?: boolean | string; // Alias for grid
-  expandSearchArea?: boolean; // Adaptively expand crop box for small elements (<100x100)
-  autoExpand?: boolean;
-  som?: boolean; // Overlay Set-of-Mark numbered badges on interactive elements before capture
-  highlight?: boolean; // Alias for som
-  setOfMark?: boolean; // Alias for som
-  /** Internal flag for TypeSafe Jev Vision preparation and frame-binding */
-  _jevVision?: boolean;
-  /** View a single visual asset listed by chrome_read_dom (1-based asset index). Bytes first, viewport-crop fallback */
-  assetIndex?: number;
-  /** Sub-region ROI crop (lossless zoom into specified bounding box [ymin, xmin, ymax, xmax] or { x0, y0, x1, y1 }) */
-  region?:
-    | {
-        x0?: number;
-        y0?: number;
-        x1?: number;
-        y1?: number;
-        xmin?: number;
-        ymin?: number;
-        xmax?: number;
-        ymax?: number;
-      }
-    | [number, number, number, number]
-    | any;
-  crop?:
-    | {
-        x0?: number;
-        y0?: number;
-        x1?: number;
-        y1?: number;
-        xmin?: number;
-        ymin?: number;
-        xmax?: number;
-        ymax?: number;
-      }
-    | [number, number, number, number]
-    | any;
-  highClarity?: boolean; // Prioritize 100% full-resolution clarity without downsampling
-  allowDimensionScaling?: boolean; // Allow downscaling image dimensions for transport budget
-  sessionId?: string;
-  sessionContext?: string;
+interface ScreenshotHelperResponse {
+  success?: boolean;
+  error?: string;
+  [key: string]: unknown;
 }
 
-/** Page details returned by screenshot-helper content script */
-interface ScreenshotPageDetails {
-  totalWidth: number;
-  totalHeight: number;
-  viewportWidth: number;
-  viewportHeight: number;
-  devicePixelRatio: number;
-  currentScrollX: number;
-  currentScrollY: number;
-}
-
-const PAGE_DETAILS_REQUIRED_FIELDS: Array<keyof ScreenshotPageDetails> = [
-  'totalWidth',
-  'totalHeight',
-  'viewportWidth',
-  'viewportHeight',
-  'devicePixelRatio',
-  'currentScrollX',
-  'currentScrollY',
-];
-
-/**
- * Validates and asserts that the response from content script contains valid page details
- */
-function assertValidPageDetails(details: unknown): ScreenshotPageDetails {
-  if (!details || typeof details !== 'object') {
-    throw new Error(
-      'Screenshot helper did not respond. The content script may not be injected or cannot run on this page.',
-    );
-  }
-
-  const candidate = details as Partial<ScreenshotPageDetails>;
-  const invalidFields = PAGE_DETAILS_REQUIRED_FIELDS.filter(
-    (field) => typeof candidate[field] !== 'number' || !Number.isFinite(candidate[field]),
-  );
-
-  if (invalidFields.length > 0) {
-    throw new Error(
-      `Screenshot helper returned invalid page details (missing/invalid: ${invalidFields.join(', ')}).`,
-    );
-  }
-
-  return candidate as ScreenshotPageDetails;
-}
-
-/**
- * Normalizes an image data URL to exact CSS dimensions by scaling onto an OffscreenCanvas.
- * Eliminates physical coordinate drift across arbitrary display scaling (125%, 150%, 200%).
- */
-export async function normalizeImageToCssDimensions(
-  dataUrl: string,
-  targetWidthCss: number,
-  targetHeightCss: number,
-  mimeType: string = 'image/jpeg',
-  quality: number = 0.85,
-): Promise<string> {
-  if (typeof createImageBitmap === 'undefined' || typeof OffscreenCanvas === 'undefined') {
-    return dataUrl;
-  }
-  try {
-    const img = await createImageBitmapFromUrl(dataUrl);
-    if (
-      img.width === targetWidthCss &&
-      img.height === targetHeightCss &&
-      dataUrl.startsWith(`data:${mimeType}`)
-    ) {
-      return dataUrl;
-    }
-    const { width: boundedW, height: boundedH } = clampCanvasDimensions(
-      targetWidthCss,
-      targetHeightCss,
-    );
-    const canvas = new OffscreenCanvas(boundedW, boundedH);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
-    ctx.drawImage(img, 0, 0, boundedW, boundedH);
-    return await canvasToDataURL(canvas, mimeType, quality);
-  } catch {
-    return dataUrl;
+class ScreenshotDomChangedError extends Error {
+  constructor(
+    message: string,
+    readonly tabId: number,
+    readonly state: ScreenshotPageStateProbe,
+  ) {
+    super(message);
   }
 }
-
-/**
- * Detect window-transition black bars (right/bottom edges fully near-black).
- * Samples 1px lines at the right and bottom edges; >92% black on EITHER edge
- * after activation means the compositor had not presented the real frame.
- */
-async function hasBlackBars(dataUrl: string): Promise<boolean> {
-  let img: ImageBitmap | undefined;
-  try {
-    img = await createImageBitmapFromUrl(dataUrl);
-    if (img.width < 64 || img.height < 64) return false;
-    const samples = 48;
-    const canvas = new OffscreenCanvas(samples, samples);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return false;
-    ctx.drawImage(img, 0, 0, samples, samples);
-    const data = ctx.getImageData(0, 0, samples, samples).data;
-    if (data.length < samples * samples * 4) return false;
-    const isBlack = (x: number, y: number): boolean => {
-      const offset = (y * samples + x) * 4;
-      return data[offset] + data[offset + 1] + data[offset + 2] < 18;
-    };
-    let right = 0;
-    let bottom = 0;
-    for (let i = 0; i < samples; i++) {
-      if (isBlack(samples - 1, i)) right++;
-      if (isBlack(i, samples - 1)) bottom++;
-    }
-    return right / samples > 0.92 || bottom / samples > 0.92;
-  } catch {
-    return false;
-  } finally {
-    if (typeof (img as any)?.close === 'function') (img as any).close();
-  }
-}
-
 // Do not register global chrome.downloads.onDeterminingFilename listener to prevent conflicts with download managers (e.g. IDM)
 
 /**
@@ -338,7 +141,7 @@ async function saveScreenshotToNativeTemp(
     const requestId = `screenshot-temp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     // Full-page PNGs can be tens of megabytes; Native messaging is chunked.
     const timeoutMs = 60000;
-    const resp = await new Promise<any>((resolve, reject) => {
+    const resp = await new Promise<NativeFileOperationPayload | undefined>((resolve, reject) => {
       const timer = setTimeout(() => {
         cancelFileOperation(requestId);
         reject(new Error('Native temp save timed out'));
@@ -354,7 +157,7 @@ async function saveScreenshotToNativeTemp(
             fileName: filename,
           },
         },
-        (message: any) => {
+        (message: NativeFileOperationMessage) => {
           clearTimeout(timer);
           resolve(message?.payload);
         },
@@ -374,39 +177,6 @@ async function saveScreenshotToNativeTemp(
   }
   return undefined;
 }
-
-async function convertImageToPng(
-  dataUrl: string,
-  targetWidth?: number,
-  targetHeight?: number,
-): Promise<string | undefined> {
-  const sourceMime = dataUrl.match(/^data:(image\/[^;]+);base64,/)?.[1];
-  // Preserve captured PNG bytes exactly instead of needlessly re-encoding them.
-  if (sourceMime === 'image/png') {
-    return dataUrl;
-  }
-  if (typeof createImageBitmap === 'undefined' || typeof OffscreenCanvas === 'undefined') {
-    return sourceMime === 'image/png' ? dataUrl : undefined;
-  }
-  try {
-    const bitmap = await createImageBitmapFromUrl(dataUrl);
-    try {
-      const width = targetWidth ?? bitmap.width;
-      const height = targetHeight ?? bitmap.height;
-      const bounded = clampCanvasDimensions(width, height);
-      const canvas = new OffscreenCanvas(bounded.width, bounded.height);
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return undefined;
-      ctx.drawImage(bitmap, 0, 0, bounded.width, bounded.height);
-      return await canvasToDataURL(canvas, 'image/png');
-    } finally {
-      if (typeof (bitmap as any).close === 'function') (bitmap as any).close();
-    }
-  } catch {
-    return sourceMime === 'image/png' ? dataUrl : undefined;
-  }
-}
-
 /**
  * Tool for capturing screenshots of web pages
  */
@@ -417,32 +187,46 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
    * Execute screenshot operation
    */
   async execute(rawArgs: ScreenshotToolParams): Promise<ToolResult> {
+    let retryState: ScreenshotPageStateProbe | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.capture(rawArgs, retryState);
+      } catch (error) {
+        if (!(error instanceof ScreenshotDomChangedError)) throw error;
+        if (attempt === 2) {
+          return createErrorResponse(
+            JSON.stringify({
+              status: 'blocked',
+              code: 'screenshot_page_unstable',
+              error: error.message,
+            }),
+          );
+        }
+        rawArgs = { ...rawArgs, tabId: error.tabId };
+        retryState = error.state;
+        // Only read-only capture is retried, after its cleanup has completed.
+        await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+      }
+    }
+  }
+
+  private async capture(
+    rawArgs: ScreenshotToolParams,
+    retryState?: ScreenshotPageStateProbe,
+  ): Promise<ToolResult> {
     const targetIndex =
       typeof rawArgs.targetIndex === 'number'
         ? rawArgs.targetIndex
-        : typeof (rawArgs as any).index === 'number'
-          ? (rawArgs as any).index
+        : typeof rawArgs.index === 'number'
+          ? rawArgs.index
           : undefined;
-    const grid = rawArgs.grid ?? (rawArgs as any).enableGrid;
-    const som =
-      rawArgs.som === true ||
-      (rawArgs as any).highlight === true ||
-      (rawArgs as any).setOfMark === true;
-    const isJevVision = rawArgs._jevVision === true;
-
+    const grid = rawArgs.grid ?? rawArgs.enableGrid;
+    const som = rawArgs.som === true || rawArgs.highlight === true || rawArgs.setOfMark === true;
     const args: ScreenshotToolParams = {
       ...rawArgs,
       targetIndex,
       grid,
       som,
-      ...(isJevVision
-        ? {
-            fullPage: false,
-            saveToDisk: false,
-            savePng: false,
-            format: rawArgs.format === 'png' ? 'png' : 'jpeg',
-          }
-        : {}),
     };
 
     const {
@@ -457,10 +241,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     const format: 'png' | 'jpeg' = args.format === 'png' ? 'png' : 'jpeg';
     args.format = format;
     const saveRequested =
-      !isJevVision &&
-      (savePng === true || saveToDisk === true || (args as any).saveToDisk === true) &&
+      (savePng === true || saveToDisk === true || args.saveToDisk === true) &&
       args.savePng !== false &&
-      (args as any).saveToDisk !== false;
+      args.saveToDisk !== false;
 
     console.log(`Starting screenshot with options:`, args);
 
@@ -478,14 +261,35 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       );
     }
 
+    if (typeof tab.id === 'number') {
+      const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+      const existingDialog = cdpSessionManager.getPendingDialog(tab.id);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
+    }
+
     let finalImageDataUrl: string | undefined;
     let fullResolutionPngDataUrl: string | undefined;
     let finalImageWidthCss: number | undefined;
     let finalImageHeightCss: number | undefined;
-    let jevVisionFrame: { id: string; width: number; height: number } | undefined = undefined;
-    const results: any = { base64: null, fileSaved: false };
+    const results: ScreenshotCaptureResults = { base64: null, fileSaved: false };
     let originalScroll: { x: number; y: number } | null = null;
     let didPreparePage = false;
+    const restorePreparedPage = async () => {
+      const response = await this.sendToHelperWithRetry(tab.id!, {
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE,
+        ...(originalScroll ? { scrollX: originalScroll.x, scrollY: originalScroll.y } : {}),
+      });
+      if (response?.success !== true) {
+        throw new Error(
+          response?.error
+            ? `Screenshot helper failed to restore page: ${response.error}`
+            : 'Screenshot helper did not acknowledge page restoration',
+        );
+      }
+      didPreparePage = false;
+    };
     let didInjectSoM = false;
     let pageDetails: ScreenshotPageDetails | undefined;
     let captureViewport: { viewportWidth: number; viewportHeight: number } | undefined;
@@ -497,6 +301,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let coordinateValidationUnsupportedReason: string | undefined;
     let pageStateProbeAvailable = true;
     let viewportScale = 1;
+    let fullPagePreviewFitted = false;
     let captureMetadata:
       | {
           captureId: string;
@@ -515,66 +320,22 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       | undefined;
 
     let elementCropOrigin: { x: number; y: number } | undefined;
-    let elementOriginalCrop: { width: number; height: number } | undefined;
+    let elementOriginalCrop: { width?: number; height?: number } | undefined;
     const qualityFraction =
       typeof args.quality === 'number' ? Math.max(0, Math.min(1, args.quality / 100)) : 0.85;
 
     try {
-      let preUrl: string = '';
-      let preSig: any = null;
-
       let preCaptureState: ScreenshotPageStateProbe | undefined;
       try {
         preCaptureState = await readScreenshotPageState(tab.id!);
-        preUrl = preCaptureState.documentURL || tab.url || '';
       } catch {
         pageStateProbeAvailable = false;
-        if (isJevVision) {
-          const fallback = await executeInPage(
-            { tabId: tab.id! },
-            'inPageGetScrollState',
-            [],
-          ).catch(() => null);
-          const state = fallback?.[0]?.result;
-          const documentId = fallback?.[0]?.documentId || state?.documentId;
-          if (state && documentId) {
-            preCaptureState = {
-              documentId,
-              documentURL: state.documentURL,
-              width: state.viewportWidth,
-              height: state.viewportHeight,
-              dpr: 1,
-              scrollX: state.scrollX,
-              scrollY: state.scrollY,
-              domRevision: -1,
-              observerInitializedNow: true,
-            };
-          }
-        }
-        preUrl = preCaptureState?.documentURL || tab.url || '';
       }
 
-      if (isJevVision) {
-        if (!preCaptureState) {
-          throw new Error('Failed to capture initial page probes for TypeSafe Jev vision frame');
-        }
-        const preSigRes = await executeInPage(
-          { tabId: tab.id! },
-          'inPageDetectPerceptiveSignature',
-          [],
-        ).catch(() => null);
-        preSig = preSigRes?.[0]?.result;
-        const preSigDocId = preSigRes?.[0]?.documentId;
-        preUrl = preSig?.url || preCaptureState.documentURL || tab.url || '';
-
-        if (!preSig || !preUrl) {
-          throw new Error('Failed to capture initial page probes for TypeSafe Jev vision frame');
-        }
-        if (preSigDocId && preSigDocId !== preCaptureState.documentId) {
-          throw new Error(
-            `Document changed during screenshot probes: pre="${preCaptureState.documentId}" signature="${preSigDocId}"`,
-          );
-        }
+      if (retryState) {
+        if (!preCaptureState)
+          throw new Error('Failed to verify page identity before screenshot retry');
+        assertScreenshotCaptureStable(retryState, preCaptureState);
       }
 
       const enableSoM = args.som === true || args.highlight === true || args.setOfMark === true;
@@ -628,7 +389,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         const route = cachedSnap?.valid ? cachedSnap.assetRoutes?.get(args.assetIndex) : undefined;
         if (!route) {
           return createErrorResponse(
-            `Asset ${args.assetIndex} route not found in snapshot cache. Run ${resolveToolName('read_dom')} to refresh assets.`,
+            `Asset ${args.assetIndex} route not found in snapshot cache. Run browserpaw observe to refresh assets.`,
           );
         }
         const assetResults = await executeInPage(
@@ -640,28 +401,31 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         if (!asset?.rect) {
           return createErrorResponse(
             asset?.reason ||
-              `Asset ${args.assetIndex} not found. Run ${resolveToolName('read_dom')} to list assets.`,
+              `Asset ${args.assetIndex} not found. Run browserpaw observe to list assets.`,
           );
         }
         if (asset.dataUrl && asset.dataUrl.startsWith('data:')) {
           const img = await createImageBitmapFromUrl(asset.dataUrl);
-          finalImageWidthCss = img.width;
-          finalImageHeightCss = img.height;
-          if (saveRequested) {
-            fullResolutionPngDataUrl = await convertImageToPng(
+          try {
+            finalImageWidthCss = img.width;
+            finalImageHeightCss = img.height;
+            if (saveRequested) {
+              fullResolutionPngDataUrl = await convertImageToPng(
+                asset.dataUrl,
+                img.width,
+                img.height,
+              );
+            }
+            finalImageDataUrl = await normalizeImageToCssDimensions(
               asset.dataUrl,
               img.width,
               img.height,
+              targetMimeType,
+              qualityFraction,
             );
+          } finally {
+            if (typeof img.close === 'function') img.close();
           }
-          finalImageDataUrl = await normalizeImageToCssDimensions(
-            asset.dataUrl,
-            img.width,
-            img.height,
-            targetMimeType,
-            qualityFraction,
-          );
-          if (typeof (img as any).close === 'function') (img as any).close();
           assetHandled = true;
           results.assetKind = asset.kind;
           results.assetSrc = scrubUrl(asset.src || '');
@@ -712,40 +476,47 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           const raw = await createImageBitmapFromUrl(visibleDataUrl);
           const scaleX = raw.width / viewport.viewportWidth;
           const scaleY = raw.height / viewport.viewportHeight;
-          const { width: cropW, height: cropH } = clampCanvasDimensions(crop.w, crop.h);
+          const sourceCrop = clampBitmapCropRect(
+            {
+              x: crop.x * scaleX,
+              y: crop.y * scaleY,
+              width: crop.w * scaleX,
+              height: crop.h * scaleY,
+            },
+            raw,
+          );
+          const sourceCropWidthCss = Math.max(1, Math.round(sourceCrop.width / scaleX));
+          const sourceCropHeightCss = Math.max(1, Math.round(sourceCrop.height / scaleY));
+          const { width: cropW, height: cropH } = clampCanvasDimensions(
+            sourceCropWidthCss,
+            sourceCropHeightCss,
+          );
           const cropped = new OffscreenCanvas(cropW, cropH);
           const cctx = cropped.getContext('2d');
           if (!cctx) throw new Error('OffscreenCanvas 2d context failed (asset fallback)');
           cctx.drawImage(
             raw,
-            crop.x * scaleX,
-            crop.y * scaleY,
-            crop.w * scaleX,
-            crop.h * scaleY,
+            sourceCrop.x,
+            sourceCrop.y,
+            sourceCrop.width,
+            sourceCrop.height,
             0,
             0,
             cropW,
             cropH,
           );
-          finalImageDataUrl = await canvasToDataURL(
-            cropped,
-            targetMimeType as any,
-            qualityFraction,
-          );
+          finalImageDataUrl = await canvasToDataURL(cropped, targetMimeType, qualityFraction);
           if (saveRequested) {
-            const fullCrop = clampCanvasDimensions(
-              Math.round(crop.w * scaleX),
-              Math.round(crop.h * scaleY),
-            );
+            const fullCrop = clampCanvasDimensions(sourceCrop.width, sourceCrop.height);
             const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
             const fullCtx = fullCanvas.getContext('2d');
             if (fullCtx) {
               fullCtx.drawImage(
                 raw,
-                crop.x * scaleX,
-                crop.y * scaleY,
-                crop.w * scaleX,
-                crop.h * scaleY,
+                sourceCrop.x,
+                sourceCrop.y,
+                sourceCrop.width,
+                sourceCrop.height,
                 0,
                 0,
                 fullCrop.width,
@@ -754,16 +525,16 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               fullResolutionPngDataUrl = await canvasToDataURL(fullCanvas, 'image/png');
             }
           }
-          if (typeof (raw as any).close === 'function') (raw as any).close();
+          if (typeof raw.close === 'function') raw.close();
           finalImageWidthCss = cropW;
           finalImageHeightCss = cropH;
           elementCropOrigin = {
-            x: crop.x,
-            y: crop.y,
+            x: Math.round(sourceCrop.x / scaleX),
+            y: Math.round(sourceCrop.y / scaleY),
           };
           elementOriginalCrop = {
-            width: crop.w,
-            height: crop.h,
+            width: sourceCropWidthCss,
+            height: sourceCropHeightCss,
           };
           assetHandled = true;
           results.assetKind = asset.kind;
@@ -774,126 +545,67 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       }
 
       // === Path -1: Sub-region ROI crop (lossless zoom / crop) ===
-      const roiInput = args.region || (args as any).crop;
+      const roiInput = args.region || args.crop;
       if (!assetHandled && roiInput) {
-        try {
-          const tabId = tab.id!;
-          const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-          await cdpSessionManager.withSession(tabId, 'screenshot-roi', async () => {
-            const metrics: any = await cdpSessionManager.sendCommand(
-              tabId,
-              'Page.getLayoutMetrics',
-              {},
-            );
-            const viewport = metrics?.cssVisualViewport ||
-              metrics?.cssLayoutViewport ||
-              metrics?.layoutViewport ||
-              metrics?.visualViewport || {
-                clientWidth: 1280,
-                clientHeight: 800,
-                pageX: 0,
-                pageY: 0,
-              };
-            const vw = Math.round(viewport.clientWidth || 1280);
-            const vh = Math.round(viewport.clientHeight || 800);
-            const pageX = Number(viewport.pageX || 0);
-            const pageY = Number(viewport.pageY || 0);
-
-            let rx0 = 0,
-              ry0 = 0,
-              rx1 = vw,
-              ry1 = vh;
-            if (Array.isArray(roiInput) && roiInput.length === 4) {
-              const [a, b, c, d] = roiInput.map(Number);
-              let isYminFirst = true;
-              if ((a > vh || c > vh) && a <= vw && c <= vw) isYminFirst = false;
-              else if ((b > vh || d > vh) && b <= vw && d <= vw) isYminFirst = true;
-              const ymin = isYminFirst ? Math.min(a, c) : Math.min(b, d);
-              const ymax = isYminFirst ? Math.max(a, c) : Math.max(b, d);
-              const xmin = isYminFirst ? Math.min(b, d) : Math.min(a, c);
-              const xmax = isYminFirst ? Math.max(b, d) : Math.max(a, c);
-              const maxVal = Math.max(a, b, c, d);
-              if (maxVal <= 1.0 && maxVal > 0) {
-                rx0 = Math.round(xmin * vw);
-                rx1 = Math.round(xmax * vw);
-                ry0 = Math.round(ymin * vh);
-                ry1 = Math.round(ymax * vh);
-              } else if (maxVal <= 1000 && (ymax > vh || xmax > vw)) {
-                rx0 = Math.round((xmin / 1000) * vw);
-                rx1 = Math.round((xmax / 1000) * vw);
-                ry0 = Math.round((ymin / 1000) * vh);
-                ry1 = Math.round((ymax / 1000) * vh);
-              } else {
-                rx0 = Math.round(xmin);
-                rx1 = Math.round(xmax);
-                ry0 = Math.round(ymin);
-                ry1 = Math.round(ymax);
-              }
-            } else if (typeof roiInput === 'object' && roiInput !== null) {
-              const rawX0 = roiInput.x0 ?? roiInput.xmin ?? roiInput.left ?? 0;
-              const rawY0 = roiInput.y0 ?? roiInput.ymin ?? roiInput.top ?? 0;
-              const rawX1 =
-                roiInput.x1 ??
-                roiInput.xmax ??
-                (typeof roiInput.width === 'number' ? rawX0 + roiInput.width : vw);
-              const rawY1 =
-                roiInput.y1 ??
-                roiInput.ymax ??
-                (typeof roiInput.height === 'number' ? rawY0 + roiInput.height : vh);
-              rx0 = Math.round(Number(rawX0));
-              rx1 = Math.round(Number(rawX1));
-              ry0 = Math.round(Number(rawY0));
-              ry1 = Math.round(Number(rawY1));
-            }
-            rx0 = Math.max(0, Math.min(vw - 1, rx0));
-            ry0 = Math.max(0, Math.min(vh - 1, ry0));
-            rx1 = Math.max(rx0 + 1, Math.min(vw, rx1));
-            ry1 = Math.max(ry0 + 1, Math.min(vh, ry1));
-            const w = rx1 - rx0;
-            const h = ry1 - ry0;
-
+        const tabId = tab.id!;
+        const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+        await cdpSessionManager.withSession(tabId, 'screenshot-roi', async () => {
+          const runRoi = async () => {
+            const viewport = await this.readCdpViewportClip(tabId, tab.active === false);
+            const crop = resolveRoiCropRect(roiInput, viewport);
+            const width = crop.x1 - crop.x0;
+            const height = crop.y1 - crop.y0;
             const cdpFormat = saveRequested || format === 'png' ? 'png' : 'jpeg';
             const cdpQuality =
               cdpFormat === 'jpeg' && typeof args.quality === 'number'
                 ? Math.max(0, Math.min(100, Math.round(args.quality)))
                 : 85;
-
-            const shot: any = await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
+            const roiParams = {
               format: cdpFormat,
               quality: cdpQuality,
               captureBeyondViewport: false,
               fromSurface: true,
               clip: {
-                x: pageX + rx0,
-                y: pageY + ry0,
-                width: w,
-                height: h,
+                x: viewport.x + crop.x0,
+                y: viewport.y + crop.y0,
+                width,
+                height,
                 scale: 1,
               },
-            });
-            if (shot?.data) {
-              const rawDataUrl = `data:${shot.mimeType || targetMimeType};base64,${shot.data}`;
-              if (saveRequested) {
-                fullResolutionPngDataUrl = await convertImageToPng(rawDataUrl);
-              }
-              finalImageDataUrl = await normalizeImageToCssDimensions(
-                rawDataUrl,
-                w,
-                h,
-                targetMimeType,
-                qualityFraction,
-              );
-              finalImageWidthCss = w;
-              finalImageHeightCss = h;
-              elementCropOrigin = { x: rx0, y: ry0 };
-              elementOriginalCrop = { width: w, height: h };
-              assetHandled = true;
-              results.roi = { x0: rx0, y0: ry0, x1: rx1, y1: ry1, width: w, height: h };
+            };
+            const shot: CdpPageCaptureScreenshotResult =
+              tab.active === false
+                ? await this.sendBoundedCaptureScreenshot(tabId, roiParams)
+                : await cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
+                    tabId,
+                    'Page.captureScreenshot',
+                    roiParams,
+                  );
+            if (!shot?.data) throw new Error('ROI capture returned empty data');
+            const rawDataUrl = `data:${shot.mimeType || targetMimeType};base64,${shot.data}`;
+            if (saveRequested) {
+              fullResolutionPngDataUrl = await convertImageToPng(rawDataUrl);
             }
-          });
-        } catch (roiErr) {
-          console.warn('ROI crop capture failed, falling through:', roiErr);
-        }
+            finalImageDataUrl = await normalizeImageToCssDimensions(
+              rawDataUrl,
+              width,
+              height,
+              targetMimeType,
+              qualityFraction,
+            );
+            finalImageWidthCss = width;
+            finalImageHeightCss = height;
+            elementCropOrigin = { x: crop.x0, y: crop.y0 };
+            elementOriginalCrop = { width, height };
+            assetHandled = true;
+            results.roi = { ...crop, width, height };
+          };
+          if (tab.active === false) {
+            await this.withBackgroundCompositorWakeup(tabId, runRoi);
+          } else {
+            await runRoi();
+          }
+        });
       }
 
       // CDP path: simple viewport capture (no fullPage, no selector, no targetIndex, no som)
@@ -912,28 +624,34 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           await cdpSessionManager.withSession(tabId, 'screenshot', async () => {
             // Wait two compositor frames so a just-activated/just-navigated
             // tab has presented its real content; otherwise captureScreenshot
-            // races the window-transition frame and returns black bars.
-            try {
-              if (tab.active) {
-                const frames = cdpSessionManager
-                  .sendCommand(tabId, 'Runtime.evaluate', {
-                    expression:
-                      'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))',
-                    awaitPromise: true,
-                  })
-                  .catch(() => {});
-                await Promise.race([frames, new Promise((r) => setTimeout(r, 300))]);
-              } else {
-                await new Promise((r) => setTimeout(r, 50));
+            // races the window-transition frame and returns black bars. Run
+            // Page.getLayoutMetrics in parallel to avoid an extra round-trip.
+            const waitForSettle = async () => {
+              try {
+                if (tab.active) {
+                  const frames = cdpSessionManager
+                    .sendCommand(tabId, 'Runtime.evaluate', {
+                      expression:
+                        'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))',
+                      awaitPromise: true,
+                    })
+                    .catch(() => {});
+                  await Promise.race([frames, new Promise((r) => setTimeout(r, 300))]);
+                } else {
+                  await new Promise((r) => setTimeout(r, 25));
+                }
+              } catch (rafErr) {
+                console.warn('rAF settle wait failed (capturing anyway):', rafErr);
               }
-            } catch (rafErr) {
-              console.warn('rAF settle wait failed (capturing anyway):', rafErr);
-            }
-            const metrics: any = await cdpSessionManager.sendCommand(
-              tabId,
-              'Page.getLayoutMetrics',
-              {},
-            );
+            };
+            const [, metrics] = await Promise.all([
+              waitForSettle(),
+              cdpSessionManager.sendCommand<CdpPageLayoutMetricsResult>(
+                tabId,
+                'Page.getLayoutMetrics',
+                {},
+              ),
+            ]);
             const viewport = metrics?.cssVisualViewport ||
               metrics?.cssLayoutViewport ||
               metrics?.layoutViewport ||
@@ -958,8 +676,17 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               maxWidth: args.maxWidth,
               maxDimension: args.maxDimension,
               maxPixels: args.maxPixels,
-              highClarity: args.highClarity === true,
+              highClarity: args.highClarity,
+              resolution: args.resolution,
             });
+            const knownDpr = preCaptureState?.dpr;
+            const cdpClipScale =
+              !saveRequested &&
+              typeof knownDpr === 'number' &&
+              Number.isFinite(knownDpr) &&
+              knownDpr > 0
+                ? Math.max(0.1, Math.min(1, previewSize.scale / knownDpr))
+                : 1;
 
             const captureParams = {
               format: cdpFormat,
@@ -971,45 +698,21 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                 y: viewport.pageY || 0,
                 width: clientWidth,
                 height: clientHeight,
-                scale: 1,
+                scale: cdpClipScale,
               },
             };
-            // A clipped compositor capture can stall; Jev must reach the existing fallback promptly.
-            let shot: any;
-            if (isJevVision) {
-              shot = await cdpSessionManager.sendDebuggerCommand(
-                tabId,
-                'Page.captureScreenshot',
-                captureParams,
-                1500,
-              );
-            } else if (tab.active === false) {
-              try {
-                shot = await cdpSessionManager.sendDebuggerCommand(
-                  tabId,
-                  'Page.captureScreenshot',
-                  captureParams,
-                  BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS,
-                );
-              } catch (warmupError) {
-                const message =
-                  warmupError instanceof Error ? warmupError.message : String(warmupError);
-                if (!message.includes('CDP_SEND_TIMEOUT')) throw warmupError;
-                results.cdpCaptureWarmupRetry = true;
-                shot = await cdpSessionManager.sendDebuggerCommand(
-                  tabId,
-                  'Page.captureScreenshot',
-                  captureParams,
-                  BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS,
-                );
-              }
-            } else {
-              shot = await cdpSessionManager.sendCommand(
-                tabId,
-                'Page.captureScreenshot',
-                captureParams,
-              );
-            }
+            const shot: CdpPageCaptureScreenshotResult =
+              tab.active === false
+                ? await this.withBackgroundCompositorWakeup(tabId, () =>
+                    this.sendBoundedCaptureScreenshot(tabId, captureParams, () => {
+                      results.cdpCaptureWarmupRetry = true;
+                    }),
+                  )
+                : await cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
+                    tabId,
+                    'Page.captureScreenshot',
+                    captureParams,
+                  );
             const base64Data = typeof shot?.data === 'string' ? shot.data : '';
             if (!base64Data) {
               throw new Error('CDP Page.captureScreenshot returned empty data');
@@ -1047,22 +750,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                   await Promise.race([frames, new Promise((r) => setTimeout(r, 300))]);
                 }
               } catch {}
-              const retryCapture = cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
-                format: cdpFormat,
-                quality: cdpQuality,
-                captureBeyondViewport: false,
-                fromSurface: true,
-                clip: {
-                  x: viewport.pageX || 0,
-                  y: viewport.pageY || 0,
-                  width: clientWidth,
-                  height: clientHeight,
-                  scale: 1,
+              const retryCapture = cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
+                tabId,
+                'Page.captureScreenshot',
+                {
+                  format: cdpFormat,
+                  quality: cdpQuality,
+                  captureBeyondViewport: false,
+                  fromSurface: true,
+                  clip: {
+                    x: viewport.pageX || 0,
+                    y: viewport.pageY || 0,
+                    width: clientWidth,
+                    height: clientHeight,
+                    scale: cdpClipScale,
+                  },
                 },
-              });
+              );
               // Keep the first capture if an optional compositor retry stops acknowledging.
               let retryTimer: ReturnType<typeof setTimeout> | undefined;
-              let retry: any;
+              let retry: CdpPageCaptureScreenshotResult | null | undefined;
               try {
                 retry = await Promise.race([
                   retryCapture,
@@ -1079,7 +786,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               const retryData = typeof retry?.data === 'string' ? retry.data : '';
               if (retryData) {
                 finalImageDataUrl = await normalizeImageToCssDimensions(
-                  `data:${retry.mimeType || targetMimeType};base64,${retryData}`,
+                  `data:${retry?.mimeType || targetMimeType};base64,${retryData}`,
                   previewSize.width,
                   previewSize.height,
                   targetMimeType,
@@ -1109,6 +816,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         // reloads or renderer swaps. One re-inject + retry recovers them;
         // a second failure surfaces as the original error.
         if (!skipPrepareForViewport) {
+          if (fullPage && preCaptureState) {
+            originalScroll = { x: preCaptureState.scrollX, y: preCaptureState.scrollY };
+          }
           didPreparePage = true;
           const prepareResp = await this.sendToHelperWithRetry(tab.id!, {
             action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE,
@@ -1126,32 +836,54 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS,
         });
         pageDetails = assertValidPageDetails(rawPageDetails);
-        originalScroll = { x: pageDetails.currentScrollX, y: pageDetails.currentScrollY };
+        originalScroll ??= { x: pageDetails.currentScrollX, y: pageDetails.currentScrollY };
 
         if (fullPage) {
           this.logInfo('Capturing full page...');
-          const fullCapture = await this._captureFullPage(tab.id!, args, pageDetails, tab.windowId);
+          const fullCapture = await this._captureFullPage(tab.id!, args, pageDetails);
+          try {
+            await restorePreparedPage();
+          } catch (restoreErr) {
+            const message = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+            results.pageRestoreError = message;
+            console.error('Failed to restore page after full-page screenshot:', restoreErr);
+          }
           finalImageDataUrl = fullCapture.dataUrl;
           finalImageWidthCss = fullCapture.widthCss;
           finalImageHeightCss = fullCapture.heightCss;
           capturedDocWidth = fullCapture.originalCaptureWidth;
           capturedDocHeight = fullCapture.originalCaptureHeight;
+          viewportScale = fullCapture.previewScale ?? 1;
+          fullPagePreviewFitted = fullCapture.previewScale !== undefined;
           fullResolutionPngDataUrl = fullCapture.fullResolutionDataUrl;
+          Object.assign(results, fullCapture.coverage);
         } else if (selector || typeof args.targetIndex === 'number') {
           this.logInfo(`Capturing element (selector=${selector}, targetIndex=${args.targetIndex})`);
           const elementCapture = await this._captureElement(
             tab.id!,
             args,
             pageDetails.devicePixelRatio,
-            tab.windowId,
+            async () => {
+              if (!pageStateProbeAvailable) return;
+              try {
+                preCaptureState = await readScreenshotPageState(tab.id!);
+              } catch (refreshErr) {
+                pageStateProbeAvailable = false;
+                preCaptureState = undefined;
+                console.warn(
+                  'Failed to refresh screenshot baseline after element scroll:',
+                  refreshErr,
+                );
+              }
+            },
           );
           finalImageDataUrl = elementCapture.dataUrl;
           finalImageWidthCss = elementCapture.widthCss;
           finalImageHeightCss = elementCapture.heightCss;
           elementCropOrigin = { x: elementCapture.originX, y: elementCapture.originY };
           elementOriginalCrop = {
-            width: (elementCapture as any).originalCropWidth,
-            height: (elementCapture as any).originalCropHeight,
+            width: elementCapture.originalCropWidth,
+            height: elementCapture.originalCropHeight,
           };
           fullResolutionPngDataUrl = elementCapture.fullResolutionDataUrl;
         } else {
@@ -1180,12 +912,18 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       }
 
       // Fit the model-facing preview to an aspect-ratio-preserving vision budget.
-      if (finalImageWidthCss && finalImageHeightCss && finalImageDataUrl) {
+      if (
+        !fullPagePreviewFitted &&
+        finalImageWidthCss &&
+        finalImageHeightCss &&
+        finalImageDataUrl
+      ) {
         const fitted = fitScreenshotToBudget(finalImageWidthCss, finalImageHeightCss, {
           maxWidth: args.maxWidth,
           maxDimension: args.maxDimension,
           maxPixels: args.maxPixels,
-          highClarity: args.highClarity === true,
+          highClarity: args.highClarity,
+          resolution: args.resolution,
         });
         if (fitted.width !== finalImageWidthCss || fitted.height !== finalImageHeightCss) {
           const targetW = fitted.width;
@@ -1213,7 +951,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       // 1.5. Coordinate reference grid overlay
       if ((args.grid === true || typeof args.grid === 'string') && finalImageDataUrl) {
         try {
-          const gridStyle = typeof args.grid === 'string' ? (args.grid as any) : 'ruler';
+          const gridStyle = typeof args.grid === 'string' ? args.grid : 'ruler';
           // Output canvas is 1:1 normalized to CSS pixels, so effective DPR is 1
           finalImageDataUrl = await overlayCoordinateGrid(
             finalImageDataUrl,
@@ -1243,34 +981,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (finalImageDataUrl && preCaptureState) {
         if (pageStateProbeAvailable) {
           captureState = await readScreenshotPageState(tab.id!);
-        } else if (isJevVision) {
-          const fallback = await executeInPage(
-            { tabId: tab.id! },
-            'inPageGetScrollState',
-            [],
-          ).catch(() => null);
-          const state = fallback?.[0]?.result;
-          const documentId = fallback?.[0]?.documentId || state?.documentId;
-          if (state && documentId) {
-            captureState = {
-              documentId,
-              documentURL: state.documentURL,
-              width: state.viewportWidth,
-              height: state.viewportHeight,
-              dpr: 1,
-              scrollX: state.scrollX,
-              scrollY: state.scrollY,
-              domRevision: -1,
-              observerInitializedNow: true,
-            };
-          }
         }
         if (!captureState) {
           throw new Error('Failed to capture post-screenshot page state');
         }
         assertScreenshotCaptureStable(preCaptureState, captureState, {
-          allowScrollChange: fullPage,
-          compareDpr: false,
+          allowInnerWidthChange: fullPage,
         });
         if (coordinateValidationSupported) {
           if (captureState.observerInitializedNow) {
@@ -1278,8 +994,10 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             coordinateValidationUnsupportedReason =
               'DOM mutation observer continuity was lost during capture';
           } else if (preDomRevision === undefined || captureState.domRevision !== preDomRevision) {
-            throw new Error(
+            throw new ScreenshotDomChangedError(
               `DOM changed during screenshot capture: pre=${preDomRevision ?? 'unknown'} post=${captureState.domRevision}`,
+              tab.id!,
+              preCaptureState,
             );
           } else {
             captureDomRevision = captureState.domRevision;
@@ -1287,106 +1005,18 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
       }
 
-      if (isJevVision && finalImageDataUrl && captureState) {
-        const postSigRes = await executeInPage(
-          { tabId: tab.id! },
-          'inPageDetectPerceptiveSignature',
-          [],
-        ).catch(() => null);
-        const postSig = postSigRes?.[0]?.result;
-        const postSigDocId = postSigRes?.[0]?.documentId;
-        const postUrl = postSig?.url || captureState.documentURL || tab.url || '';
-
-        if (!postSig || !postUrl) {
-          throw new Error(
-            'Failed to capture post-screenshot verification probes for TypeSafe Jev vision frame',
-          );
-        }
-
-        if (postSigDocId && postSigDocId !== captureState.documentId) {
-          throw new Error(
-            `Document changed during screenshot probes: state="${captureState.documentId}" signature="${postSigDocId}"`,
-          );
-        }
-
-        if (preUrl !== postUrl) {
-          throw new Error(
-            `Page URL changed during screenshot capture: pre="${preUrl}" vs post="${postUrl}"`,
-          );
-        }
-
-        if (preSig && postSig) {
-          const sigDrift = diffPerceptiveSignatures(preSig, postSig);
-          if (sigDrift) {
-            throw new Error(`Perceptive signature changed during screenshot capture: ${sigDrift}`);
-          }
-        }
-
-        const preferredMime = args.format === 'png' ? 'image/png' : 'image/jpeg';
-        const jevImg = await prepareImageForJevVision(finalImageDataUrl, {
-          preferredFormat: preferredMime,
-          quality: qualityFraction,
-        });
-        finalImageDataUrl = jevImg.dataUrl;
-        finalImageWidthCss = jevImg.width;
-        finalImageHeightCss = jevImg.height;
-
-        const isRoiOrElement = Boolean(elementCropOrigin);
-        const cropW =
-          elementOriginalCrop?.width ?? (isRoiOrElement ? finalImageWidthCss : undefined);
-        const cropH =
-          elementOriginalCrop?.height ?? (isRoiOrElement ? finalImageHeightCss : undefined);
-        const viewportWidth = captureState.width;
-        const viewportHeight = captureState.height;
-        const captureMode: 'viewport' | 'fullpage' | 'element' = isRoiOrElement
-          ? 'element'
-          : 'viewport';
-        const scrollX = captureState.scrollX;
-        const scrollY = captureState.scrollY;
-
-        const documentId = captureState.documentId;
-        const frameUrl = postSig?.url || postUrl || tab.url || '';
-
-        const visionFrameId =
-          'vf_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
-        const frame = screenshotContextManager.createVisionFrame({
-          id: visionFrameId,
-          tabId: tab.id!,
-          url: frameUrl,
-          documentId,
-          title: tab.title,
-          width: jevImg.width,
-          height: jevImg.height,
-          contentWidth: jevImg.contentWidth,
-          contentHeight: jevImg.contentHeight,
-          padX: jevImg.padX,
-          padY: jevImg.padY,
-          scaleRatio: jevImg.scaleRatio,
-          viewportWidth,
-          viewportHeight,
-          scrollX,
-          scrollY,
-          devicePixelRatio: captureState.dpr,
-          captureMode,
-          originX: elementCropOrigin?.x,
-          originY: elementCropOrigin?.y,
-          cropWidth: cropW,
-          cropHeight: cropH,
-          perceptiveSignature: postSig,
-        });
-
-        jevVisionFrame = {
-          id: frame.id,
-          width: frame.width,
-          height: frame.height,
-        };
-      } else {
-        // Update screenshot context for coordinate scaling by tools like chrome_computer
+      {
+        // Update the context used by screenshot-coordinate actions.
         try {
           if (typeof finalImageWidthCss === 'number' && typeof finalImageHeightCss === 'number') {
             let hostname = '';
+            let origin = '';
             try {
-              hostname = tab.url ? new URL(tab.url).hostname : '';
+              if (tab.url) {
+                const parsed = new URL(tab.url);
+                hostname = parsed.hostname;
+                origin = parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+              }
             } catch {
               // ignore
             }
@@ -1432,6 +1062,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               originY: elementCropOrigin?.y,
               devicePixelRatio: captureState?.dpr,
               hostname,
+              origin: origin || undefined,
+              url: tab.url,
               documentId: captureState?.documentId,
               scrollX,
               scrollY,
@@ -1500,32 +1132,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
       }
     } catch (error) {
+      if (error instanceof ScreenshotDomChangedError) throw error;
       logUnexpectedToolError('Error during screenshot execution:', error);
-      return createErrorResponse(
-        `Screenshot error: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
-      );
+      return createErrorResponse(formatErrorForAgent(error, { context: 'Screenshot error' }));
     } finally {
       // 3. Reset page only if we prepared it
       if (didPreparePage) {
         try {
-          // Only include scroll position if we successfully captured it
-          const resetMessage: Record<string, unknown> = {
-            action: TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE,
-          };
-          if (originalScroll) {
-            resetMessage.scrollX = originalScroll.x;
-            resetMessage.scrollY = originalScroll.y;
-          }
-          await this.sendToHelperWithRetry(tab.id!, resetMessage);
+          await restorePreparedPage();
+          delete results.pageRestoreError;
         } catch (err) {
-          console.warn('Failed to reset page, tab might have closed:', err);
+          const message = err instanceof Error ? err.message : String(err);
+          results.pageRestoreError = message;
+          console.error('Failed to reset page after screenshot:', err);
         }
       }
 
       // 4. Remove Set-of-Mark overlay if we injected it for screenshot
       if (didInjectSoM && tab.id) {
         try {
-          const { inPageRemoveHighlights } = await import('./dom-indexer');
+          const { inPageRemoveHighlights } = await import('./dom-indexer/highlights');
           await this.safeExecuteScript(tab.id, {
             target: { tabId: tab.id, allFrames: true },
             func: inPageRemoveHighlights,
@@ -1541,16 +1167,16 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let finalBase64 =
       results.base64 ||
       (finalImageDataUrl ? finalImageDataUrl.replace(/^data:[^;]+;base64,/, '') : undefined);
-    let finalMime: 'image/png' | 'image/jpeg' = isJevVision
-      ? args.format === 'png'
-        ? 'image/png'
-        : 'image/jpeg'
-      : format === 'png'
-        ? 'image/png'
-        : 'image/jpeg';
+    let finalMime: 'image/png' | 'image/jpeg' = format === 'png' ? 'image/png' : 'image/jpeg';
     let isThumbnailFinal = false;
 
-    if (!isJevVision && finalBase64 && finalBase64.length > 450 * 1024 && finalImageDataUrl) {
+    if (
+      finalMime === 'image/jpeg' &&
+      args.quality === undefined &&
+      finalBase64 &&
+      finalBase64.length > 450 * 1024 &&
+      finalImageDataUrl
+    ) {
       try {
         const isHighClarity =
           args.highClarity === true || fullPage === true || Boolean(results.roi);
@@ -1569,7 +1195,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             fullPage && !results.roi ? Boolean(args.allowDimensionScaling) : !isHighClarity,
         });
         finalBase64 = compressed.dataUrl.replace(/^data:[^;]+;base64,/, '');
-        finalMime = compressed.mimeType as any;
+        finalMime =
+          compressed.mimeType === 'image/png'
+            ? 'image/png'
+            : compressed.mimeType === 'image/jpeg'
+              ? 'image/jpeg'
+              : finalMime;
         if (compressed.wasDownscaled) {
           isThumbnailFinal = true;
           finalImageWidthCss = compressed.width;
@@ -1656,13 +1287,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     delete results.base64;
     const base64Data = finalBase64;
 
-    const returnContent: any[] = [
+    const returnContent: ToolResult['content'] = [
       {
         type: 'text',
         text: JSON.stringify({
           success: true,
           message: `Screenshot [${name}] captured successfully`,
-          ...(jevVisionFrame ? { visionFrame: jevVisionFrame } : {}),
           ...captureMetadata,
           tabId: tab.id,
           url: scrubUrl(tab.url || ''),
@@ -1716,13 +1346,6 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         data: finalBase64,
         mimeType: finalMime,
       });
-      screenshotRingBuffer.push({
-        tabId: tab.id!,
-        mimeType: finalMime,
-        width: finalImageWidthCss || 800,
-        height: finalImageHeightCss || 600,
-        dataBase64: finalBase64,
-      });
     }
 
     return {
@@ -1746,20 +1369,24 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
    * helper once and retry (stale isolated-world listener after extension
    * reload is the common case).
    */
-  private async sendToHelperWithRetry(tabId: number, message: any): Promise<any> {
+  private async sendToHelperWithRetry(
+    tabId: number,
+    message: object,
+  ): Promise<ScreenshotHelperResponse> {
+    const helperMessage = message as ScreenshotHelperMessage;
     const allFrames =
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE ||
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE ||
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE;
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE ||
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE ||
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE;
     const frames = allFrames ? await this.getScreenshotFrames(tabId) : [{ frameId: 0 }];
     const send = async () => {
       const settled = await Promise.allSettled(
         frames.map((frame) =>
           this.sendMessageToTab(
             tabId,
-            message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE &&
+            helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE &&
               frame.frameId !== 0
-              ? { action: message.action }
+              ? { action: helperMessage.action }
               : message,
             frame.frameId,
           ),
@@ -1772,30 +1399,42 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (failed) throw failed.reason;
       return (
         settled[frames.findIndex((frame) => frame.frameId === 0)] as
-          PromiseFulfilledResult<any> | undefined
+          PromiseFulfilledResult<ScreenshotHelperResponse> | undefined
       )?.value;
     };
     try {
-      return await send();
+      const firstResult = await send();
+      if (firstResult === undefined) {
+        throw new Error(`screenshot helper returned no response for ${helperMessage.action}`);
+      }
+      return firstResult;
     } catch (firstErr) {
       console.warn(
-        `screenshot helper no answer for ${message?.action}; re-injecting once`,
+        `screenshot helper no answer for ${helperMessage.action}; re-injecting once`,
         firstErr instanceof Error ? firstErr.message : firstErr,
       );
-      await this.injectScreenshotHelper(tabId);
+      await this.injectScreenshotHelper(tabId, true);
       await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
-      return send();
+      const retriedResult = await send();
+      if (retriedResult === undefined) {
+        throw new Error(`screenshot helper returned no response for ${helperMessage.action}`);
+      }
+      return retriedResult;
     }
   }
 
   private async getScreenshotFrames(tabId: number) {
     const frames = await chrome.webNavigation?.getAllFrames?.({ tabId });
     return frames?.length
-      ? frames.filter((frame) => !isRestrictedChromeUrl(frame.url))
+      ? frames.filter(
+          (frame) =>
+            (!frame.documentLifecycle || frame.documentLifecycle === 'active') &&
+            !isRestrictedChromeUrl(frame.url),
+        )
       : [{ frameId: 0 }];
   }
 
-  private async injectScreenshotHelper(tabId: number): Promise<void> {
+  private async injectScreenshotHelper(tabId: number, force = false): Promise<void> {
     const frames = await this.getScreenshotFrames(tabId);
     await Promise.all(
       frames.map((frame) =>
@@ -1803,7 +1442,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         this.injectContentScript(
           tabId,
           ['inject-scripts/screenshot-helper.js'],
-          false,
+          force,
           'ISOLATED',
           true,
           [frame.frameId],
@@ -1812,20 +1451,220 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     );
   }
 
+  private activeBackgroundCaptureCounts = new Map<
+    number,
+    { count: number; screencastStarted: boolean }
+  >();
+
+  private async withBackgroundCompositorWakeup<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+    const existing = this.activeBackgroundCaptureCounts.get(tabId);
+    if (existing && existing.count > 0) {
+      existing.count += 1;
+      try {
+        return await fn();
+      } finally {
+        existing.count -= 1;
+        if (existing.count <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
+      }
+    }
+
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    let screencastStarted = false;
+    const state = { count: 1, screencastStarted: false };
+    this.activeBackgroundCaptureCounts.set(tabId, state);
+    try {
+      try {
+        await cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.startScreencast',
+          BACKGROUND_SCREENCAST_WAKEUP_PARAMS,
+          BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS,
+        );
+        screencastStarted = true;
+        state.screencastStarted = true;
+      } catch {
+        // Best-effort compositor wake-up; continue with bounded capture if unavailable.
+      }
+      return await fn();
+    } finally {
+      state.count -= 1;
+      if (state.count <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
+      if (screencastStarted) {
+        await cdpSessionManager
+          .sendDebuggerCommand(
+            tabId,
+            'Page.stopScreencast',
+            {},
+            BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS,
+          )
+          .catch(() => {});
+      }
+    }
+  }
+
+  private async withFullPageCaptureSession<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (tab?.active !== false) {
+      return fn();
+    }
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    return cdpSessionManager.withSession(tabId, 'screenshot-fullpage', () =>
+      this.withBackgroundCompositorWakeup(tabId, fn),
+    );
+  }
+
+  private activeBeyondViewportSessionTabs = new Set<number>();
+
+  private async withBeyondViewportCaptureSession<T>(
+    tabId: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (this.activeBeyondViewportSessionTabs.has(tabId)) {
+      return fn();
+    }
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    this.activeBeyondViewportSessionTabs.add(tabId);
+    try {
+      return await cdpSessionManager.withSession(tabId, 'screenshot-fullpage-cdp', fn);
+    } finally {
+      this.activeBeyondViewportSessionTabs.delete(tabId);
+    }
+  }
+
+  private async captureBeyondViewportPng(
+    tab: chrome.tabs.Tab,
+    clip: ScreenshotCaptureClip,
+  ): Promise<string> {
+    if (typeof tab.id !== 'number') {
+      throw new Error('Cannot capture beyond viewport without a valid tab ID');
+    }
+    const tabId = tab.id;
+    const isBackground = tab.active === false;
+    const params = {
+      format: 'png',
+      captureBeyondViewport: true,
+      fromSurface: true,
+      clip,
+    };
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    const runCapture = async () => {
+      if (!isBackground) {
+        return cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.captureScreenshot',
+          params,
+          ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS,
+        );
+      }
+      if (this.activeBackgroundCaptureCounts.get(tabId)?.screencastStarted) {
+        return cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.captureScreenshot',
+          params,
+          BACKGROUND_BEYOND_CAPTURE_TIMEOUT_MS,
+        );
+      }
+      return this.sendBoundedCaptureScreenshot(tabId, params);
+    };
+
+    const shot: CdpPageCaptureScreenshotResult =
+      this.activeBackgroundCaptureCounts.has(tabId) ||
+      this.activeBeyondViewportSessionTabs.has(tabId)
+        ? await runCapture()
+        : await cdpSessionManager.withSession(tabId, 'screenshot-fullpage-cdp', () =>
+            isBackground ? this.withBackgroundCompositorWakeup(tabId, runCapture) : runCapture(),
+          );
+    if (!shot?.data) {
+      throw new Error('CDP beyond-viewport captureScreenshot returned empty data');
+    }
+    await this.assertCaptureTargetStable(tab, false);
+    return `data:image/png;base64,${shot.data}`;
+  }
+
+  private async sendBoundedCaptureScreenshot(
+    tabId: number,
+    params: Record<string, unknown>,
+    onWarmupTimeout?: () => void,
+  ): Promise<CdpPageCaptureScreenshotResult> {
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    try {
+      return await cdpSessionManager.sendDebuggerCommand<CdpPageCaptureScreenshotResult>(
+        tabId,
+        'Page.captureScreenshot',
+        params,
+        BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS,
+      );
+    } catch (warmupError) {
+      const message = warmupError instanceof Error ? warmupError.message : String(warmupError);
+      if (!message.includes('CDP_SEND_TIMEOUT')) throw warmupError;
+      onWarmupTimeout?.();
+      return await cdpSessionManager.sendDebuggerCommand<CdpPageCaptureScreenshotResult>(
+        tabId,
+        'Page.captureScreenshot',
+        params,
+        BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS,
+      );
+    }
+  }
+
+  private async readCdpViewportClip(tabId: number, bounded = true) {
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    const metrics = bounded
+      ? await cdpSessionManager.sendDebuggerCommand<CdpPageLayoutMetricsResult>(
+          tabId,
+          'Page.getLayoutMetrics',
+          {},
+          1000,
+        )
+      : await cdpSessionManager.sendCommand<CdpPageLayoutMetricsResult>(
+          tabId,
+          'Page.getLayoutMetrics',
+          {},
+        );
+    const viewport = metrics?.cssVisualViewport ?? metrics?.cssLayoutViewport;
+    const width = Math.round(viewport?.clientWidth ?? 0);
+    const height = Math.round(viewport?.clientHeight ?? 0);
+    const x = Number(viewport?.pageX);
+    const y = Number(viewport?.pageY);
+    if (![width, height, x, y].every(Number.isFinite) || width <= 0 || height <= 0) {
+      throw new Error(`Screenshot could not resolve CSS viewport metrics for tab ${tabId}`);
+    }
+    return { x, y, width, height, scale: 1 };
+  }
+
   private async captureTabPng(tab: chrome.tabs.Tab): Promise<string> {
-    if (!tab.active && tab.id) {
+    let targetIsActive = tab.active === true;
+    if (targetIsActive && tab.id && tab.windowId !== undefined) {
+      if (typeof chrome.tabs.query === 'function') {
+        const activeTab = await chrome.tabs
+          .query({ active: true, windowId: tab.windowId })
+          .then((tabs) => tabs[0])
+          .catch(() => undefined);
+        targetIsActive = activeTab?.id === tab.id;
+      }
+    }
+    if (!targetIsActive && tab.id) {
       // For background tabs, captureVisibleTab would capture whatever tab is currently active
       // in the window, causing an active window data leak. Use CDP Page.captureScreenshot instead.
       const tabId = tab.id;
       const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-      const shot: any = await cdpSessionManager.withSession(tabId, 'screenshot-bg', async () => {
-        return await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
+      const captureSlice = async () => {
+        const clip = await this.readCdpViewportClip(tabId);
+        return await this.sendBoundedCaptureScreenshot(tabId, {
           format: 'png',
+          captureBeyondViewport: false,
           fromSurface: true,
+          clip,
         });
-      });
+      };
+      const shot: CdpPageCaptureScreenshotResult = this.activeBackgroundCaptureCounts.has(tabId)
+        ? await captureSlice()
+        : await cdpSessionManager.withSession(tabId, 'screenshot-bg', () =>
+            this.withBackgroundCompositorWakeup(tabId, captureSlice),
+          );
       if (!shot?.data)
         throw new Error('CDP captureScreenshot returned empty data for background tab');
+      await this.assertCaptureTargetStable(tab, false);
       return `data:image/png;base64,${shot.data}`;
     }
 
@@ -1834,7 +1673,53 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
         : await chrome.tabs.captureVisibleTab({ format: 'png' });
     if (!dataUrl) throw new Error('captureVisibleTab returned empty image');
+    await this.assertCaptureTargetStable(tab, true);
     return dataUrl;
+  }
+
+  /**
+   * captureVisibleTab has no tab id argument. If the active tab or the target
+   * document changes between the pre-check and the capture, the returned image
+   * belongs to another page. Never return that image as the target's screenshot.
+   */
+  private async assertCaptureTargetStable(tab: chrome.tabs.Tab, requireActive: boolean) {
+    const tabId = tab.id;
+    if (typeof tabId !== 'number') return;
+    if (typeof chrome === 'undefined' || typeof chrome.tabs?.get !== 'function') return;
+
+    let current: chrome.tabs.Tab | undefined;
+    try {
+      current = await chrome.tabs.get(tabId);
+    } catch {
+      return;
+    }
+    if (!current) return;
+    if (current.id !== tabId) {
+      throw new Error(`Screenshot target tab ${tabId} changed during capture`);
+    }
+    if (tab.url && current.url && current.url !== tab.url) {
+      throw new Error(
+        `Screenshot target tab ${tabId} navigated during capture (${scrubUrl(tab.url)} -> ${scrubUrl(current.url)})`,
+      );
+    }
+
+    if (
+      requireActive &&
+      typeof tab.windowId === 'number' &&
+      typeof chrome.tabs.query === 'function'
+    ) {
+      let activeTab: chrome.tabs.Tab | undefined;
+      try {
+        activeTab = (await chrome.tabs.query({ active: true, windowId: tab.windowId }))[0];
+      } catch {
+        return;
+      }
+      if (activeTab && activeTab.id !== tabId) {
+        throw new Error(
+          `Screenshot target tab ${tabId} is no longer active (active tab is ${activeTab.id})`,
+        );
+      }
+    }
   }
 
   /**
@@ -1847,13 +1732,19 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       try {
         return await this.captureTabPng(tab);
       } catch (err) {
+        const errorMessage =
+          err instanceof Error
+            ? err.message
+            : err &&
+                typeof err === 'object' &&
+                typeof (err as { message?: unknown }).message === 'string'
+              ? String((err as { message?: string }).message)
+              : '';
         const isQuota =
-          err &&
-          typeof err === 'object' &&
-          typeof (err as any).message === 'string' &&
-          ((err as any).message.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND') ||
-            (err as any).message.includes('quota') ||
-            (err as any).message.includes('Quota'));
+          errorMessage.length > 0 &&
+          (errorMessage.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND') ||
+            errorMessage.includes('quota') ||
+            errorMessage.includes('Quota'));
         if (isQuota && attempt < maxRetries) {
           this.logInfo(
             `captureVisibleTab quota limit hit (attempt ${attempt + 1}/${maxRetries}), backing off ${delay}ms`,
@@ -1868,402 +1759,37 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     throw new Error('captureVisibleTab quota exceeded after retries');
   }
 
-  async _captureElement(
+  private readonly captureTransport: ScreenshotCaptureTransport = {
+    sendHelperMessage: (tabId, message) => this.sendToHelperWithRetry(tabId, message),
+    sendMessage: (tabId, message) => this.sendMessageToTab(tabId, message),
+    captureTabPng: (tab) => this.captureTabPngWithRetry(tab),
+    captureBeyondViewportPng: (tab, clip) => this.captureBeyondViewportPng(tab, clip),
+    withCaptureSession: (tabId, fn) => this.withFullPageCaptureSession(tabId, fn),
+    withBeyondViewportSession: (tabId, fn) => this.withBeyondViewportCaptureSession(tabId, fn),
+    logInfo: (message) => this.logInfo(message),
+  };
+
+  _captureElement(
     tabId: number,
     options: ScreenshotToolParams,
     pageDpr: number,
-    windowId?: number,
-  ): Promise<{
-    dataUrl: string;
-    widthCss: number;
-    heightCss: number;
-    originX: number;
-    originY: number;
-    originalCropWidth?: number;
-    originalCropHeight?: number;
-    fullResolutionDataUrl?: string;
-  }> {
-    let cropRectPx: { x: number; y: number; width: number; height: number };
-    let dpr = pageDpr || 1;
-
-    if (typeof options.targetIndex === 'number') {
-      const results = await executeInPage({ tabId, allFrames: true }, 'inPageGetIndexCropRect', [
-        options.targetIndex,
-        options.padding ?? 0,
-        options.expandSearchArea ?? options.autoExpand ?? true,
-      ]);
-      const match = results?.find((r) => r.result?.success);
-      const outcome = match?.result;
-      if (!outcome?.success || !outcome.rect) {
-        throw new Error(
-          outcome?.error || `Element with index [${options.targetIndex}] not found for screenshot`,
-        );
-      }
-      dpr = outcome.devicePixelRatio || pageDpr || 1;
-      cropRectPx = {
-        x: Math.round(outcome.rect.x * dpr),
-        y: Math.round(outcome.rect.y * dpr),
-        width: Math.round(outcome.rect.width * dpr),
-        height: Math.round(outcome.rect.height * dpr),
-      };
-    } else {
-      const elementDetails = await this.sendToHelperWithRetry(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS,
-        selector: options.selector,
-      });
-
-      dpr = elementDetails.devicePixelRatio || pageDpr || 1;
-      const pad = Math.max(0, options.padding ?? 0);
-      cropRectPx = {
-        x: Math.max(0, Math.round((elementDetails.rect.x - pad) * dpr)),
-        y: Math.max(0, Math.round((elementDetails.rect.y - pad) * dpr)),
-        width: Math.round((elementDetails.rect.width + pad * 2) * dpr),
-        height: Math.round((elementDetails.rect.height + pad * 2) * dpr),
-      };
-    }
-
-    // Re-align Set-of-Mark visual badges overlay after implicit scrollIntoView (for targetIndex and selector)
-    const enableSoM =
-      options.som === true || options.highlight === true || options.setOfMark === true;
-    if (enableSoM) {
-      try {
-        await executeInPage({ tabId, allFrames: true }, 'inPageRealignHighlights', []);
-      } catch {}
-    }
-
-    // Small delay to ensure element is fully rendered after scrollIntoView
-    await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
-
-    const targetTab = await Promise.resolve(
-      typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
-    ).catch(() => null);
-    const visibleCaptureDataUrl = targetTab
-      ? await this.captureTabPngWithRetry(targetTab)
-      : typeof windowId === 'number'
-        ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
-        : await chrome.tabs.captureVisibleTab({ format: 'png' });
-    if (!visibleCaptureDataUrl) {
-      throw new Error('Failed to capture visible tab for element cropping');
-    }
-
-    // DPR 1:1 Normalization: enforce output dimensions to exact CSS pixel dimensions
-    const zoom =
-      typeof options.zoom === 'number' && Number.isFinite(options.zoom) && options.zoom > 0
-        ? options.zoom
-        : 1;
-    const baseWidth = Math.max(1, Math.round(cropRectPx.width / dpr));
-    const baseHeight = Math.max(1, Math.round(cropRectPx.height / dpr));
-    const rawWidthCss = options.width ?? Math.round(baseWidth * zoom);
-    const rawHeightCss = options.height ?? Math.round(baseHeight * zoom);
-    const { width: finalWidthCss, height: finalHeightCss } = clampCanvasDimensions(
-      rawWidthCss,
-      rawHeightCss,
+    onTargetPositioned?: () => Promise<void>,
+  ) {
+    return captureElementScreenshot(
+      this.captureTransport,
+      tabId,
+      options,
+      pageDpr,
+      onTargetPositioned,
     );
-
-    const croppedCanvas = new OffscreenCanvas(finalWidthCss, finalHeightCss);
-    const ctx = croppedCanvas.getContext('2d');
-    if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
-
-    const rawImg = await createImageBitmapFromUrl(visibleCaptureDataUrl);
-    try {
-      ctx.drawImage(
-        rawImg,
-        cropRectPx.x,
-        cropRectPx.y,
-        cropRectPx.width,
-        cropRectPx.height,
-        0,
-        0,
-        finalWidthCss,
-        finalHeightCss,
-      );
-
-      const format = options.format === 'png' ? 'png' : 'jpeg';
-      const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-      const qualityFraction =
-        typeof options.quality === 'number'
-          ? Math.max(0, Math.min(1, options.quality / 100))
-          : 0.85;
-
-      const dataUrl = await canvasToDataURL(croppedCanvas, mimeType, qualityFraction);
-      let fullResolutionDataUrl: string | undefined;
-      if (options.savePng === true || options.saveToDisk === true) {
-        const fullCrop = clampCanvasDimensions(cropRectPx.width, cropRectPx.height);
-        const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
-        const fullCtx = fullCanvas.getContext('2d');
-        if (fullCtx) {
-          fullCtx.drawImage(
-            rawImg,
-            cropRectPx.x,
-            cropRectPx.y,
-            cropRectPx.width,
-            cropRectPx.height,
-            0,
-            0,
-            fullCrop.width,
-            fullCrop.height,
-          );
-          fullResolutionDataUrl = await canvasToDataURL(fullCanvas, 'image/png');
-        }
-      }
-      return {
-        dataUrl,
-        widthCss: finalWidthCss,
-        heightCss: finalHeightCss,
-        originX: Math.round(cropRectPx.x / dpr),
-        originY: Math.round(cropRectPx.y / dpr),
-        originalCropWidth: baseWidth,
-        originalCropHeight: baseHeight,
-        ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
-      };
-    } finally {
-      if (typeof (rawImg as any).close === 'function') (rawImg as any).close();
-    }
   }
 
-  /**
-   * Capture full page with GoFullPage-grade industrial features:
-   * - StyleStack fixed/sticky header de-duplication across slices
-   * - Page warmup to trigger lazy loading / IntersectionObserver / skeletons
-   * - Dynamic height change auto-recovery during scrolling
-   * - captureVisibleTab quota error exponential backoff retry
-   * - Safe OffscreenCanvas stitching with max dimension bounds
-   * - DPR 1:1 CSS pixel normalization
-   */
-  async _captureFullPage(
+  _captureFullPage(
     tabId: number,
     options: ScreenshotToolParams,
-    initialPageDetails: any,
-    windowId?: number,
-  ): Promise<{
-    dataUrl: string;
-    widthCss: number;
-    heightCss: number;
-    originalCaptureWidth: number;
-    originalCaptureHeight: number;
-    fullResolutionDataUrl?: string;
-  }> {
-    // 1. Warmup page: quick down-and-up scroll to trigger lazy loading, IntersectionObserver & skeleton screens
-    try {
-      this.logInfo('Warming up page for lazy loading and skeleton rendering...');
-      const warmupResp = await this.sendToHelperWithRetry(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE,
-      });
-      if (warmupResp && typeof warmupResp.totalHeight === 'number' && warmupResp.totalHeight > 0) {
-        initialPageDetails.totalHeight = warmupResp.totalHeight;
-        if (typeof warmupResp.totalWidth === 'number' && warmupResp.totalWidth > 0) {
-          initialPageDetails.totalWidth = warmupResp.totalWidth;
-        }
-      }
-    } catch (warmupErr) {
-      console.warn('Page warmup failed, proceeding with initial dimensions:', warmupErr);
-    }
-
-    const dpr = initialPageDetails.devicePixelRatio || 1;
-    const totalWidthCss = initialPageDetails.totalWidth;
-    let totalHeightCss = initialPageDetails.totalHeight;
-
-    // Apply maximum height limit for infinite scroll pages
-    const maxHeightPx = options.maxHeight || SCREENSHOT_CONSTANTS.MAX_CAPTURE_HEIGHT_PX;
-    let limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
-
-    const totalWidthPx = totalWidthCss * dpr;
-    let totalHeightPx = limitedHeightCss * dpr;
-
-    this.logInfo(
-      `Viewport size: ${initialPageDetails.viewportWidth}x${initialPageDetails.viewportHeight} CSS pixels`,
-    );
-    this.logInfo(
-      `Page dimensions: ${totalWidthCss}x${totalHeightCss} CSS pixels (limited to ${limitedHeightCss} height)`,
-    );
-
-    const viewportHeightCss = initialPageDetails.viewportHeight;
-
-    // Ensure initial scroll position is (0, 0) before slice 0
-    await this.sendMessageToTab(tabId, {
-      action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
-      x: 0,
-      y: 0,
-      scrollDelay: 50,
-    }).catch(() => {});
-
-    const capturedParts: { dataUrl: string; y: number }[] = [];
-    let currentScrollYCss = 0;
-    let capturedHeightPx = 0;
-    let partIndex = 0;
-
-    while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
-      const isLastStep =
-        currentScrollYCss + viewportHeightCss >=
-        limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE;
-
-      this.logInfo(
-        `Capturing part ${partIndex + 1}... (${Math.round((capturedHeightPx / totalHeightPx) * 100)}%) [lastStep: ${isLastStep}]`,
-      );
-
-      // 1. Scroll to slice position FIRST (part 0 skips scroll if already at top)
-      // Executing scroll first triggers scroll events, lazy loading, and sticky header activation
-      if (currentScrollYCss > 0) {
-        const scrollResp = await this.sendMessageToTab(tabId, {
-          action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
-          x: 0,
-          y: currentScrollYCss,
-          scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
-        });
-
-        // 2. Dynamic height change recovery: detect page expansion/collapse between steps
-        if (
-          scrollResp &&
-          typeof scrollResp.totalHeight === 'number' &&
-          Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
-        ) {
-          const diff = scrollResp.totalHeight - totalHeightCss;
-          this.logInfo(
-            `Dynamic height change detected: ${diff > 0 ? '+' : ''}${diff}px (old: ${totalHeightCss}, new: ${scrollResp.totalHeight})`,
-          );
-          totalHeightCss = scrollResp.totalHeight;
-          limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
-          totalHeightPx = limitedHeightCss * dpr;
-        }
-
-        if (scrollResp && typeof scrollResp.newScrollY === 'number') {
-          currentScrollYCss = scrollResp.newScrollY;
-        }
-      }
-
-      // 3. Prepare slice in DOM: GoFullPage StyleStack fixed header hiding / sticky conversion / bottom banner management
-      // Executed AFTER scrolling so elements that become sticky/fixed on scroll are accurately detected and handled
-      await this.sendToHelperWithRetry(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
-        stepIndex: partIndex,
-        isLastStep,
-      }).catch((err) => {
-        console.warn(`prepareSlice failed on step ${partIndex}:`, err);
-      });
-
-      // 4. Ensure rendering after DOM updates
-      await new Promise((resolve) =>
-        setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
-      );
-
-      // 5. Capture with quota retry
-      const targetTab = await Promise.resolve(
-        typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
-      ).catch(() => null);
-      const dataUrl = targetTab
-        ? await this.captureTabPngWithRetry(targetTab)
-        : typeof windowId === 'number'
-          ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
-          : await chrome.tabs.captureVisibleTab({ format: 'png' });
-      if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
-
-      const yOffsetPx = currentScrollYCss * dpr;
-      capturedParts.push({ dataUrl, y: yOffsetPx });
-
-      // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
-      await this.sendMessageToTab(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
-      }).catch(() => {});
-
-      const imgForHeight = await createImageBitmapFromUrl(dataUrl);
-      const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
-      imgForHeight.close?.();
-      capturedHeightPx = yOffsetPx + lastPartEffectiveHeightPx;
-
-      if (capturedHeightPx >= totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) break;
-
-      currentScrollYCss += viewportHeightCss;
-      // Prevent overscrolling past the document height for the next scroll command
-      if (
-        currentScrollYCss > limitedHeightCss - viewportHeightCss &&
-        currentScrollYCss < limitedHeightCss
-      ) {
-        currentScrollYCss = limitedHeightCss - viewportHeightCss;
-      }
-      partIndex++;
-    }
-
-    if (partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
-      this.logInfo(
-        `Reached maximum number of capture parts (${SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS}). This may be an infinite scroll page.`,
-      );
-    }
-    if (totalHeightCss > limitedHeightCss) {
-      this.logInfo(
-        `Page height (${totalHeightCss}px) exceeds maximum capture height (${maxHeightPx / dpr}px). Capturing limited portion.`,
-      );
-    }
-
-    const actualCapturedHeightPx = Math.min(
-      totalHeightPx,
-      capturedHeightPx > 0 ? capturedHeightPx : totalHeightPx,
-    );
-    const capturedHeightCss = Math.max(1, Math.round(actualCapturedHeightPx / dpr));
-    const capturedWidthCss = Math.max(1, Math.round(initialPageDetails.totalWidth));
-
-    this.logInfo('Stitching image with canvas boundary safety...');
-    const finalCanvas = await stitchImages(capturedParts, totalWidthPx, actualCapturedHeightPx);
-
-    // DPR 1:1 Normalization: enforce output dimensions to standard CSS pixels
-    let targetWidthCss = capturedWidthCss;
-    let targetHeightCss = capturedHeightCss;
-
-    if (options.width && !options.height) {
-      targetWidthCss = options.width;
-      const aspectRatio = finalCanvas.height / finalCanvas.width;
-      targetHeightCss = Math.round(targetWidthCss * aspectRatio);
-    } else if (options.height && !options.width) {
-      targetHeightCss = options.height;
-      const aspectRatio = finalCanvas.width / finalCanvas.height;
-      targetWidthCss = Math.round(targetHeightCss * aspectRatio);
-    } else if (options.width && options.height) {
-      targetWidthCss = options.width;
-      targetHeightCss = options.height;
-    }
-
-    const MAX_CANVAS_DIM = 16384;
-    const MAX_CANVAS_AREA = 268435456;
-    if (
-      targetWidthCss > MAX_CANVAS_DIM ||
-      targetHeightCss > MAX_CANVAS_DIM ||
-      targetWidthCss * targetHeightCss > MAX_CANVAS_AREA
-    ) {
-      const dimScale = Math.min(MAX_CANVAS_DIM / targetWidthCss, MAX_CANVAS_DIM / targetHeightCss);
-      const areaScale = Math.sqrt(MAX_CANVAS_AREA / (targetWidthCss * targetHeightCss));
-      const scale = Math.min(dimScale, areaScale);
-      targetWidthCss = Math.max(1, Math.floor(targetWidthCss * scale));
-      targetHeightCss = Math.max(1, Math.floor(targetHeightCss * scale));
-    }
-
-    let outputCanvas: any;
-    if (typeof OffscreenCanvas !== 'undefined') {
-      outputCanvas = new OffscreenCanvas(targetWidthCss, targetHeightCss);
-      const ctx = outputCanvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(finalCanvas, 0, 0, targetWidthCss, targetHeightCss);
-      }
-    } else {
-      outputCanvas = finalCanvas;
-    }
-
-    const format = options.format === 'png' ? 'png' : 'jpeg';
-    const targetMime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const qualityFraction =
-      typeof options.quality === 'number' ? Math.max(0, Math.min(1, options.quality / 100)) : 0.85;
-    const finalDataUrl = await canvasToDataURL(outputCanvas, targetMime, qualityFraction);
-    let fullResolutionDataUrl: string | undefined;
-    if (options.savePng === true || options.saveToDisk === true) {
-      fullResolutionDataUrl = await canvasToDataURL(finalCanvas, 'image/png');
-    }
-
-    return {
-      dataUrl: finalDataUrl,
-      widthCss: targetWidthCss,
-      heightCss: targetHeightCss,
-      originalCaptureWidth: capturedWidthCss,
-      originalCaptureHeight: capturedHeightCss,
-      ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
-    };
+    initialPageDetails: ScreenshotPageDetails,
+  ) {
+    return captureFullPageScreenshot(this.captureTransport, tabId, options, initialPageDetails);
   }
 }
 

@@ -348,20 +348,24 @@ describe('Verification Runner Core Contract', () => {
       }
     });
 
-    it('exports REQUIRED_STEP_NAMES containing all 14 fixed steps', () => {
-      assert.strictEqual(REQUIRED_STEP_NAMES.length, 14);
+    it('includes the 15 release steps and packaged CLI smoke test', () => {
+      assert.strictEqual(REQUIRED_STEP_NAMES.length, 15);
+      assert.ok(REQUIRED_STEP_NAMES.includes('hermes-pytest'));
+      assert.ok(REQUIRED_STEP_NAMES.includes('package-smoke'));
       assert.ok(REQUIRED_STEP_NAMES.includes('node-version-check'));
       assert.ok(REQUIRED_STEP_NAMES.includes('prepare-shared-and-types'));
+      assert.ok(REQUIRED_STEP_NAMES.includes('invariants-check'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-vitest'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-artifacts-check'));
+      assert.ok(findScriptTestFiles().some((file) => file.endsWith('version.test.mjs')));
     });
   });
 
   describe('8. Project directory enumeration helpers', () => {
-    it('finds script syntax check targets including bin/browserpaw.cjs', () => {
+    it('finds syntax targets including the package assembly script', () => {
       const list = findScriptsForSyntaxCheck(repoRoot);
       assert.ok(list.length > 0, 'Should find scripts for syntax check');
-      assert.ok(list.some((f) => f.includes('browserpaw.cjs')));
+      assert.ok(list.some((f) => f.includes('pack-assets.cjs')));
       assert.ok(list.some((f) => f.includes('verify.mjs')));
     });
 
@@ -369,6 +373,25 @@ describe('Verification Runner Core Contract', () => {
       const list = findScriptTestFiles(repoRoot);
       assert.ok(list.length > 0, 'Should find at least 1 script test file');
       assert.ok(list.some((f) => f.includes('verify.test.mjs')));
+    });
+
+    it('finds nested script test files below scripts/', () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-nested-scripts-'));
+      try {
+        fs.mkdirSync(path.join(temp, 'scripts', 'nested', 'deeper'), { recursive: true });
+        fs.writeFileSync(path.join(temp, 'scripts', 'top.test.mjs'), '');
+        fs.writeFileSync(path.join(temp, 'scripts', 'nested', 'deeper', 'child.test.mjs'), '');
+        fs.writeFileSync(path.join(temp, 'scripts', 'nested', 'helper.mjs'), '');
+        const found = findScriptTestFiles(temp).map((file) =>
+          path.relative(temp, file).replace(/\\/g, '/'),
+        );
+        assert.deepStrictEqual(found, [
+          'scripts/nested/deeper/child.test.mjs',
+          'scripts/top.test.mjs',
+        ]);
+      } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
     });
 
     it('finds extension test files', () => {

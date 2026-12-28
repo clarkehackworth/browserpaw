@@ -1,10 +1,31 @@
 import { screenshotContextManager } from './screenshot-context';
 
 const CAPTURE_TTL_MS = 5 * 60 * 1000;
+const VALIDITY_STORAGE_KEY = 'browserpaw_screenshot_validity_v1';
 const SCROLL_COMPARISON_TOLERANCE_CSS_PX = 0.25;
+const MAX_TRACKED_SCROLL_CONTAINERS = 200;
 
 export const SCREENSHOT_CAPTURE_VALIDATION_BOUNDARY =
-  'DOM, document, viewport, DPR, scroll, and stylesheet DOM mutations only; canvas-only or pure-CSS animation without DOM mutations and cross-origin frame DOM are not fully observable';
+  'DOM, document, viewport, DPR, page and inner-container scroll, and stylesheet DOM mutations only; canvas-only or pure-CSS animation without DOM mutations and cross-origin frame DOM are not fully observable';
+
+export interface ScreenshotRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenshotScrollContainerState {
+  key: string;
+  scrollTop: number;
+  scrollLeft: number;
+  /**
+   * Viewport-space rect at capture time. Compared at action time so a CSS
+   * transform or layout shift that moves the container (without changing its
+   * scroll offsets) still invalidates stale screenshot coordinates.
+   */
+  rect?: ScreenshotRect;
+}
 
 export interface ScreenshotPageState {
   documentId: string;
@@ -14,6 +35,7 @@ export interface ScreenshotPageState {
   dpr: number;
   scrollX: number;
   scrollY: number;
+  scrollContainers?: ScreenshotScrollContainerState[];
 }
 
 export interface ScreenshotPageStateProbe extends ScreenshotPageState {
@@ -42,8 +64,6 @@ export interface ScreenshotCoordinateBindingOptions {
   tabId: number;
   captureId?: string;
   coordinateSpace?: 'viewport' | 'screenshot';
-  /** Jev vision-frame identity. Kept distinct from the ordinary captureId path. */
-  visionFrameId?: string;
 }
 
 export interface ScreenshotCoordinateBindingValidation {
@@ -54,6 +74,212 @@ export interface ScreenshotCoordinateBindingValidation {
 
 const captures = new Map<string, ScreenshotCaptureRecord>();
 const activeCaptureByTab = new Map<number, string>();
+const locallyModifiedTabs = new Set<number>();
+let validityClearGeneration = 0;
+let validityHydrated = false;
+let validityHydratePromise: Promise<void> | null = null;
+
+function getValiditySessionStorage(): chrome.storage.SessionStorageArea | null {
+  if (
+    typeof chrome !== 'undefined' &&
+    typeof chrome.storage?.session?.get === 'function' &&
+    typeof chrome.storage?.session?.set === 'function'
+  ) {
+    return chrome.storage.session;
+  }
+  return null;
+}
+
+function persistValidityState(): void {
+  const storage = getValiditySessionStorage();
+  if (!storage) return;
+  const now = Date.now();
+  const captureEntries: Array<[string, ScreenshotCaptureRecord]> = [];
+  for (const [captureId, record] of captures.entries()) {
+    if (now - record.capturedAt <= CAPTURE_TTL_MS) {
+      captureEntries.push([captureId, record]);
+    }
+  }
+  const activeEntries: Array<[number, string]> = [];
+  for (const [tabId, captureId] of activeCaptureByTab.entries()) {
+    if (captures.has(captureId)) {
+      activeEntries.push([tabId, captureId]);
+    }
+  }
+  void Promise.resolve(
+    storage.set({
+      [VALIDITY_STORAGE_KEY]: {
+        captures: captureEntries,
+        activeCaptureByTab: activeEntries,
+      },
+    }),
+  ).catch(() => {});
+}
+
+async function hydrateValidityFromSessionStorage(): Promise<void> {
+  const storage = getValiditySessionStorage();
+  if (!storage) {
+    validityHydrated = true;
+    return;
+  }
+  const startGeneration = validityClearGeneration;
+  try {
+    const stored = await storage.get(VALIDITY_STORAGE_KEY);
+    if (validityClearGeneration !== startGeneration) return;
+    const payload = stored?.[VALIDITY_STORAGE_KEY];
+    if (payload && typeof payload === 'object') {
+      const now = Date.now();
+      const storedCaptures = Array.isArray((payload as any).captures)
+        ? ((payload as any).captures as Array<[string, ScreenshotCaptureRecord]>)
+        : [];
+      const storedActive = Array.isArray((payload as any).activeCaptureByTab)
+        ? ((payload as any).activeCaptureByTab as Array<[number, string]>)
+        : [];
+      let prunedAny = false;
+      for (const entry of storedCaptures) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [captureId, record] = entry;
+        if (
+          typeof captureId !== 'string' ||
+          !record ||
+          typeof record !== 'object' ||
+          typeof record.tabId !== 'number' ||
+          typeof record.capturedAt !== 'number'
+        ) {
+          continue;
+        }
+        if (locallyModifiedTabs.has(record.tabId)) continue;
+        if (now - record.capturedAt > CAPTURE_TTL_MS) {
+          prunedAny = true;
+          continue;
+        }
+        if (!captures.has(captureId)) {
+          captures.set(captureId, record);
+        }
+      }
+      for (const entry of storedActive) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [tabId, captureId] = entry;
+        if (
+          typeof tabId !== 'number' ||
+          typeof captureId !== 'string' ||
+          locallyModifiedTabs.has(tabId)
+        ) {
+          continue;
+        }
+        if (captures.has(captureId) && !activeCaptureByTab.has(tabId)) {
+          activeCaptureByTab.set(tabId, captureId);
+        }
+      }
+      if (prunedAny) {
+        persistValidityState();
+      }
+    }
+    validityHydrated = true;
+  } catch {
+    validityHydrated = true;
+  }
+}
+
+export async function ensureScreenshotValidityHydrated(force = false): Promise<void> {
+  if (force) {
+    validityClearGeneration += 1;
+    validityHydrated = false;
+    validityHydratePromise = null;
+    locallyModifiedTabs.clear();
+  }
+  if (validityHydrated) return;
+  if (!validityHydratePromise) {
+    const hydration = hydrateValidityFromSessionStorage().finally(() => {
+      if (validityHydratePromise === hydration) {
+        validityHydratePromise = null;
+      }
+    });
+    validityHydratePromise = hydration;
+  }
+  await validityHydratePromise;
+}
+
+function normalizeScrollContainers(value: unknown): ScreenshotScrollContainerState[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const normalized: ScreenshotScrollContainerState[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const key = typeof record.key === 'string' ? record.key : '';
+    const scrollTop = Number(record.scrollTop);
+    const scrollLeft = Number(record.scrollLeft);
+    if (!key || !Number.isFinite(scrollTop) || !Number.isFinite(scrollLeft)) continue;
+    const entry: ScreenshotScrollContainerState = { key, scrollTop, scrollLeft };
+    const rect = record.rect;
+    if (rect && typeof rect === 'object') {
+      const rawRect = rect as Record<string, unknown>;
+      const x = Number(rawRect.x);
+      const y = Number(rawRect.y);
+      const width = Number(rawRect.width);
+      const height = Number(rawRect.height);
+      if (
+        Number.isFinite(x) &&
+        Number.isFinite(y) &&
+        Number.isFinite(width) &&
+        Number.isFinite(height)
+      ) {
+        entry.rect = { x, y, width, height };
+      }
+    }
+    normalized.push(entry);
+    if (normalized.length >= MAX_TRACKED_SCROLL_CONTAINERS) break;
+  }
+  return normalized;
+}
+
+function compareScrollContainers(
+  before?: ScreenshotScrollContainerState[],
+  after?: ScreenshotScrollContainerState[],
+  options?: { allowWidthChange?: boolean },
+): string | undefined {
+  if (!before || !after) return undefined;
+  if (before.length === 0 && after.length === 0) return undefined;
+  const afterByKey = new Map(after.map((entry) => [entry.key, entry]));
+  for (const expected of before) {
+    const actual = afterByKey.get(expected.key);
+    if (!actual) {
+      return `Inner scroll container ${expected.key} disappeared since screenshot capture`;
+    }
+    if (
+      Math.abs(expected.scrollTop - actual.scrollTop) > SCROLL_COMPARISON_TOLERANCE_CSS_PX ||
+      Math.abs(expected.scrollLeft - actual.scrollLeft) > SCROLL_COMPARISON_TOLERANCE_CSS_PX
+    ) {
+      return `Inner scroll container ${expected.key} scrolled since screenshot capture: expected (${expected.scrollLeft},${expected.scrollTop}), got (${actual.scrollLeft},${actual.scrollTop})`;
+    }
+    if (expected.rect && actual.rect) {
+      const dx = Math.abs(expected.rect.x - actual.rect.x);
+      const dy = Math.abs(expected.rect.y - actual.rect.y);
+      const dw = Math.abs(expected.rect.width - actual.rect.width);
+      const dh = Math.abs(expected.rect.height - actual.rect.height);
+      const rightEdgeDelta = Math.abs(
+        expected.rect.x + expected.rect.width - (actual.rect.x + actual.rect.width),
+      );
+      const horizontalDelta = options?.allowWidthChange
+        ? Math.min(dx, rightEdgeDelta)
+        : Math.max(dx, dw);
+      const delta = Math.max(horizontalDelta, dy, dh);
+      if (delta > SCROLL_COMPARISON_TOLERANCE_CSS_PX) {
+        return `Inner scroll container ${expected.key} moved or resized since screenshot capture, possibly from a CSS transform or layout shift: expected (${expected.rect.x},${expected.rect.y},${expected.rect.width}x${expected.rect.height}), got (${actual.rect.x},${actual.rect.y},${actual.rect.width}x${actual.rect.height})`;
+      }
+    }
+  }
+  for (const actual of after) {
+    if (before.some((entry) => entry.key === actual.key)) continue;
+    if (
+      Math.abs(actual.scrollTop) > SCROLL_COMPARISON_TOLERANCE_CSS_PX ||
+      Math.abs(actual.scrollLeft) > SCROLL_COMPARISON_TOLERANCE_CSS_PX
+    ) {
+      return `Inner scroll container ${actual.key} appeared scrolled since screenshot capture`;
+    }
+  }
+  return undefined;
+}
 
 export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
   const DOM_REVISION_KEY = '__browserpaw_dom_revision_v1__';
@@ -138,6 +364,84 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
   try {
     (doc as any)._browserpaw_doc_id = documentId;
   } catch {}
+
+  // Snapshot inner scroll containers too. A scrolled result list or modal body
+  // moves the target without changing window scroll, DOM revision, or viewport
+  // size, so a screenshot coordinate would otherwise silently point elsewhere.
+  const scrollContainers: ScreenshotScrollContainerState[] = [];
+  try {
+    const maxTracked = 200;
+    const maxScan = 6000;
+    const elements = doc.querySelectorAll('*');
+    const scanLimit = Math.min(elements.length, maxScan);
+    for (let index = 0; index < scanLimit && scrollContainers.length < maxTracked; index++) {
+      const element = elements[index] as Element;
+      if (!element || element === docEl || element === body) continue;
+      const scrollHeight = Number((element as HTMLElement).scrollHeight) || 0;
+      const clientHeight = Number((element as HTMLElement).clientHeight) || 0;
+      const scrollWidth = Number((element as HTMLElement).scrollWidth) || 0;
+      const clientWidth = Number((element as HTMLElement).clientWidth) || 0;
+      const canScrollY = scrollHeight - clientHeight > 1;
+      const canScrollX = scrollWidth - clientWidth > 1;
+      if (!canScrollY && !canScrollX) continue;
+      let style: CSSStyleDeclaration;
+      try {
+        style = win.getComputedStyle(element);
+      } catch {
+        continue;
+      }
+      const scrollableY =
+        canScrollY &&
+        (style.overflowY === 'auto' ||
+          style.overflowY === 'scroll' ||
+          style.overflowY === 'overlay');
+      const scrollableX =
+        canScrollX &&
+        (style.overflowX === 'auto' ||
+          style.overflowX === 'scroll' ||
+          style.overflowX === 'overlay');
+      if (!scrollableY && !scrollableX) continue;
+
+      const pathParts: string[] = [];
+      let node: Element | null = element;
+      while (node && node !== docEl) {
+        const parent: Element | null = node.parentElement;
+        if (!parent) break;
+        let siblingIndex = 0;
+        let sibling: Element | null = node;
+        while ((sibling = sibling.previousElementSibling)) siblingIndex++;
+        pathParts.push(`${node.tagName}:${siblingIndex}`);
+        node = parent;
+      }
+      pathParts.reverse();
+      const containerState: ScreenshotScrollContainerState = {
+        key: pathParts.join('/'),
+        scrollTop: Number((element as HTMLElement).scrollTop) || 0,
+        scrollLeft: Number((element as HTMLElement).scrollLeft) || 0,
+      };
+      try {
+        const rect = element.getBoundingClientRect();
+        const x = Number(rect.x);
+        const y = Number(rect.y);
+        const width = Number(rect.width);
+        const height = Number(rect.height);
+        if (
+          Number.isFinite(x) &&
+          Number.isFinite(y) &&
+          Number.isFinite(width) &&
+          Number.isFinite(height)
+        ) {
+          containerState.rect = { x, y, width, height };
+        }
+      } catch {
+        // Scroll offsets alone still guard the most common stale-coordinate case.
+      }
+      scrollContainers.push(containerState);
+    }
+  } catch {
+    // Keep the page-level scroll guard even when container inspection fails.
+  }
+
   return {
     documentId,
     documentURL: doc.URL || win.location?.href || '',
@@ -148,18 +452,24 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
     scrollY: Number(rawScrollY),
     domRevision: state.revision,
     observerInitializedNow,
+    scrollContainers,
   };
 }
 
 function pruneCaptures(): void {
   const now = Date.now();
+  let removed = false;
   for (const [captureId, record] of captures) {
     if (now - record.capturedAt > CAPTURE_TTL_MS) {
       captures.delete(captureId);
+      removed = true;
       if (activeCaptureByTab.get(record.tabId) === captureId) {
         activeCaptureByTab.delete(record.tabId);
       }
     }
+  }
+  if (removed) {
+    persistValidityState();
   }
 }
 
@@ -193,7 +503,7 @@ export async function readScreenshotPageState(tabId: number): Promise<Screenshot
 export function assertScreenshotCaptureStable(
   before: ScreenshotPageState,
   after: ScreenshotPageState,
-  options?: { allowScrollChange?: boolean; compareDpr?: boolean },
+  options?: { allowScrollChange?: boolean; compareDpr?: boolean; allowInnerWidthChange?: boolean },
 ): void {
   if (before.documentId !== after.documentId) {
     throw new Error(
@@ -219,6 +529,16 @@ export function assertScreenshotCaptureStable(
         `Page scrolled during screenshot capture: pre=(${before.scrollX},${before.scrollY}) post=(${after.scrollX},${after.scrollY})`,
       );
     }
+  }
+  const innerScrollReason = compareScrollContainers(
+    before.scrollContainers,
+    after.scrollContainers,
+    {
+      allowWidthChange: options?.allowInnerWidthChange,
+    },
+  );
+  if (innerScrollReason) {
+    throw new Error(innerScrollReason);
   }
 }
 
@@ -249,6 +569,7 @@ export function createScreenshotCapture(input: {
     dpr: input.state.dpr,
     scrollX: input.state.scrollX,
     scrollY: input.state.scrollY,
+    scrollContainers: normalizeScrollContainers(input.state.scrollContainers),
   };
   const record: ScreenshotCaptureRecord = {
     ...state,
@@ -262,12 +583,9 @@ export function createScreenshotCapture(input: {
   };
   captures.set(captureId, record);
   activeCaptureByTab.set(input.tabId, captureId);
+  locallyModifiedTabs.add(input.tabId);
+  persistValidityState();
   return record;
-}
-
-export function getScreenshotCapture(captureId: string): ScreenshotCaptureRecord | undefined {
-  pruneCaptures();
-  return captures.get(captureId);
 }
 
 export function validateScreenshotCapture(
@@ -329,6 +647,13 @@ export function validateScreenshotCapture(
       reason: `Page scroll changed since screenshot capture: expected (${record.scrollX},${record.scrollY}), got (${current.scrollX},${current.scrollY})`,
     };
   }
+  const innerScrollReason = compareScrollContainers(
+    record.scrollContainers,
+    normalizeScrollContainers(current.scrollContainers),
+  );
+  if (innerScrollReason) {
+    return { valid: false, reason: innerScrollReason };
+  }
   if (record.domRevision === undefined || currentDomRevision === undefined) {
     return { valid: false, reason: 'DOM revision could not be verified' };
   }
@@ -347,25 +672,17 @@ export function validateScreenshotCapture(
   return { valid: true, record };
 }
 
-/**
- * The single source of truth for screenshot-bound coordinate dispatch.
- * Screenshot-space coordinates must name the exact capture they came from;
- * Jev's expectedScreenshotId is a separate, already-validated identity.
- */
 export async function validateScreenshotCoordinateBinding(
   options: ScreenshotCoordinateBindingOptions,
 ): Promise<ScreenshotCoordinateBindingValidation> {
+  await Promise.all([
+    screenshotContextManager.ensureHydrated(),
+    ensureScreenshotValidityHydrated(),
+  ]);
   const captureId = options.captureId?.trim() || undefined;
 
-  if (captureId && options.visionFrameId) {
-    return {
-      error:
-        'captureId and expectedScreenshotId are distinct screenshot identities and cannot be combined. Use captureId for ordinary screenshot coordinates or expectedScreenshotId for a Jev vision-frame click.',
-    };
-  }
-
   if (!captureId) {
-    if (options.coordinateSpace === 'screenshot' && !options.visionFrameId) {
+    if (options.coordinateSpace === 'screenshot') {
       return {
         error:
           'coordinateSpace "screenshot" requires an explicit captureId from a fresh screenshot; the latest screenshot context is not a valid identity. Capture a fresh screenshot and pass its captureId before dispatching coordinates.',
@@ -416,12 +733,17 @@ export async function validateScreenshotCoordinateBinding(
 
 export function clearScreenshotValidity(tabId?: number): void {
   if (typeof tabId === 'number') {
+    locallyModifiedTabs.add(tabId);
     for (const [captureId, record] of captures) {
       if (record.tabId === tabId) captures.delete(captureId);
     }
     activeCaptureByTab.delete(tabId);
+    persistValidityState();
     return;
   }
+  validityClearGeneration += 1;
+  locallyModifiedTabs.clear();
   captures.clear();
   activeCaptureByTab.clear();
+  persistValidityState();
 }

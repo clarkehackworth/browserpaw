@@ -1,16 +1,44 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { describe, expect, it, jest } from '@jest/globals';
-import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
+import { validator } from './schema-validation';
 import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
+import { PUBLISHED_READ_ONLY_PROGRAMS, programHash } from './skill-read-program';
 import { sanitizeAndLimitOutput } from '../../chrome-extension/utils/output-sanitizer';
 
 type JsonObject = Record<string, any>;
 
 const recipeRoot = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
+const rootVersion = (
+  JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
 const recipe = (id: string): SkillDefinition =>
   JSON.parse(fs.readFileSync(path.join(recipeRoot, `${id}.json`), 'utf8')) as SkillDefinition;
+
+const expandTemplateUrl = (template: string, inputs: JsonObject): string =>
+  template.replace(/\{\{([a-zA-Z][a-zA-Z0-9_]*)\}\}/g, (_match, key) => {
+    const value = inputs[key];
+    if (typeof value !== 'string' && typeof value !== 'number') {
+      throw new Error(`URL input ${key} must be a string or number`);
+    }
+    return encodeURIComponent(String(value));
+  });
+
+const assertValidExpandedRecipeUrl = (
+  rawTemplate: string,
+  inputs: JsonObject,
+  domains: string[],
+): void => {
+  const expanded = expandTemplateUrl(rawTemplate, inputs);
+  expect(expanded).not.toMatch(/\{\{|\}\}/);
+  const parsed = new URL(expanded);
+  expect(parsed.protocol).toBe('https:');
+  expect(domains).toContain(parsed.hostname);
+};
 
 const toolResult = (value: unknown) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -29,6 +57,7 @@ interface FakePage {
   fetch: (url: string) => Promise<JsonObject>;
   document?: JsonObject;
   DOMParser?: new () => JsonObject;
+  globalThis?: JsonObject;
   setTimeout?: (callback: () => void, delay?: number) => unknown;
   clearTimeout?: (timer: unknown) => void;
 }
@@ -57,6 +86,7 @@ const runPageCode = async (code: string, page: FakePage): Promise<JsonObject> =>
     'URL',
     'setTimeout',
     'clearTimeout',
+    'globalThis',
     `return (async () => {${body}})();`,
   ) as (...args: unknown[]) => Promise<unknown>;
   const value = await fn(
@@ -68,6 +98,7 @@ const runPageCode = async (code: string, page: FakePage): Promise<JsonObject> =>
     URL,
     page.setTimeout || setTimeout,
     page.clearTimeout || clearTimeout,
+    page.globalThis ?? globalThis,
   );
   const sanitized = sanitizeAndLimitOutput(value);
   return JSON.parse(sanitized.text) as JsonObject;
@@ -85,6 +116,43 @@ const atomDocument = (xml: string): JsonObject => {
         if (selector === 'link') return { getAttribute: () => link };
         return null;
       },
+    };
+  };
+  return {
+    querySelector: (selector: string) => (selector === 'parsererror' ? null : null),
+    querySelectorAll: (selector: string) =>
+      selector === 'entry'
+        ? Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g), (match) => entry(match[1]))
+        : [],
+  };
+};
+
+const arxivAtomDocument = (xml: string): JsonObject => {
+  const entry = (body: string): JsonObject => {
+    const tag = (name: string): string =>
+      body.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`))?.[1] ?? '';
+    const link = body.match(/<link\b[^>]*\bhref="([^"]*)"/)?.[1] ?? '';
+    return {
+      querySelector: (selector: string) => {
+        if (selector === 'id') return { textContent: tag('id') };
+        if (selector === 'title') return { textContent: tag('title') };
+        if (selector === 'summary') return { textContent: tag('summary') };
+        if (selector === 'published') return { textContent: tag('published') };
+        if (selector === 'updated') return { textContent: tag('updated') };
+        if (selector.startsWith('link')) return { getAttribute: () => link };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector === 'author'
+          ? Array.from(body.matchAll(/<author>([\s\S]*?)<\/author>/g), (match) => ({
+              querySelector: (name: string) =>
+                name === 'name'
+                  ? {
+                      textContent: match[1].match(/<name>([\s\S]*?)<\/name>/)?.[1] ?? '',
+                    }
+                  : null,
+            }))
+          : [],
     };
   };
   return {
@@ -118,7 +186,7 @@ const xArticle = (author: string, postId: string, text: string, parentId?: strin
             },
           ]
         : [],
-    closest: () => article.__section || null,
+    closest: (selector: string) => (selector === 'section' ? article.__section || null : null),
   };
   return article;
 };
@@ -164,6 +232,115 @@ const xEmptyStatePage = (text: string, href: string, hidden = false): FakePage =
   return page;
 };
 
+const searchQuery = 'browserpaw';
+const xSearchUrl = 'https://x.com/search?q=browserpaw&src=typed_query&f=live';
+const youtubeSearchUrl = 'https://www.youtube.com/results?search_query=browserpaw';
+const githubSearchUrl = 'https://github.com/search?q=browserpaw&type=repositories';
+const mdnSearchUrl = 'https://developer.mozilla.org/en-US/search?q=browserpaw';
+
+const youtubeSearchPage = (entries: JsonObject[], queryUrl = youtubeSearchUrl): FakePage => ({
+  location: pageLocation(youtubeSearchUrl),
+  fetch: async () => response('', ''),
+  globalThis: {
+    ytInitialData: {
+      currentUrl: queryUrl,
+      contents: {
+        twoColumnSearchResultsRenderer: {
+          primaryContents: {
+            sectionListRenderer: {
+              contents: [{ itemSectionRenderer: { contents: entries } }],
+            },
+          },
+        },
+      },
+    },
+  },
+  setTimeout: (callback) => {
+    callback();
+    return 1;
+  },
+});
+
+const apiSearchPage = (href: string, payload: unknown): FakePage => ({
+  location: pageLocation(href),
+  fetch: async (url) => response(url, payload),
+});
+
+const searchFixtures = [
+  {
+    id: 'x-search-thread',
+    resultKey: 'posts',
+    coverage: 'visible_only',
+    defaultLimit: 8,
+    maxLimit: 20,
+    page: (count: number) =>
+      xPage(
+        Array.from({ length: count }, (_, index) =>
+          xArticle('test', String(index), `Fixture post ${index}`),
+        ),
+        xSearchUrl,
+      ),
+  },
+  {
+    id: 'youtube-search-videos',
+    resultKey: 'videos',
+    coverage: 'loaded_results',
+    defaultLimit: 5,
+    maxLimit: 15,
+    page: (count: number) =>
+      youtubeSearchPage(
+        Array.from({ length: count }, (_, index) => ({
+          videoRenderer: {
+            videoId: String(index).padStart(11, '0'),
+            title: { simpleText: `Fixture video ${index}` },
+          },
+        })),
+      ),
+  },
+  {
+    id: 'github-repo-search',
+    resultKey: 'repositories',
+    coverage: 'api_page',
+    defaultLimit: 5,
+    maxLimit: 10,
+    page: (count: number) =>
+      apiSearchPage(githubSearchUrl, {
+        total_count: count,
+        items: Array.from({ length: count }, (_, index) => ({
+          full_name: `fixture/repo-${index}`,
+        })),
+      }),
+  },
+  {
+    id: 'mdn-search',
+    resultKey: 'documents',
+    coverage: 'api_page',
+    defaultLimit: 5,
+    maxLimit: 10,
+    page: (count: number) =>
+      apiSearchPage(mdnSearchUrl, {
+        metadata: { total: { value: count } },
+        documents: Array.from({ length: count }, (_, index) => ({
+          mdn_url: `/en-US/docs/Fixture_${index}`,
+          title: `Fixture document ${index}`,
+        })),
+      }),
+  },
+];
+
+const runSearchFixture = async (
+  definition: SkillDefinition,
+  page: FakePage,
+  limit?: number,
+): Promise<JsonObject> => {
+  const input = { query: searchQuery, ...(limit === undefined ? {} : { limit }) };
+  expect(validator.getDefaultingValidator(definition.inputSchema)(input).valid).toBe(true);
+  return runPageCode(
+    `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`,
+    page,
+  );
+};
+
 const validateWithFixture = async (
   definition: SkillDefinition,
   pageFor: (url: string) => FakePage,
@@ -194,6 +371,11 @@ const validateWithFixture = async (
         return toolResult({ treeString: observeFor(inputs.get(taskId) || {}) });
       }
       if (tool === 'chrome_network_request') {
+        const requestUrl = String(args.url || '');
+        expect(requestUrl).not.toMatch(/\{\{|\}\}/);
+        const parsedUrl = new URL(requestUrl);
+        expect(parsedUrl.protocol).toBe('https:');
+        expect(definition.domains).toContain(parsedUrl.hostname);
         return toolResult({ response: { body: observeFor(inputs.get(taskId) || {}) } });
       }
       throw new Error(`Unexpected recipe tool: ${tool}`);
@@ -212,6 +394,193 @@ const validateWithFixture = async (
 };
 
 describe('bundled recipe production contracts', () => {
+  it.each(searchFixtures)(
+    '$id applies the declared limit and reports results returned and coverage',
+    async ({ id, resultKey, coverage, defaultLimit, maxLimit, page }) => {
+      const definition = recipe(id);
+      const checkInput = validator.getDefaultingValidator(definition.inputSchema);
+      const checkOutput = validator.getValidator(definition.outputSchema);
+      for (const invalid of [0, maxLimit + 1, 1.5]) {
+        expect(checkInput({ query: searchQuery, limit: invalid }).valid).toBe(false);
+      }
+      for (const [inputLimit, available, limit, returnedCount] of [
+        [undefined, maxLimit + 1, defaultLimit, defaultLimit],
+        [1, maxLimit + 1, 1, 1],
+        [maxLimit, maxLimit + 1, maxLimit, maxLimit],
+        [maxLimit, 1, maxLimit, 1],
+      ] as const) {
+        const output = await runSearchFixture(definition, page(available), inputLimit);
+        expect(checkOutput(output).valid).toBe(true);
+        expect(output).toMatchObject({ status: 'ok', coverage, limit, returnedCount });
+        expect(output[resultKey]).toHaveLength(returnedCount);
+      }
+    },
+  );
+
+  it('returns zero API results only when the response confirms the result set is empty', async () => {
+    const github = recipe('github-repo-search');
+    const mdn = recipe('mdn-search');
+    const emptyGitHub = await runSearchFixture(
+      github,
+      apiSearchPage(githubSearchUrl, { items: [], total_count: 0 }),
+    );
+    const emptyMdn = await runSearchFixture(
+      mdn,
+      apiSearchPage(mdnSearchUrl, {
+        documents: [],
+        metadata: { total: { value: 0, relation: 'eq' } },
+      }),
+    );
+    expect(emptyGitHub).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'api_page',
+      limit: 5,
+      returnedCount: 0,
+      repositories: [],
+    });
+    expect(emptyMdn).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'api_page',
+      limit: 5,
+      returnedCount: 0,
+      documents: [],
+    });
+    expect(validator.getValidator(github.outputSchema)(emptyGitHub).valid).toBe(true);
+    expect(validator.getValidator(mdn.outputSchema)(emptyMdn).valid).toBe(true);
+
+    const incomplete = await runSearchFixture(
+      github,
+      apiSearchPage(githubSearchUrl, { items: [], total_count: 0, incomplete_results: true }),
+    );
+    expect(incomplete).toMatchObject({ success: false, status: 'incomplete_results', limit: 5 });
+    expect(incomplete).not.toHaveProperty('returnedCount');
+
+    const failures = [
+      await runSearchFixture(
+        github,
+        apiSearchPage(githubSearchUrl, { items: [], total_count: 10 }),
+      ),
+      await runSearchFixture(mdn, apiSearchPage(mdnSearchUrl, { documents: [] })),
+      await runSearchFixture(
+        mdn,
+        apiSearchPage(mdnSearchUrl, {
+          documents: [],
+          metadata: { total: { value: 0, relation: 'gte' } },
+        }),
+      ),
+      await runSearchFixture(
+        mdn,
+        apiSearchPage(mdnSearchUrl, {
+          documents: [{ mdn_url: '//invalid.example/test', title: 'Invalid evidence' }],
+          metadata: { total: { value: 1 } },
+        }),
+      ),
+    ];
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ success: false, status: 'schema_changed', limit: 5 });
+      expect(failure).not.toHaveProperty('returnedCount');
+    }
+  });
+
+  it('distinguishes a query-bound YouTube empty state from promotions, stale data, and unreadable videos', async () => {
+    const definition = recipe('youtube-search-videos');
+    const emptyState = { backgroundPromoRenderer: { title: { simpleText: 'No results found' } } };
+    const empty = await runSearchFixture(definition, youtubeSearchPage([emptyState]));
+    expect(empty).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'loaded_results',
+      returnedCount: 0,
+      videos: [],
+    });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    for (const fixture of [
+      youtubeSearchPage([
+        { backgroundPromoRenderer: { title: { simpleText: 'Discover new videos' } } },
+      ]),
+      youtubeSearchPage([emptyState], 'https://www.youtube.com/results?search_query=previous'),
+    ]) {
+      const pending = await runSearchFixture(definition, fixture);
+      expect(pending).toMatchObject({ success: false, status: 'loading_timeout', limit: 5 });
+      expect(pending).not.toHaveProperty('returnedCount');
+    }
+    const unreadable = await runSearchFixture(
+      definition,
+      youtubeSearchPage([{ videoRenderer: { videoId: 'invalid' } }]),
+    );
+    expect(unreadable).toMatchObject({ success: false, status: 'unreadable', limit: 5 });
+    expect(unreadable).not.toHaveProperty('returnedCount');
+  });
+
+  it('keeps wrong-query X data and explicit login outside successful results', async () => {
+    const definition = recipe('x-search-thread');
+    const mismatched = await runSearchFixture(
+      definition,
+      xPage([xArticle('test', '42', 'Stale result')], 'https://x.com/search?q=previous'),
+    );
+    expect(mismatched).toMatchObject({ success: false, status: 'page_not_ready', limit: 8 });
+    expect(mismatched).not.toHaveProperty('returnedCount');
+
+    const login = await runSearchFixture(definition, xPage([], 'https://x.com/i/flow/login'));
+    expect(login).toMatchObject({
+      success: false,
+      status: 'requires_auth',
+      requiresLogin: true,
+      limit: 8,
+    });
+    expect(login).not.toHaveProperty('returnedCount');
+  });
+
+  it('enforces meta-contract across all bundled recipes (published hash, test inputs, and required-only default expansion)', () => {
+    const files = fs
+      .readdirSync(recipeRoot)
+      .filter((name) => name.endsWith('.json'))
+      .sort();
+    expect(files.length).toBe(23);
+
+    for (const file of files) {
+      const def = JSON.parse(
+        fs.readFileSync(path.join(recipeRoot, file), 'utf8'),
+      ) as SkillDefinition;
+      expect(def.id).toBe(file.slice(0, -5));
+      const code = String(def.steps[0]?.args?.code || '');
+      expect(programHash(code)).toBe(PUBLISHED_READ_ONLY_PROGRAMS[def.id]);
+      expect(def.tests.length).toBeGreaterThanOrEqual(2);
+
+      const validateWithDefaults = validator.getDefaultingValidator(def.inputSchema);
+      const verifications = Array.isArray(def.verification) ? def.verification : [def.verification];
+
+      for (const testCase of def.tests) {
+        const clonedInputs = structuredClone(testCase.inputs) as JsonObject;
+        expect(validateWithDefaults(clonedInputs).valid).toBe(true);
+        assertValidExpandedRecipeUrl(def.startUrl, clonedInputs, def.domains);
+        for (const verify of verifications) {
+          if (verify.tool === 'chrome_network_request') {
+            assertValidExpandedRecipeUrl(String(verify.args.url), clonedInputs, def.domains);
+          }
+        }
+      }
+
+      const requiredKeys = Array.isArray(def.inputSchema.required)
+        ? (def.inputSchema.required as string[])
+        : [];
+      const minimalInputs: JsonObject = {};
+      for (const key of requiredKeys) {
+        minimalInputs[key] = structuredClone(def.tests[0].inputs[key]);
+      }
+      expect(validateWithDefaults(minimalInputs).valid).toBe(true);
+      assertValidExpandedRecipeUrl(def.startUrl, minimalInputs, def.domains);
+      for (const verify of verifications) {
+        if (verify.tool === 'chrome_network_request') {
+          assertValidExpandedRecipeUrl(String(verify.args.url), minimalInputs, def.domains);
+        }
+      }
+    }
+  });
+
   it('keeps the MDN API source verifiable after runtime output sanitization', async () => {
     const definition = recipe('mdn-search');
     const fetch = async (url: string) => {
@@ -690,7 +1059,10 @@ describe('bundled recipe production contracts', () => {
       expect(output).toEqual({
         success: true,
         status: 'empty',
+        coverage: 'visible_only',
         query: 'from:MDNWebDocs',
+        limit: 8,
+        returnedCount: 0,
         posts: [],
         sources: { page: href },
       });
@@ -760,7 +1132,7 @@ describe('bundled recipe production contracts', () => {
 
   it('keeps X ok and empty success schemas mutually exclusive', () => {
     const definition = recipe('x-search-thread');
-    const validate = new AjvJsonSchemaValidator().getValidator(definition.outputSchema);
+    const validate = validator.getValidator(definition.outputSchema);
     const query = 'from:MDNWebDocs';
     const sources = { page: 'https://x.com/search?q=from%3AMDNWebDocs&src=typed_query&f=live' };
     const post = {
@@ -769,15 +1141,11 @@ describe('bundled recipe production contracts', () => {
       url: 'https://x.com/example/status/123',
       publishedAt: '2026-10-27T00:00:00.000Z',
     };
-
-    expect(validate({ success: true, status: 'ok', query, posts: [post], sources }).valid).toBe(
-      true,
-    );
-    expect(validate({ success: true, status: 'empty', query, posts: [], sources }).valid).toBe(
-      true,
-    );
-    expect(validate({ success: true, status: 'ok', query, posts: [], sources }).valid).toBe(false);
-    expect(validate({ success: true, status: 'empty', query, posts: [post], sources }).valid).toBe(
+    const base = { success: true, query, sources, limit: 8, coverage: 'visible_only' };
+    expect(validate({ ...base, status: 'ok', posts: [post], returnedCount: 1 }).valid).toBe(true);
+    expect(validate({ ...base, status: 'empty', posts: [], returnedCount: 0 }).valid).toBe(true);
+    expect(validate({ ...base, status: 'ok', posts: [], returnedCount: 0 }).valid).toBe(false);
+    expect(validate({ ...base, status: 'empty', posts: [post], returnedCount: 1 }).valid).toBe(
       false,
     );
   });
@@ -847,6 +1215,65 @@ describe('bundled recipe production contracts', () => {
       query: 'fetch',
       source: 'https://x.com/search?q=fetch&src=typed_query&f=live',
     });
+  });
+
+  it('binds articles and media to the requested X status, not a recommendation', async () => {
+    const definition = recipe('x-post-detail');
+    const input = { author: 'example', postId: '123' };
+    const post = (id: string) => {
+      const link = new URL(`https://x.com/example/status/${id}`);
+      const article: JsonObject = {
+        getClientRects: () => [{}],
+        querySelectorAll: (selector: string) => [
+          {
+            getClientRects: () => [{}],
+            closest: (query: string) =>
+              query === 'article' ? article : query === 'a[href]' ? link : null,
+            innerText: selector.includes('RichText') ? `Full article ${id}` : `Post ${id}`,
+            localName: 'img',
+            getAttribute: () => 'A photo',
+          },
+        ],
+      };
+      return article;
+    };
+    const page = xPage([], 'https://x.com/example/status/123');
+    page.document = { querySelectorAll: () => [post('999'), post('123')] };
+    const code = `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`;
+    const output = await runPageCode(code, page);
+    expect(output).toMatchObject({
+      article: 'Full article 123',
+      media: [{ kind: 'image', description: 'A photo' }],
+    });
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    page.location = pageLocation('https://x.com/i/flow/login');
+    expect(await runPageCode(code, page)).toMatchObject({
+      success: false,
+      status: 'requires_auth',
+    });
+  });
+
+  it('deduplicates visible notes, omits tracking parameters and rejects stale queries', async () => {
+    const definition = recipe('xiaohongshu-visible-search');
+    const card = {
+      getClientRects: () => [{}],
+      querySelector: (selector: string) =>
+        selector.startsWith('a[')
+          ? new URL('https://www.xiaohongshu.com/explore/0123456789abcdef01234567?tracking=omit')
+          : { innerText: 'Coffee' },
+    };
+    const page: FakePage = {
+      ...apiSearchPage('https://www.xiaohongshu.com/search_result?keyword=coffee', {}),
+      document: { querySelector: () => null, querySelectorAll: () => [card, card] },
+    };
+    const code = `const input = {"query":"coffee"};\n${definition.steps[0].args.code}`;
+    const output = await runPageCode(code, page);
+    expect(output.notes).toEqual([
+      { title: 'Coffee', url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567' },
+    ]);
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    page.location = pageLocation('https://www.xiaohongshu.com/search_result?keyword=travel');
+    expect(await runPageCode(code, page)).toMatchObject({ success: false, status: 'wrong_search' });
   });
 
   it('reads only the focal and later same-author visible articles from the same X section', async () => {
@@ -932,5 +1359,1771 @@ describe('bundled recipe production contracts', () => {
       author: 'Ytautomation6',
       postId: '2115063899267478012',
     });
+  });
+
+  it('validates GitHub search, README, and issue recipes including microsoft/TypeScript sanitization and /repositories/ redirects', async () => {
+    const searchDef = recipe('github-repo-search');
+    const searchResult = await validateWithFixture(
+      searchDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          const q = new URL(target).searchParams.get('q') || '';
+          const items =
+            q === 'typescript'
+              ? [
+                  {
+                    full_name: 'microsoft/TypeScript',
+                    owner: { login: 'microsoft' },
+                    name: 'TypeScript',
+                    html_url: 'https://github.com/microsoft/TypeScript',
+                    description: 'TypeScript is a superset of JavaScript.',
+                    language: 'TypeScript',
+                    stargazers_count: 100000,
+                    forks_count: 13000,
+                    updated_at: '2026-11-20T00:00:00Z',
+                    topics: ['typescript'],
+                  },
+                ]
+              : [
+                  {
+                    full_name: 'react/react',
+                    owner: { login: 'react' },
+                    name: 'react',
+                    html_url: 'https://github.com/react/react',
+                    description: 'The library for web and native user interfaces.',
+                    language: 'JavaScript',
+                    stargazers_count: 230000,
+                    forks_count: 47000,
+                    updated_at: '2026-11-20T00:00:00Z',
+                    topics: ['react'],
+                  },
+                ];
+          return response(target, { total_count: 10, items });
+        },
+      }),
+      (input) =>
+        String(input.query) === 'typescript'
+          ? 'link "microsoft/TypeScript" href="/microsoft/TypeScript"'
+          : 'link "react/react" href="/react/react"',
+    );
+    expect(searchResult.outputs[1].repositories[0]).toMatchObject({
+      owner: 'microsoft',
+      repo: 'TypeScript',
+      url: 'https://github.com/microsoft/TypeScript',
+    });
+
+    const readmeDef = recipe('github-repo-readme');
+    const readmeResult = await validateWithFixture(
+      readmeDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          if (target.endsWith('/readme')) {
+            return response(target, '# Repository README\n\nDetailed documentation text.');
+          }
+          const parts = new URL(target).pathname.split('/').filter(Boolean);
+          const full = `${parts[1]}/${parts[2]}`;
+          return response(target, {
+            full_name: full,
+            owner: { login: parts[1] },
+            name: parts[2],
+            html_url: `https://github.com/${full}`,
+            description: 'Repo description',
+            default_branch: 'main',
+            language: 'TypeScript',
+            stargazers_count: 50000,
+            forks_count: 8000,
+            open_issues_count: 100,
+            license: { spdx_id: 'MIT', name: 'MIT License' },
+            topics: ['web'],
+            updated_at: '2026-11-20T00:00:00Z',
+          });
+        },
+      }),
+      (input) =>
+        `link "${String(input.repo)}" href="/${String(input.owner)}/${String(input.repo)}"`,
+    );
+    expect(readmeResult.outputs[0].repository).toMatchObject({ owner: 'react', repo: 'react' });
+
+    const redirectedReadme = await runPageCode(
+      `const input = ${JSON.stringify({ owner: 'facebook', repo: 'react' })};\n${readmeDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/facebook/react'),
+        fetch: async (target) =>
+          target.endsWith('/readme')
+            ? response(
+                'https://api.github.com/repositories/10270250/readme',
+                '# React\n\nRedirected README body.',
+              )
+            : response('https://api.github.com/repositories/10270250', {
+                full_name: 'microsoft/TypeScript',
+                owner: { login: 'microsoft' },
+                name: 'TypeScript',
+                html_url: 'https://github.com/microsoft/TypeScript',
+                description: 'Redirected repo test',
+                default_branch: 'main',
+                language: 'TypeScript',
+                stargazers_count: 100,
+                forks_count: 10,
+                open_issues_count: 1,
+                license: { spdx_id: 'Apache-2.0' },
+                topics: [],
+                updated_at: '2026-11-20T00:00:00Z',
+              }),
+      },
+    );
+    expect(validator.getValidator(readmeDef.outputSchema)(redirectedReadme).valid).toBe(true);
+    expect(redirectedReadme.repository).toMatchObject({ owner: 'microsoft', repo: 'TypeScript' });
+
+    const issueDef = recipe('github-issue-thread');
+    const issueResult = await validateWithFixture(
+      issueDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          if (target.includes('/comments')) {
+            return response('https://api.github.com/repositories/10270250/issues/1/comments', [
+              {
+                user: { login: 'alice' },
+                created_at: '2026-11-20T00:00:00Z',
+                html_url: 'https://github.com/react/react/issues/1#issuecomment-1',
+                body: 'First comment',
+              },
+            ]);
+          }
+          return response('https://api.github.com/repositories/10270250/issues/1', {
+            number: 1,
+            title: 'Initial issue',
+            state: 'closed',
+            user: { login: 'bob' },
+            html_url: 'https://github.com/react/react/issues/1',
+            created_at: '2026-11-19T00:00:00Z',
+            updated_at: '2026-11-20T00:00:00Z',
+            labels: [{ name: 'bug' }],
+            body: 'Issue body',
+            comments: 1,
+          });
+        },
+      }),
+      (input) =>
+        `h1 "Initial issue - #${String(input.number)}"\nlink "repo" href="/${String(input.owner)}/${String(input.repo)}/issues/${String(input.number)}"`,
+    );
+    expect(issueResult.outputs[0].issue.number).toBe(1);
+    expect(issueResult.outputs[0].sources.api).toBe(
+      'https://api.github.com/repositories/10270250/issues/1',
+    );
+  });
+
+  it('validates V2EX node and topic recipes', async () => {
+    const nodeDef = recipe('v2ex-node-topics');
+    const nodeResult = await validateWithFixture(
+      nodeDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          const nodeName = new URL(target).searchParams.get('node_name') || 'python';
+          return response(target, [
+            {
+              id: 1001,
+              title: 'Python 3.14 notes',
+              url: 'https://www.v2ex.com/t/1001',
+              node: { name: nodeName, title: nodeName },
+              member: { username: 'dev1' },
+              replies: 12,
+              created: 1700000000,
+              content: 'Topic summary text',
+            },
+          ]);
+        },
+      }),
+      () => [{ id: 1001, title: 'Python 3.14 notes' }],
+    );
+    expect(nodeResult.outputs[0].topics[0].id).toBe(1001);
+
+    const topicDef = recipe('v2ex-topic-read');
+    const topicResult = await validateWithFixture(
+      topicDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          const parsed = new URL(target);
+          if (parsed.pathname.includes('/replies/')) {
+            return response(target, [
+              { id: 501, member: { username: 'replier' }, created: 1700000010, content: 'Nice!' },
+            ]);
+          }
+          const id = Number(parsed.searchParams.get('id') || 1);
+          return response(target, [
+            {
+              id,
+              title: `Topic ${id}`,
+              url: `https://www.v2ex.com/t/${id}`,
+              node: { name: 'babel', title: 'Project Babel' },
+              member: { username: 'livid' },
+              replies: 1,
+              created: 1700000000,
+              content: 'Welcome to V2EX',
+            },
+          ]);
+        },
+      }),
+      (input) => [{ id: Number(input.topicId), title: `Topic ${input.topicId}` }],
+    );
+    expect(topicResult.outputs[0].topic.id).toBe(1);
+    expect(topicResult.outputs[1].topic.id).toBe(2);
+  });
+
+  it('validates Bilibili popular and video detail recipes including risk control and bvid-checked fallback', async () => {
+    const popularDef = recipe('bilibili-popular-videos');
+    const popularResult = await validateWithFixture(
+      popularDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) =>
+          response(target, {
+            code: 0,
+            data: {
+              list: [
+                {
+                  bvid: 'BV1xx411c7mD',
+                  title: 'Popular Video',
+                  owner: { name: 'Uploader' },
+                  tname: 'Tech',
+                  duration: 120,
+                  pubdate: 1700000000,
+                  stat: { view: 5000, like: 300, danmaku: 40 },
+                },
+              ],
+            },
+          }),
+      }),
+      () => ({ code: 0, data: { list: [{ bvid: 'BV1xx411c7mD' }] } }),
+    );
+    expect(popularResult.outputs[0].videos[0].bvid).toBe('BV1xx411c7mD');
+
+    const rateLimited = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 3, page: 1 })};\n${popularDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async (target) => response(target, { code: -352, message: 'risk control' }),
+      },
+    );
+    expect(rateLimited).toMatchObject({ success: false, status: 'rate_limited', code: -352 });
+
+    const detailDef = recipe('bilibili-video-detail');
+    const detailResult = await validateWithFixture(
+      detailDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          const bvid = new URL(target).searchParams.get('bvid') || 'BV1xx411c7mD';
+          return response(target, {
+            code: 0,
+            data: {
+              bvid,
+              aid: 2,
+              title: `Video ${bvid}`,
+              owner: { name: 'Author', mid: 10 },
+              tname: 'Music',
+              desc: 'Description',
+              duration: 180,
+              pubdate: 1700000000,
+              stat: {
+                view: 1000,
+                like: 50,
+                coin: 10,
+                favorite: 20,
+                share: 5,
+                danmaku: 12,
+                reply: 8,
+              },
+              pages: [{ page: 1, cid: 99, part: 'P1', duration: 180 }],
+              subtitle: {
+                list: [
+                  { lan: 'zh-CN', lan_doc: '中文', subtitle_url: '//aisubtitle.hdslb.com/a.json' },
+                ],
+              },
+            },
+          });
+        },
+      }),
+      (input) => ({ code: 0, data: { bvid: input.bvid } }),
+    );
+    expect(detailResult.outputs[0].video.bvid).toBe('BV1xx411c7mD');
+    expect(detailResult.outputs[0].video.subtitles[0].url).toBe(
+      'https://aisubtitle.hdslb.com/a.json',
+    );
+
+    // Stale __INITIAL_STATE__ from another bvid must NOT be returned on fetch error
+    const staleFallback = await runPageCode(
+      `const input = ${JSON.stringify({ bvid: 'BV1xx411c7mD' })};\n${detailDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/video/BV1xx411c7mD'),
+        fetch: async () => {
+          throw new Error('network down');
+        },
+        globalThis: { __INITIAL_STATE__: { videoData: { bvid: 'BV1OTHER00000', title: 'Wrong' } } },
+      },
+    );
+    expect(staleFallback).toMatchObject({ success: false, status: 'fetch_error' });
+  });
+
+  it('validates YouTube video reader and search recipes including stale SPA player recovery and DOM fallback', async () => {
+    const videoDef = recipe('youtube-video-read');
+    const videoResult = await validateWithFixture(
+      videoDef,
+      (url) => {
+        const videoId = new URL(url).searchParams.get('v') || 'dQw4w9WgXcQ';
+        return {
+          location: pageLocation(url),
+          fetch: async (target) =>
+            response(target, {
+              events: [{ segs: [{ utf8: 'Hello ' }, { utf8: 'world' }] }],
+            }),
+          globalThis: {
+            ytInitialPlayerResponse: {
+              playabilityStatus: { status: 'OK' },
+              videoDetails: {
+                videoId,
+                title: `Video ${videoId}`,
+                author: 'Channel',
+                channelId: 'UC123',
+                lengthSeconds: '212',
+                viewCount: '1000',
+                shortDescription: 'Desc',
+              },
+              microformat: { playerMicroformatRenderer: { publishDate: '2026-01-01' } },
+              captions: {
+                playerCaptionsTracklistRenderer: {
+                  captionTracks: [
+                    {
+                      languageCode: 'en',
+                      name: { simpleText: 'English' },
+                      baseUrl: 'https://www.youtube.com/api/timedtext?v=' + videoId + '&lang=en',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          setTimeout: (cb) => {
+            cb();
+            return 1;
+          },
+          clearTimeout: () => {},
+        };
+      },
+      (input) => ({ title: `Video ${input.videoId}`, author_name: 'Channel' }),
+    );
+    expect(videoResult.outputs[0].video.videoId).toBe('dQw4w9WgXcQ');
+
+    // Stale globalThis.ytInitialPlayerResponse must fall through to #movie_player.getPlayerResponse() and fetch subtitles
+    const recoveredVideo = await runPageCode(
+      `const input = ${JSON.stringify({ videoId: 'jNQXAC9IVRw', includeSubtitles: true, lang: 'en' })};\n${videoDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.youtube.com/watch?v=jNQXAC9IVRw'),
+        fetch: async (target) =>
+          response(target, {
+            events: [{ segs: [{ utf8: 'Me at the zoo' }] }],
+          }),
+        globalThis: {
+          ytInitialPlayerResponse: {
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Stale Previous Video' },
+          },
+        },
+        document: {
+          getElementById: (id: string) =>
+            id === 'movie_player'
+              ? {
+                  getPlayerResponse: () => ({
+                    playabilityStatus: { status: 'OK' },
+                    videoDetails: {
+                      videoId: 'jNQXAC9IVRw',
+                      title: 'Me at the zoo',
+                      author: 'jawed',
+                      channelId: 'UC4QobU6STFB0P71PMvOGN5A',
+                      lengthSeconds: '19',
+                      viewCount: '300000000',
+                      shortDescription: 'First YouTube video',
+                    },
+                    captions: {
+                      playerCaptionsTracklistRenderer: {
+                        captionTracks: [
+                          {
+                            languageCode: 'en',
+                            name: { simpleText: 'English' },
+                            baseUrl: 'https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en',
+                          },
+                        ],
+                      },
+                    },
+                  }),
+                }
+              : null,
+        },
+        setTimeout: (cb) => {
+          cb();
+          return 1;
+        },
+        clearTimeout: () => {},
+      },
+    );
+    expect(validator.getValidator(videoDef.outputSchema)(recoveredVideo).valid).toBe(true);
+    expect(recoveredVideo.video.title).toBe('Me at the zoo');
+    expect(recoveredVideo.subtitle).toMatchObject({ languageCode: 'en', text: 'Me at the zoo' });
+
+    const ytSearchDef = recipe('youtube-search-videos');
+    const ytSearchResult = await validateWithFixture(
+      ytSearchDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async () => response('', ''),
+        globalThis: {
+          ytInitialData: {
+            contents: {
+              twoColumnSearchResultsRenderer: {
+                primaryContents: {
+                  sectionListRenderer: {
+                    contents: [
+                      {
+                        itemSectionRenderer: {
+                          contents: [
+                            {
+                              videoRenderer: {
+                                videoId: 'dQw4w9WgXcQ',
+                                title: { runs: [{ text: 'TypeScript JavaScript async guide' }] },
+                                ownerText: { runs: [{ text: 'Dev Channel' }] },
+                                shortViewCountText: { simpleText: '12K views' },
+                                publishedTimeText: { simpleText: '2 days ago' },
+                                lengthText: { simpleText: '10:00' },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+        setTimeout: (cb) => {
+          cb();
+          return 1;
+        },
+        clearTimeout: () => {},
+      }),
+      () => 'TypeScript JavaScript async YouTube',
+    );
+    expect(ytSearchResult.outputs[0].videos[0].videoId).toBe('dQw4w9WgXcQ');
+
+    // Modern YouTube lockupViewModel with channel and views/date split across separate metadataRows
+    const lockupSearch = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'typescript tutorial', limit: 3 })};\n${ytSearchDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.youtube.com/results?search_query=typescript+tutorial'),
+        fetch: async () => response('', ''),
+        globalThis: {
+          ytInitialData: {
+            contents: {
+              twoColumnSearchResultsRenderer: {
+                primaryContents: {
+                  sectionListRenderer: {
+                    contents: [
+                      {
+                        itemSectionRenderer: {
+                          contents: [
+                            {
+                              lockupViewModel: {
+                                contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+                                contentId: 'd56mG7DezGs',
+                                metadata: {
+                                  lockupMetadataViewModel: {
+                                    title: { content: 'TypeScript Tutorial for Beginners' },
+                                    metadata: {
+                                      contentMetadataViewModel: {
+                                        metadataRows: [
+                                          {
+                                            metadataParts: [
+                                              {
+                                                avatarStack: {
+                                                  avatarStackViewModel: {
+                                                    text: { content: 'Programming with Mosh' },
+                                                  },
+                                                },
+                                              },
+                                            ],
+                                          },
+                                          {
+                                            metadataParts: [
+                                              { text: { content: '2.2M views' } },
+                                              { text: { content: '4 years ago' } },
+                                            ],
+                                          },
+                                          {
+                                            isSpacerRow: true,
+                                            lockupContentMetadataRowExtension: {
+                                              contentType: 'METADATA_ROW_CONTENT_TYPE_SPACER',
+                                            },
+                                          },
+                                          {
+                                            lockupContentMetadataRowExtension: {
+                                              contentType: 'METADATA_ROW_CONTENT_TYPE_DESCRIPTION',
+                                            },
+                                            metadataParts: [
+                                              { text: { content: 'Should not override views' } },
+                                            ],
+                                          },
+                                        ],
+                                      },
+                                    },
+                                  },
+                                },
+                                contentImage: {
+                                  thumbnailViewModel: {
+                                    overlays: [
+                                      {
+                                        thumbnailBottomOverlayViewModel: {
+                                          badges: [
+                                            { thumbnailBadgeViewModel: { text: '1:04:28' } },
+                                          ],
+                                        },
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+        setTimeout: (cb) => {
+          cb();
+          return 1;
+        },
+        clearTimeout: () => {},
+      },
+    );
+    expect(validator.getValidator(ytSearchDef.outputSchema)(lockupSearch).valid).toBe(true);
+    expect(lockupSearch.videos[0]).toEqual({
+      videoId: 'd56mG7DezGs',
+      title: 'TypeScript Tutorial for Beginners',
+      url: 'https://www.youtube.com/watch?v=d56mG7DezGs',
+      channel: 'Programming with Mosh',
+      viewsText: '2.2M views',
+      publishedText: '4 years ago',
+      durationText: '1:04:28',
+    });
+  });
+
+  it('validates Reddit subreddit/post recipes and X profile posts recipe', async () => {
+    const subDef = recipe('reddit-subreddit-posts');
+    const subResult = await validateWithFixture(
+      subDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) =>
+          response(target, {
+            data: {
+              children: [
+                {
+                  data: {
+                    id: 'abc123',
+                    subreddit: 'programming',
+                    title: 'Programming systems discussion',
+                    author: 'coder',
+                    score: 420,
+                    num_comments: 35,
+                    permalink: '/r/programming/comments/abc123/programming_systems/',
+                    url: 'https://example.com/article',
+                    is_self: false,
+                    selftext: '',
+                  },
+                },
+              ],
+            },
+          }),
+      }),
+      () => 'r/programming Reddit',
+    );
+    expect(subResult.outputs[0].posts[0].id).toBe('abc123');
+
+    const postDef = recipe('reddit-post-read');
+    const postResult = await validateWithFixture(
+      postDef,
+      (url) => ({
+        location: pageLocation(url),
+        fetch: async (target) => {
+          const postId = target.includes('f9ut5f') ? 'f9ut5f' : '226xun';
+          return response(target, [
+            {
+              data: {
+                children: [
+                  {
+                    data: {
+                      id: postId,
+                      subreddit: 'programming',
+                      title: `Post ${postId}`,
+                      author: 'op',
+                      score: 99,
+                      num_comments: 1,
+                      permalink: `/r/programming/comments/${postId}/post/`,
+                      selftext: 'Post body',
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              data: {
+                children: [
+                  {
+                    kind: 't1',
+                    data: { id: 'c1', author: 'commenter', score: 12, body: 'Great post' },
+                  },
+                ],
+              },
+            },
+          ]);
+        },
+      }),
+      () => 'r/programming comments Reddit',
+    );
+    expect(postResult.outputs[0].post.id).toBe('f9ut5f');
+    expect(postResult.outputs[0].comments[0].id).toBe('c1');
+
+    const profileDef = recipe('x-profile-posts');
+    const profileResult = await validateWithFixture(
+      profileDef,
+      (url) => {
+        const username = new URL(url).pathname.replace(/^\/+/, '').split('/')[0] || 'github';
+        const page = xPage(
+          [xArticle(username, '1234567890123456789', `Hello from ${username}`)],
+          url,
+        );
+        page.document = {
+          ...page.document,
+          querySelector: (selector: string) => {
+            if (selector === '[data-testid="UserName"]')
+              return { innerText: `${username}\n@${username}` };
+            if (selector === '[data-testid="UserDescription"]')
+              return { innerText: `Bio for ${username}` };
+            return null;
+          },
+        };
+        return page;
+      },
+      (input) => `${String(input.username)} @${String(input.username)}`,
+    );
+    expect(profileResult.outputs[0].profile.username).toBe('github');
+    expect(profileResult.outputs[0].posts[0].url).toBe(
+      'https://x.com/github/status/1234567890123456789',
+    );
+
+    // Unready/opaque origins must return page_not_ready without throwing or issuing credentialed fetches
+    const redditFetchOnNullOrigin = jest.fn(async () => response('', ''));
+    const redditNotReady = await runPageCode(
+      `const input = ${JSON.stringify({ subreddit: 'programming', postId: 'f9ut5f', limit: 5 })};\n${postDef.steps[0].args.code}`,
+      {
+        location: { origin: 'null', href: 'about:blank', pathname: '' },
+        fetch: redditFetchOnNullOrigin,
+      },
+    );
+    expect(redditNotReady).toMatchObject({
+      success: false,
+      status: 'page_not_ready',
+      subreddit: 'programming',
+      postId: 'f9ut5f',
+    });
+    expect(redditFetchOnNullOrigin).not.toHaveBeenCalled();
+
+    const xNotReady = await runPageCode(
+      `const input = ${JSON.stringify({ username: 'github', limit: 5 })};\n${profileDef.steps[0].args.code}`,
+      {
+        location: { origin: 'null', href: 'about:blank', pathname: '' },
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(xNotReady).toMatchObject({
+      success: false,
+      status: 'page_not_ready',
+      requiresLogin: false,
+      username: 'github',
+    });
+
+    // old.reddit.com DOM fallback when .json API is unavailable
+    const oldPostLinkEl = {
+      getAttribute: (name: string) =>
+        ({
+          'data-fullname': 't3_f9ut5f',
+          'data-subreddit': 'programming',
+          'data-permalink':
+            '/r/programming/comments/f9ut5f/the_most_recommended_programming_books/',
+          'data-author': 'owenxl',
+          'data-score': '2664',
+          'data-comments-count': '339',
+        })[name] ?? null,
+      querySelector: (selector: string) => {
+        if (selector === 'a.title') {
+          return { innerText: 'The most recommended programming books' };
+        }
+        if (selector.includes('usertext-body')) {
+          return { innerText: 'Curated programming books list.' };
+        }
+        return null;
+      },
+    };
+    const oldDeletedCommentEl = {
+      getAttribute: () => null,
+      querySelector: (selector: string) =>
+        selector.includes('usertext-body') ? { innerText: '[deleted]' } : null,
+    };
+    const oldCommentEl = {
+      getAttribute: (name: string) =>
+        ({
+          'data-fullname': 't1_fiufpgf',
+          'data-author': 'JessieArr',
+        })[name] ?? null,
+      querySelector: (selector: string) => {
+        if (selector.includes('.score.unvoted')) {
+          return {
+            getAttribute: (attr: string) => (attr === 'title' ? '688' : null),
+            textContent: '688 points',
+          };
+        }
+        if (selector.includes('usertext-body')) {
+          return { innerText: 'Working Effectively with Legacy Code' };
+        }
+        return null;
+      },
+    };
+    const oldNestedChildCommentEl = {
+      getAttribute: (name: string) =>
+        ({
+          'data-fullname': 't1_child99',
+          'data-author': 'NestedReplyAuthor',
+        })[name] ?? null,
+      querySelector: (selector: string) => {
+        if (selector.includes('.score.unvoted')) {
+          return {
+            getAttribute: (attr: string) => (attr === 'title' ? '12' : null),
+            textContent: '12 points',
+          };
+        }
+        if (selector.includes('usertext-body')) {
+          return { innerText: 'Nested reply that should not be flattened into top-level comments' };
+        }
+        return null;
+      },
+    };
+    const oldRedditFallback = await runPageCode(
+      `const input = ${JSON.stringify({ subreddit: 'programming', postId: 'f9ut5f', limit: 5 })};\n${postDef.steps[0].args.code}`,
+      {
+        location: pageLocation(
+          'https://old.reddit.com/r/programming/comments/f9ut5f/the_most_recommended_programming_books/',
+        ),
+        fetch: async (target) => response(target, { error: 'rate_limited' }, false, 429),
+        document: {
+          querySelector: (selector: string) =>
+            selector.includes('.thing.link') ? oldPostLinkEl : null,
+          querySelectorAll: (selector: string) => {
+            if (selector === '.commentarea > .sitetable > .thing.comment') {
+              return [oldDeletedCommentEl, oldCommentEl];
+            }
+            if (selector === '.commentarea .thing.comment') {
+              return [oldDeletedCommentEl, oldCommentEl, oldNestedChildCommentEl];
+            }
+            return [];
+          },
+        },
+      },
+    );
+    expect(validator.getValidator(postDef.outputSchema)(oldRedditFallback).valid).toBe(true);
+    expect(oldRedditFallback).toMatchObject({
+      success: true,
+      status: 'ok',
+      post: {
+        id: 'f9ut5f',
+        subreddit: 'programming',
+        title: 'The most recommended programming books',
+        author: 'owenxl',
+        score: 2664,
+        commentsCount: 339,
+        body: 'Curated programming books list.',
+      },
+      comments: [
+        {
+          id: 'fiufpgf',
+          author: 'JessieArr',
+          score: 688,
+          body: 'Working Effectively with Legacy Code',
+        },
+      ],
+      sources: {
+        api: null,
+        page: 'https://old.reddit.com/r/programming/comments/f9ut5f/the_most_recommended_programming_books/',
+      },
+    });
+
+    const oldRedditFlatDomFallback = await runPageCode(
+      `const input = ${JSON.stringify({ subreddit: 'programming', postId: 'f9ut5f', limit: 5 })};\n${postDef.steps[0].args.code}`,
+      {
+        location: pageLocation(
+          'https://old.reddit.com/r/programming/comments/f9ut5f/the_most_recommended_programming_books/',
+        ),
+        fetch: async (target) => response(target, { error: 'rate_limited' }, false, 429),
+        document: {
+          querySelector: (selector: string) =>
+            selector.includes('.thing.link') ? oldPostLinkEl : null,
+          querySelectorAll: (selector: string) =>
+            selector === '.commentarea .thing.comment' ? [oldDeletedCommentEl, oldCommentEl] : [],
+        },
+      },
+    );
+    expect(oldRedditFlatDomFallback.comments).toEqual([
+      {
+        id: 'fiufpgf',
+        author: 'JessieArr',
+        score: 688,
+        body: 'Working Effectively with Legacy Code',
+      },
+    ]);
+  });
+
+  it('classifies GitHub HTTP 403 rate limits separately from non-rate-limit forbidden responses', async () => {
+    const readmeDef = recipe('github-repo-readme');
+    const issueDef = recipe('github-issue-thread');
+    const searchDef = recipe('github-repo-search');
+
+    const withHeaders = (
+      url: string,
+      body: unknown,
+      status: number,
+      headers: Record<string, string>,
+    ) => ({
+      ...response(url, body, false, status),
+      headers: new Headers(headers),
+    });
+
+    const readmeRateLimited = await runPageCode(
+      `const input = ${JSON.stringify({ owner: 'react', repo: 'react' })};\n${readmeDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/react/react'),
+        fetch: async (target) =>
+          withHeaders(target, { message: 'API rate limit exceeded for 1.2.3.4.' }, 403, {
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset': '1795319179',
+          }),
+      },
+    );
+    expect(readmeRateLimited).toMatchObject({
+      success: false,
+      status: 'rate_limited',
+      httpStatus: 403,
+      rateLimitReset: '1795319179',
+    });
+
+    const readmeForbidden = await runPageCode(
+      `const input = ${JSON.stringify({ owner: 'org', repo: 'private-repo' })};\n${readmeDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/org/private-repo'),
+        fetch: async (target) =>
+          withHeaders(target, { message: 'Repository access blocked' }, 403, {
+            'x-ratelimit-remaining': '42',
+          }),
+      },
+    );
+    expect(readmeForbidden).toMatchObject({
+      success: false,
+      status: 'forbidden',
+      httpStatus: 403,
+      message: 'Repository access blocked',
+    });
+
+    const issueForbidden = await runPageCode(
+      `const input = ${JSON.stringify({ owner: 'org', repo: 'private-repo', number: 1 })};\n${issueDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/org/private-repo/issues/1'),
+        fetch: async (target) =>
+          withHeaders(target, { message: 'Resource not accessible by integration' }, 403, {
+            'x-ratelimit-remaining': '50',
+          }),
+      },
+    );
+    expect(issueForbidden).toMatchObject({
+      success: false,
+      status: 'forbidden',
+      httpStatus: 403,
+    });
+
+    const searchForbidden = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'react' })};\n${searchDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/search?q=react&type=repositories'),
+        fetch: async (target) =>
+          withHeaders(target, { message: 'Forbidden' }, 403, { 'x-ratelimit-remaining': '9' }),
+      },
+    );
+    expect(searchForbidden).toMatchObject({
+      success: false,
+      status: 'forbidden',
+      httpStatus: 403,
+    });
+  });
+
+  it('enforces X origin guards, promoted/repost filtering before limit, quote isolation, and media-reply chain continuity', async () => {
+    const searchDef = recipe('x-search-thread');
+    const searchNotReady = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browserpaw', limit: 2 })};\n${searchDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://example.com/search?q=browserpaw'),
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(searchNotReady).toMatchObject({ success: false, status: 'page_not_ready' });
+
+    const makeRichArticle = (opts: {
+      author: string;
+      postId: string;
+      text?: string;
+      quoteText?: string;
+      promoted?: boolean;
+      repostedBy?: string;
+      pinned?: boolean;
+      displayName?: string;
+    }): JsonObject => {
+      const quoteWrap: JsonObject = {
+        closest: (selector: string) => (selector.includes('quoteTweet') ? quoteWrap : null),
+      };
+      const primaryTextEl = opts.text ? { innerText: opts.text, closest: () => null } : null;
+      const quoteTextEl = opts.quoteText
+        ? {
+            innerText: opts.quoteText,
+            closest: (selector: string) => (selector.includes('quoteTweet') ? quoteWrap : null),
+          }
+        : null;
+      const tweetTexts = [primaryTextEl, quoteTextEl].filter(Boolean);
+      const userEl = {
+        innerText: `${opts.displayName ?? opts.author}\n@${opts.author}`,
+        closest: () => null,
+      };
+      const socialText = opts.promoted
+        ? 'Promoted'
+        : opts.repostedBy
+          ? `${opts.repostedBy} reposted`
+          : opts.pinned
+            ? 'Pinned'
+            : '';
+      const socialEl = socialText ? { innerText: socialText, closest: () => null } : null;
+      const article: JsonObject = {
+        getBoundingClientRect: () => ({ width: 600, height: 200 }),
+        contains: (node: unknown) => node === quoteWrap,
+        closest: (selector: string) => {
+          if (selector === 'section') return article.__section || null;
+          if (opts.promoted && selector.includes('placementTracking')) return {};
+          return null;
+        },
+        querySelector: (selector: string) => {
+          if (selector === '[data-testid="tweetText"]') return primaryTextEl || quoteTextEl;
+          if (selector === '[data-testid="User-Name"]') return userEl;
+          if (selector.includes('socialContext') || selector.includes('SocialContext')) {
+            return socialEl;
+          }
+          return null;
+        },
+        querySelectorAll: (selector: string) => {
+          if (selector === '[data-testid="tweetText"]') return tweetTexts;
+          if (selector === '[data-testid="User-Name"]') return [userEl];
+          if (selector === 'a:has(time)') {
+            return [
+              {
+                getAttribute: () => `/${opts.author}/status/${opts.postId}`,
+                closest: () => null,
+                querySelector: () => ({ getAttribute: () => '2026-11-22T00:00:00.000Z' }),
+              },
+            ];
+          }
+          if (selector === 'span') {
+            return [
+              {
+                innerText: opts.displayName ?? opts.author,
+                closest: (sel: string) => (sel.includes('User-Name') ? userEl : null),
+              },
+            ];
+          }
+          return [];
+        },
+      };
+      return article;
+    };
+
+    const searchResult = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browserpaw', limit: 2 })};\n${searchDef.steps[0].args.code}`,
+      xPage(
+        [
+          makeRichArticle({ author: 'sponsor', postId: '1', text: 'Buy now', promoted: true }),
+          makeRichArticle({ author: 'quoter', postId: '2', quoteText: 'Quoted only body' }),
+          makeRichArticle({
+            author: 'ad_author',
+            displayName: 'Ad',
+            postId: '3',
+            text: 'Real post 1',
+          }),
+          makeRichArticle({ author: 'alice', postId: '4', text: 'Real post 2' }),
+        ],
+        'https://mobile.x.com/search?q=browserpaw&src=typed_query&f=live',
+      ),
+    );
+    expect(searchResult).toMatchObject({
+      success: true,
+      status: 'ok',
+      coverage: 'visible_only',
+    });
+    expect((searchResult.posts as JsonObject[]).map((post) => post.url)).toEqual([
+      'https://x.com/ad_author/status/3',
+      'https://x.com/alice/status/4',
+    ]);
+    expect((searchResult.posts as JsonObject[])[0].author).toBe('@ad_author');
+
+    const profileDef = recipe('x-profile-posts');
+    const profilePage = xPage(
+      [
+        makeRichArticle({ author: 'sponsor', postId: '10', text: 'Ad text', promoted: true }),
+        makeRichArticle({
+          author: 'other',
+          postId: '11',
+          text: 'Reposted item',
+          repostedBy: 'github',
+        }),
+        makeRichArticle({ author: 'github', postId: '12', text: 'Pinned release', pinned: true }),
+        makeRichArticle({ author: 'github', postId: '13', text: 'Second post' }),
+      ],
+      'https://x.com/github',
+    );
+    const profileResult = await runPageCode(
+      `const input = ${JSON.stringify({ username: 'github', limit: 2 })};\n${profileDef.steps[0].args.code}`,
+      profilePage,
+    );
+    expect(profileResult).toMatchObject({ success: true, status: 'ok', coverage: 'visible_only' });
+    expect((profileResult.posts as JsonObject[]).map((post) => post.url)).toEqual([
+      'https://x.com/github/status/12',
+      'https://x.com/github/status/13',
+    ]);
+
+    const threadDef = recipe('x-visible-thread');
+    const threadNotReady = await runPageCode(
+      `const input = ${JSON.stringify({ author: 'alice', postId: '100', limit: 5 })};\n${threadDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://example.com/alice/status/100'),
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(threadNotReady).toMatchObject({ success: false, status: 'page_not_ready' });
+
+    const threadResult = await runPageCode(
+      `const input = ${JSON.stringify({ author: 'alice', postId: '100', limit: 5 })};\n${threadDef.steps[0].args.code}`,
+      xPage(
+        [
+          xArticle('alice', '100', 'Focal tweet'),
+          xArticle('alice', '101', '', '100'),
+          xArticle('alice', '102', 'Follow-up after media-only reply', '101'),
+        ],
+        'https://x.com/alice/status/100',
+      ),
+    );
+    expect(threadResult).toMatchObject({ success: true, status: 'ok', coverage: 'visible_only' });
+    expect((threadResult.posts as JsonObject[]).map((post) => post.postId)).toEqual(['100', '102']);
+  });
+
+  it('hardens Reddit, V2EX, Bilibili, and YouTube edge cases (defaults, 403/412, fallbacks, consent/bot walls)', async () => {
+    const subDef = recipe('reddit-subreddit-posts');
+    const sub403 = await runPageCode(
+      `const input = ${JSON.stringify({ subreddit: 'nsfw_sub' })};\n${subDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.reddit.com/r/nsfw_sub/hot/'),
+        fetch: async (target) => response(target, { reason: 'quarantined' }, false, 403),
+      },
+    );
+    expect(sub403).toMatchObject({
+      success: false,
+      status: 'over18_or_quarantined',
+      httpStatus: 403,
+    });
+
+    const subFiltered = await runPageCode(
+      `const input = ${JSON.stringify({ subreddit: 'typescript', limit: 1 })};\n${subDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://sh.reddit.com/r/typescript/hot/'),
+        fetch: async (target) =>
+          response(target, {
+            data: {
+              children: [
+                {
+                  data: {
+                    id: 'ad1',
+                    title: 'Promoted',
+                    promoted: true,
+                    permalink: '/r/typescript/comments/ad1/x/',
+                  },
+                },
+                {
+                  data: {
+                    id: 'p1',
+                    title: 'TS 6.0',
+                    author: 'dev',
+                    score: 50,
+                    num_comments: 3,
+                    permalink: '/r/typescript/comments/p1/ts/',
+                  },
+                },
+              ],
+            },
+          }),
+      },
+    );
+    expect(subFiltered).toMatchObject({ success: true, status: 'ok', sort: 'hot' });
+    expect((subFiltered.posts as JsonObject[]).map((post) => post.id)).toEqual(['p1']);
+
+    const v2exDef = recipe('v2ex-node-topics');
+    const v2exHot = await runPageCode(
+      `const input = ${JSON.stringify({})};\n${v2exDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.v2ex.com/api/topics/hot.json'),
+        fetch: async (target) => {
+          expect(target).toBe('https://www.v2ex.com/api/topics/hot.json');
+          return response(target, [
+            {
+              id: 2026,
+              title: 'Hot V2EX topic',
+              url: 'https://www.v2ex.com/t/2026',
+              node: { name: 'share', title: 'Share' },
+              member: { username: 'alice' },
+              replies: 4,
+              created: 1700000000,
+              content: 'Summary',
+            },
+          ]);
+        },
+      },
+    );
+    expect(v2exHot).toMatchObject({ success: true, status: 'ok', node: 'hot' });
+
+    const biliDef = recipe('bilibili-popular-videos');
+    const bili412 = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 3, page: 1 })};\n${biliDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async (target) =>
+          response(target, { code: -412, message: 'precondition failed' }, false, 412),
+      },
+    );
+    expect(bili412).toMatchObject({ success: false, status: 'rate_limited', httpStatus: 412 });
+
+    const biliDomFallback = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 2, page: 1 })};\n${biliDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async (target) => response(target, { code: -412 }, false, 412),
+        document: {
+          querySelectorAll: (selector: string) => {
+            const card = {
+              querySelector: (sub: string) => {
+                if (sub.includes('/video/BV')) {
+                  return { getAttribute: () => '/video/BV1Ab411c7mD' };
+                }
+                if (sub.includes('.video-name')) return { innerText: 'Fallback Video' };
+                if (sub.includes('.up-name')) return { innerText: 'Creator' };
+                return null;
+              },
+            };
+            if (selector.includes('.popular-video-list')) {
+              return [
+                {
+                  hidden: false,
+                  getAttribute: () => null,
+                  querySelectorAll: (sub: string) => (sub.includes('.video-card') ? [card] : []),
+                },
+              ];
+            }
+            return [];
+          },
+        },
+      },
+    );
+    expect(biliDomFallback).toMatchObject({
+      success: true,
+      status: 'ok',
+      sources: { api: null, page: 'https://www.bilibili.com/v/popular/all' },
+    });
+
+    const ytSearchDef = recipe('youtube-search-videos');
+    const ytConsent = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browserpaw' })};\n${ytSearchDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://consent.youtube.com/m?continue=https://www.youtube.com/'),
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(ytConsent).toMatchObject({ success: false, status: 'consent_required' });
+
+    const ytBot = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browserpaw' })};\n${ytSearchDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.youtube.com/sorry/index'),
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(ytBot).toMatchObject({ success: false, status: 'bot_check', requiresLogin: true });
+  });
+
+  it('binds fallback results to the requested query, node, container, and response shape', async () => {
+    const ytSearchDef = recipe('youtube-search-videos');
+    const staleCard = {
+      closest: () => null,
+      getAttribute: () => null,
+      querySelector: (selector: string) =>
+        selector === 'a#video-title'
+          ? {
+              getAttribute: (name: string) => (name === 'href' ? '/watch?v=dQw4w9WgXcQ' : null),
+              innerText: 'Stale previous result',
+            }
+          : null,
+      querySelectorAll: () => [],
+    };
+    const youtubeDom = (href: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ query: 'typescript tutorial', limit: 3 })};\n${ytSearchDef.steps[0].args.code}`,
+        {
+          location: pageLocation(href),
+          fetch: async () => response('', ''),
+          globalThis: {},
+          document: {
+            querySelector: () => null,
+            querySelectorAll: (selector: string) =>
+              selector === 'ytd-video-renderer' ? [staleCard] : [],
+          },
+          setTimeout: (callback) => {
+            callback();
+            return 1;
+          },
+          clearTimeout: () => {},
+        },
+      );
+
+    expect(
+      await youtubeDom('https://www.youtube.com/results?search_query=javascript+async'),
+    ).toMatchObject({ success: false, status: 'loading_timeout' });
+    expect(
+      await youtubeDom('https://www.youtube.com/results?search_query=typescript+tutorial'),
+    ).toMatchObject({
+      success: true,
+      status: 'ok',
+      coverage: 'visible_only',
+      limit: 3,
+      returnedCount: 1,
+      videos: [{ videoId: 'dQw4w9WgXcQ' }],
+    });
+
+    const mdnDef = recipe('mdn-search');
+    const mdnStructure = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'fetch', limit: 3 })};\n${mdnDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://developer.mozilla.org/en-US/search?q=fetch'),
+        fetch: async (target) => response(target, { metadata: { total: { value: 0 } } }),
+      },
+    );
+    expect(mdnStructure).toMatchObject({ success: false, status: 'schema_changed' });
+
+    const biliDef = recipe('bilibili-popular-videos');
+    const unrelatedLink = {
+      matches: (selector: string) => selector === 'a[href]',
+      getAttribute: (name: string) =>
+        name === 'href' ? '/video/BV1xx411c7mD' : name === 'title' ? 'Unrelated link' : null,
+      innerText: 'Unrelated link',
+    };
+    const biliWholePage = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 3, page: 1 })};\n${biliDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async () => {
+          throw new Error('network down');
+        },
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector.includes('a[href*="/video/BV"]') ? [unrelatedLink] : [],
+        },
+      },
+    );
+    expect(biliWholePage).toMatchObject({ success: false, status: 'fetch_error' });
+
+    const v2exDef = recipe('v2ex-node-topics');
+    const topic = (nodeName: string) => ({
+      id: 1001,
+      title: 'Topic',
+      url: 'https://www.v2ex.com/t/1001',
+      node: { name: nodeName },
+      member: { username: 'dev' },
+      replies: 1,
+      created: 1700000000,
+      content: 'Body',
+    });
+    const v2ex = (nodeName: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ node: 'python', limit: 3 })};\n${v2exDef.steps[0].args.code}`,
+        {
+          location: pageLocation('https://www.v2ex.com/go/python'),
+          fetch: async (target) => response(target, [topic(nodeName)]),
+        },
+      );
+    expect(await v2ex('share')).toMatchObject({ success: false, status: 'schema_changed' });
+    expect(await v2ex('python')).toMatchObject({
+      success: true,
+      status: 'ok',
+      node: 'python',
+    });
+  });
+});
+
+describe('expanded read-only marketplace recipes', () => {
+  const siteLocation = (href: string): JsonObject => {
+    const url = new URL(href);
+    return { ...pageLocation(href), hostname: url.hostname };
+  };
+
+  it('reads Hacker News feeds, explicit empty results, and the visible .athing fallback', async () => {
+    const definition = recipe('hackernews-top-stories');
+    const page = siteLocation('https://news.ycombinator.com/news');
+    const fetch = async (target: string) => {
+      const parsed = new URL(target);
+      if (parsed.pathname === '/v0/topstories.json') return response(target, [101, 102]);
+      if (parsed.pathname === '/v0/item/101.json') {
+        return response(target, {
+          id: 101,
+          title: 'First   story',
+          url: 'https://example.com/first',
+          by: 'alice',
+          score: 42,
+          descendants: 7,
+        });
+      }
+      if (parsed.pathname === '/v0/item/102.json') {
+        return response(target, {
+          id: 102,
+          title: 'Second story',
+          by: 'bob',
+          score: 9,
+          descendants: 3,
+        });
+      }
+      return response(target, {}, false, 404);
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'top', limit: 2 })};\n${definition.steps[0].args.code}`,
+      { location: page, fetch },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      feed: 'top',
+      sources: { api: 'https://hacker-news.firebaseio.com/v0/topstories.json' },
+    });
+    expect(output.stories).toEqual([
+      {
+        id: 101,
+        title: 'First story',
+        url: 'https://example.com/first',
+        hnUrl: 'https://news.ycombinator.com/item?id=101',
+        author: 'alice',
+        score: 42,
+        comments: 7,
+      },
+      {
+        id: 102,
+        title: 'Second story',
+        url: 'https://news.ycombinator.com/item?id=102',
+        hnUrl: 'https://news.ycombinator.com/item?id=102',
+        author: 'bob',
+        score: 9,
+        comments: 3,
+      },
+    ]);
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'new', limit: 5 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        fetch: async (target) => response(target, []),
+      },
+    );
+    expect(empty).toMatchObject({
+      success: true,
+      status: 'empty',
+      feed: 'new',
+      stories: [],
+    });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    const titleLink = {
+      innerText: 'Fallback story',
+      getAttribute: () => 'https://example.com/fallback',
+    };
+    const subtext = {
+      querySelector: (selector: string) => {
+        if (selector === '.hnuser') return { innerText: 'carol' };
+        if (selector === '.score') return { innerText: '88 points' };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector.includes('item?id=') ? [{ innerText: '12 comments' }] : [],
+    };
+    const row = {
+      getAttribute: (name: string) => (name === 'id' ? '202' : null),
+      querySelector: (selector: string) => {
+        if (selector === '.titleline a') return titleLink;
+        if (selector === '.subtext') return subtext;
+        return null;
+      },
+    };
+    const fallback = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'top', limit: 1 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        fetch: async () => {
+          throw new Error('network down');
+        },
+        document: {
+          querySelectorAll: (selector: string) => (selector === '.athing' ? [row] : []),
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(fallback).valid).toBe(true);
+    expect(fallback).toMatchObject({
+      success: true,
+      status: 'ok',
+      sources: { api: null, page: 'https://news.ycombinator.com/news' },
+      stories: [
+        {
+          id: 202,
+          title: 'Fallback story',
+          url: 'https://example.com/fallback',
+          author: 'carol',
+          score: 88,
+          comments: 12,
+        },
+      ],
+    });
+  });
+
+  it('parses arXiv Atom entries, empty feeds, and rate limits without inventing papers', async () => {
+    const definition = recipe('arxiv-paper-search');
+    const xml = `
+      <feed>
+        <entry>
+          <id>http://arxiv.org/abs/2401.00001v1</id>
+          <title>Browser   automation for everyone</title>
+          <summary>A practical study of browser automation.</summary>
+          <author><name>Alice</name></author>
+          <author><name>Bob</name></author>
+          <published>2026-01-02T03:04:05Z</published>
+          <link rel="alternate" href="http://arxiv.org/abs/2401.00001v1" />
+        </entry>
+      </feed>`;
+    const parser = class {
+      parseFromString(value: string) {
+        return arxivAtomDocument(value);
+      }
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browser automation', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=browser+automation&searchtype=all'),
+        fetch: async (target) => {
+          expect(new URL(target).searchParams.get('search_query')).toBe('all:browser automation');
+          return response(target, xml);
+        },
+        DOMParser: parser,
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      query: 'browser automation',
+      papers: [
+        {
+          id: '2401.00001v1',
+          title: 'Browser automation for everyone',
+          summary: 'A practical study of browser automation.',
+          authors: ['Alice', 'Bob'],
+          published: '2026-01-02T03:04:05Z',
+          url: 'https://arxiv.org/abs/2401.00001v1',
+        },
+      ],
+      sources: { page: 'https://arxiv.org/search/?query=browser+automation&searchtype=all' },
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'no such paper', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=no+such+paper&searchtype=all'),
+        fetch: async (target) => response(target, '<feed></feed>'),
+        DOMParser: parser,
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', papers: [] });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    const limited = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browser automation', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=browser+automation&searchtype=all'),
+        fetch: async (target) => response(target, {}, false, 429),
+        DOMParser: parser,
+      },
+    );
+    expect(limited).toMatchObject({ success: false, status: 'rate_limited', httpStatus: 429 });
+  });
+
+  it('reads visible Zhihu cards and reports login or captcha walls cleanly', async () => {
+    const definition = recipe('zhihu-public-search');
+    const card = {
+      className: 'SearchResult-Card',
+      querySelector: (selector: string) => {
+        if (selector === 'h2.ContentItem-title a') {
+          return {
+            innerText: 'How does browser automation work?',
+            getAttribute: () => 'https://www.zhihu.com/question/100/answer/200',
+          };
+        }
+        if (selector === '.RichText') return { innerText: 'A detailed public answer.' };
+        if (selector === '.ContentItem-type, .SearchItem-type') return { innerText: '回答' };
+        return null;
+      },
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: '浏览器自动化', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation(
+          'https://www.zhihu.com/search?type=content&q=%E6%B5%8F%E8%A7%88%E5%99%A8%E8%87%AA%E5%8A%A8%E5%8C%96',
+        ),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector === 'div.SearchResult-Card' ? [card] : [],
+          querySelector: () => null,
+          body: { innerText: '知乎搜索' },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      items: [
+        {
+          title: 'How does browser automation work?',
+          url: 'https://www.zhihu.com/question/100/answer/200',
+          excerpt: 'A detailed public answer.',
+          type: 'answer',
+        },
+      ],
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '没有找到相关结果' },
+        },
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', items: [] });
+
+    const login = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '登录知乎' },
+        },
+      },
+    );
+    expect(login).toMatchObject({ success: false, status: 'requires_auth', requiresLogin: true });
+
+    const captcha = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: (selector: string) => (selector.includes('Captcha') ? {} : null),
+          body: { innerText: '安全验证' },
+        },
+      },
+    );
+    expect(captcha).toMatchObject({ success: false, status: 'blocked' });
+  });
+
+  it('reads Douban results, unwraps link2 targets, and reports rate limiting cleanly', async () => {
+    const definition = recipe('douban-subject-search');
+    const card = {
+      querySelector: (selector: string) => {
+        if (selector === 'h3 a') {
+          return {
+            innerText: '三体',
+            getAttribute: () =>
+              'https://www.douban.com/link2/?url=https%3A%2F%2Fbook.douban.com%2Fsubject%2F1084336%2F&query=%E4%B8%89%E4%BD%93',
+          };
+        }
+        if (selector === '.rating_nums') return { innerText: '9.3' };
+        if (selector === '.subject-cast') return { innerText: '刘慈欣 / 重庆出版社 / 2008' };
+        return null;
+      },
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: '三体', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=%E4%B8%89%E4%BD%93'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector === '.result-list .result' ? [card] : [],
+          querySelector: () => null,
+          body: { innerText: '豆瓣搜索' },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      subjects: [
+        {
+          title: '三体',
+          url: 'https://book.douban.com/subject/1084336/',
+          rating: '9.3',
+          meta: '刘慈欣 / 重庆出版社 / 2008',
+        },
+      ],
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '没有找到相关条目' },
+        },
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', subjects: [] });
+
+    const limited = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '检测到有异常请求' },
+        },
+      },
+    );
+    expect(limited).toMatchObject({ success: false, status: 'rate_limited' });
+  });
+
+  it('publishes a catalog whose SHA-256 values match the recipe bytes', () => {
+    const catalogPath = path.resolve(
+      __dirname,
+      '../../../skills/browserpaw/assets/marketplace/catalog.json',
+    );
+    const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as JsonObject;
+    expect(catalog.version).toBe(1);
+    expect(catalog.appVersion).toBe(rootVersion);
+    expect(Array.isArray(catalog.plugins)).toBe(true);
+    expect(catalog.plugins).toHaveLength(23);
+
+    const expectedCategories: Record<string, string> = {
+      'x-search-thread': 'social',
+      'x-visible-thread': 'social',
+      'x-profile-posts': 'social',
+      'x-post-detail': 'social',
+      'xiaohongshu-visible-search': 'social',
+      'zhihu-public-search': 'social',
+      'github-repo-search': 'code',
+      'github-repo-readme': 'code',
+      'github-releases': 'code',
+      'github-issue-thread': 'code',
+      'npm-compare': 'code',
+      'bilibili-popular-videos': 'video',
+      'bilibili-video-detail': 'video',
+      'youtube-search-videos': 'video',
+      'youtube-video-read': 'video',
+      'douban-subject-search': 'community',
+      'reddit-subreddit-posts': 'community',
+      'reddit-post-read': 'community',
+      'v2ex-node-topics': 'community',
+      'v2ex-topic-read': 'community',
+      'hackernews-top-stories': 'community',
+      'mdn-search': 'research',
+      'arxiv-paper-search': 'research',
+    };
+    const ids = (catalog.plugins as JsonObject[]).map((entry) => String(entry.id));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.sort()).toEqual(Object.keys(expectedCategories).sort());
+
+    const expectedKeys = [
+      'category',
+      'description',
+      'descriptionZh',
+      'domains',
+      'iconKey',
+      'id',
+      'name',
+      'nameZh',
+      'recipePath',
+      'sha256',
+      'version',
+    ];
+    for (const entry of catalog.plugins as JsonObject[]) {
+      expect(Object.keys(entry).sort()).toEqual(expectedKeys);
+      expect(entry.category).toBe(expectedCategories[String(entry.id)]);
+      expect(entry.iconKey).toBe(`cat-${entry.category}`);
+      expect(entry.version).toBe('5.2.0');
+      expect(entry.recipePath).toBe(`skills/browserpaw/assets/recipes/${entry.id}.json`);
+      expect(String(entry.nameZh || '')).not.toBe('');
+      expect(String(entry.descriptionZh || '')).not.toBe('');
+
+      const definition = recipe(String(entry.id));
+      expect(entry.name).toBe(definition.name);
+      expect(entry.description).toBe(definition.description);
+      expect(entry.domains).toEqual(definition.domains);
+      const bytes = fs.readFileSync(path.join(recipeRoot, `${entry.id}.json`));
+      expect(entry.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    }
+    expect(Object.keys(PUBLISHED_READ_ONLY_PROGRAMS).sort()).toEqual(ids);
   });
 });

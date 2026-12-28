@@ -38,11 +38,30 @@ export const MAX_CANVAS_AREA = 268435456;
  * @returns Stitched canvas
  */
 export async function stitchImages(
-  parts: { dataUrl: string; y: number }[],
+  parts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[],
   totalWidthPx: number,
   totalHeightPx: number,
 ): Promise<OffscreenCanvas> {
-  let safeWidth = Math.max(1, Math.round(totalWidthPx));
+  // Callers may pass the document width while each vertical slice only covers
+  // the viewport width. Allocating the wider canvas leaves a blank strip on the
+  // right. Probe the first slice and stitch at the width that was actually
+  // captured; the caller reports the resulting coverage.
+  let contentWidthPx = Math.max(1, Math.round(totalWidthPx));
+  let firstBitmap: ImageBitmap | null = null;
+  if (parts.length > 0) {
+    try {
+      const probe = parts[0].bitmap ?? (await createImageBitmapFromUrl(parts[0].dataUrl));
+      if (!parts[0].bitmap) firstBitmap = probe;
+      const probeWidth = Number(probe.width);
+      if (Number.isFinite(probeWidth) && probeWidth > 0) {
+        contentWidthPx = Math.min(contentWidthPx, Math.round(probeWidth));
+      }
+    } catch {
+      // Keep the requested width; individual parts are still clipped to it.
+    }
+  }
+
+  let safeWidth = Math.max(1, contentWidthPx);
   let safeHeight = Math.max(1, Math.round(totalHeightPx));
   let scale = 1.0;
 
@@ -59,6 +78,13 @@ export async function stitchImages(
   }
 
   if (typeof OffscreenCanvas === 'undefined') {
+    if (firstBitmap && typeof firstBitmap.close === 'function') firstBitmap.close();
+    for (const part of parts) {
+      if (part.bitmap && typeof part.bitmap.close === 'function') {
+        part.bitmap.close();
+        part.bitmap = undefined;
+      }
+    }
     return {
       width: safeWidth,
       height: safeHeight,
@@ -66,51 +92,73 @@ export async function stitchImages(
     } as any;
   }
 
-  const canvas = new OffscreenCanvas(safeWidth, safeHeight);
-  const ctx = canvas.getContext('2d');
+  try {
+    const canvas = new OffscreenCanvas(safeWidth, safeHeight);
+    const ctx = canvas.getContext('2d');
 
-  if (!ctx) {
-    throw new Error('Unable to get canvas context');
-  }
+    if (!ctx) {
+      throw new Error('Unable to get canvas context');
+    }
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  for (const part of parts) {
-    let img: ImageBitmap | null = null;
-    try {
-      img = await createImageBitmapFromUrl(part.dataUrl);
-      const sx = 0;
-      const sy = 0;
-      const sWidth = img.width;
-      let sHeight = img.height;
-
-      if (scale === 1.0) {
-        const dy = Math.round(part.y);
-        if (dy + sHeight > safeHeight) {
-          sHeight = safeHeight - dy;
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+      let img: ImageBitmap | null = null;
+      try {
+        if (part.bitmap) {
+          img = part.bitmap;
+          part.bitmap = undefined;
+        } else if (index === 0 && firstBitmap) {
+          img = firstBitmap;
+          firstBitmap = null;
+        } else {
+          img = await createImageBitmapFromUrl(part.dataUrl);
         }
-        if (sHeight <= 0) continue;
-        ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, sWidth, sHeight);
-      } else {
-        const dy = Math.round(part.y * scale);
-        const dw = Math.round(sWidth * scale);
-        let dh = Math.round(sHeight * scale);
-        if (dy + dh > safeHeight) {
-          dh = safeHeight - dy;
+        const sx = 0;
+        const sy = 0;
+        const sWidth = img.width;
+        let sHeight = img.height;
+
+        if (scale === 1.0) {
+          const dy = Math.round(part.y);
+          if (dy + sHeight > safeHeight) {
+            sHeight = safeHeight - dy;
+          }
+          if (sHeight <= 0) continue;
+          const dw = Math.min(sWidth, safeWidth);
+          ctx.drawImage(img, sx, sy, dw, sHeight, 0, dy, dw, sHeight);
+        } else {
+          const dy = Math.round(part.y * scale);
+          const dw = Math.min(Math.round(sWidth * scale), safeWidth);
+          let dh = Math.round(sHeight * scale);
+          if (dy + dh > safeHeight) {
+            dh = safeHeight - dy;
+          }
+          if (dh <= 0) continue;
+          ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, dw, dh);
         }
-        if (dh <= 0) continue;
-        ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, dw, dh);
+      } catch (error) {
+        console.error('Error stitching image part:', error, part);
+      } finally {
+        if (img && typeof img.close === 'function') {
+          img.close();
+        }
       }
-    } catch (error) {
-      console.error('Error stitching image part:', error, part);
-    } finally {
-      if (img && typeof img.close === 'function') {
-        img.close();
+    }
+    return canvas;
+  } finally {
+    if (firstBitmap && typeof firstBitmap.close === 'function') {
+      firstBitmap.close();
+    }
+    for (const part of parts) {
+      if (part.bitmap && typeof part.bitmap.close === 'function') {
+        part.bitmap.close();
+        part.bitmap = undefined;
       }
     }
   }
-  return canvas;
 }
 
 /**
@@ -219,6 +267,16 @@ export async function canvasToDataURL(
     type: format,
     quality: isLossy ? quality : undefined,
   });
+
+  if (typeof blob.arrayBuffer === 'function' && typeof globalThis.btoa === 'function') {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const chunkSize = 0x8000;
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    }
+    return `data:${blob.type || format};base64,${globalThis.btoa(chunks.join(''))}`;
+  }
 
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -351,7 +409,6 @@ export async function smartCompressForTransport(
   const imageBitmap = await createImageBitmapFromUrl(imageDataUrl);
   const origW = imageBitmap.width;
   const origH = imageBitmap.height;
-  imageBitmap.close();
 
   const getBase64Len = (dataUrl: string) => {
     const comma = dataUrl.indexOf(',');
@@ -366,6 +423,7 @@ export async function smartCompressForTransport(
     initialLen <= maxBytes &&
     (!options?.preferredFormat || imageDataUrl.startsWith(`data:${options.preferredFormat}`))
   ) {
+    imageBitmap.close?.();
     const mime = (imageDataUrl.match(/^data:([^;]+);/) || [])[1] || preferredFormat;
     return {
       dataUrl: imageDataUrl,
@@ -378,71 +436,100 @@ export async function smartCompressForTransport(
     };
   }
 
-  // Phase 1: High-Clarity Optimization at Scale 1.0 (Zero downsampling blur)
-  // PNG can exceed the inline preview budget; use JPEG for transport instead
-  // of silently changing the caller's requested format to WebP.
-  const targetFormat = 'image/jpeg' as const;
-  const qualitySteps = [options?.quality ?? 0.85, 0.72, 0.6, 0.48];
-  let bestCandidate: { dataUrl: string; mimeType: string } | null = null;
-  let bestCandidateLen = Infinity;
+  try {
+    // Phase 1: High-Clarity Optimization at Scale 1.0 (Zero downsampling blur)
+    // PNG can exceed the inline preview budget; use JPEG for transport instead
+    // of silently changing the caller's requested format to WebP.
+    const targetFormat = 'image/jpeg' as const;
+    const qualitySteps = [options?.quality ?? 0.85, 0.72, 0.6, 0.48];
+    let bestCandidate: { dataUrl: string; mimeType: string } | null = null;
+    let bestCandidateLen = Infinity;
 
-  for (const q of qualitySteps) {
-    const candidate = await compressImage(imageDataUrl, {
-      scale: 1.0,
-      quality: q,
-      format: targetFormat,
-    });
-    const cLen = getBase64Len(candidate.dataUrl);
-    if (cLen < bestCandidateLen) {
-      bestCandidate = candidate;
-      bestCandidateLen = cLen;
+    let fullCanvas: OffscreenCanvas | null = null;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      fullCanvas = new OffscreenCanvas(origW, origH);
+      const ctx = fullCanvas.getContext('2d');
+      if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
+      ctx.drawImage(imageBitmap, 0, 0, origW, origH);
     }
-    if (cLen <= maxBytes) {
+
+    for (const q of qualitySteps) {
+      const candidate = fullCanvas
+        ? {
+            dataUrl: await canvasToDataURL(fullCanvas, targetFormat, q),
+            mimeType: targetFormat,
+          }
+        : await compressImage(imageDataUrl, {
+            scale: 1.0,
+            quality: q,
+            format: targetFormat,
+          });
+      const cLen = getBase64Len(candidate.dataUrl);
+      if (cLen < bestCandidateLen) {
+        bestCandidate = candidate;
+        bestCandidateLen = cLen;
+      }
+      if (cLen <= maxBytes) {
+        return {
+          dataUrl: candidate.dataUrl,
+          mimeType: candidate.mimeType,
+          width: origW,
+          height: origH,
+          scaleRatio: 1.0,
+          wasDownscaled: false,
+          byteLength: cLen,
+        };
+      }
+    }
+
+    // Phase 2: Proportional Scaling as Last Resort for Massive Images
+    if (options?.allowDimensionScaling !== false && bestCandidate) {
+      const scaleRatio = Math.max(
+        0.25,
+        Math.min(0.85, Math.sqrt((maxBytes * 0.9) / bestCandidateLen)),
+      );
+      const scaledW = Math.round(origW * scaleRatio);
+      const scaledH = Math.round(origH * scaleRatio);
+      let thumb: { dataUrl: string; mimeType: string };
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const scaledCanvas = new OffscreenCanvas(scaledW, scaledH);
+        const scaledCtx = scaledCanvas.getContext('2d');
+        if (!scaledCtx) throw new Error('Failed to get 2D context from OffscreenCanvas');
+        scaledCtx.drawImage(imageBitmap, 0, 0, scaledW, scaledH);
+        thumb = {
+          dataUrl: await canvasToDataURL(scaledCanvas, targetFormat, 0.75),
+          mimeType: targetFormat,
+        };
+      } else {
+        thumb = await compressImage(imageDataUrl, {
+          scale: scaleRatio,
+          quality: 0.75,
+          format: targetFormat,
+        });
+      }
       return {
-        dataUrl: candidate.dataUrl,
-        mimeType: candidate.mimeType,
-        width: origW,
-        height: origH,
-        scaleRatio: 1.0,
-        wasDownscaled: false,
-        byteLength: cLen,
+        dataUrl: thumb.dataUrl,
+        mimeType: thumb.mimeType,
+        width: scaledW,
+        height: scaledH,
+        scaleRatio,
+        wasDownscaled: true,
+        byteLength: getBase64Len(thumb.dataUrl),
       };
     }
-  }
 
-  // Phase 2: Proportional Scaling as Last Resort for Massive Images
-  if (options?.allowDimensionScaling !== false && bestCandidate) {
-    const scaleRatio = Math.max(
-      0.25,
-      Math.min(0.85, Math.sqrt((maxBytes * 0.9) / bestCandidateLen)),
-    );
-    const thumb = await compressImage(imageDataUrl, {
-      scale: scaleRatio,
-      quality: 0.75,
-      format: targetFormat,
-    });
-    const scaledW = Math.round(origW * scaleRatio);
-    const scaledH = Math.round(origH * scaleRatio);
     return {
-      dataUrl: thumb.dataUrl,
-      mimeType: thumb.mimeType,
-      width: scaledW,
-      height: scaledH,
-      scaleRatio,
-      wasDownscaled: true,
-      byteLength: getBase64Len(thumb.dataUrl),
+      dataUrl: bestCandidate?.dataUrl || imageDataUrl,
+      mimeType: bestCandidate?.mimeType || preferredFormat,
+      width: origW,
+      height: origH,
+      scaleRatio: 1.0,
+      wasDownscaled: false,
+      byteLength: bestCandidateLen,
     };
+  } finally {
+    imageBitmap.close?.();
   }
-
-  return {
-    dataUrl: bestCandidate?.dataUrl || imageDataUrl,
-    mimeType: bestCandidate?.mimeType || preferredFormat,
-    width: origW,
-    height: origH,
-    scaleRatio: 1.0,
-    wasDownscaled: false,
-    byteLength: bestCandidateLen,
-  };
 }
 
 export interface CoordinateGridOptions {
@@ -682,119 +769,6 @@ export async function overlayCoordinateGrid(
     ctx.restore();
 
     return await canvasToDataURL(canvas, format, quality);
-  } finally {
-    if (imageBitmap && typeof imageBitmap.close === 'function') {
-      imageBitmap.close();
-    }
-  }
-}
-
-export const JEV_VISION_MIN_DIM = 280;
-export const JEV_VISION_MAX_DIM = 1568;
-
-export function calculateDecodedBase64ByteLength(dataUrlOrB64: string): number {
-  const commaIdx = dataUrlOrB64.indexOf(',');
-  const b64 = commaIdx >= 0 ? dataUrlOrB64.slice(commaIdx + 1) : dataUrlOrB64;
-  let padding = 0;
-  if (b64.endsWith('==')) {
-    padding = 2;
-  } else if (b64.endsWith('=')) {
-    padding = 1;
-  }
-  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
-}
-
-export interface JevVisionImageResult {
-  dataUrl: string;
-  mimeType: 'image/jpeg' | 'image/png';
-  width: number;
-  height: number;
-  contentWidth: number;
-  contentHeight: number;
-  padX: number;
-  padY: number;
-  scaleRatio: number;
-  byteLength: number;
-}
-
-/**
- * Prepares an image for TypeSafe Jev Vision inference.
- * Enforces TypeSafe real-time constraints:
- * 1. Image dimensions: every side must be within [280..1568] px.
- * 2. Supported formats: image/jpeg or image/png only (NEVER WebP).
- * 3. Proportional scaling with letterbox padding when aspect ratio is extreme.
- */
-export async function prepareImageForJevVision(
-  imageDataUrl: string,
-  options?: {
-    preferredFormat?: 'image/jpeg' | 'image/png';
-    quality?: number;
-  },
-): Promise<JevVisionImageResult> {
-  if (typeof createImageBitmap === 'undefined' || typeof OffscreenCanvas === 'undefined') {
-    throw new Error(
-      'createImageBitmap and OffscreenCanvas are required for Jev vision preparation',
-    );
-  }
-
-  const imageBitmap = await createImageBitmapFromUrl(imageDataUrl);
-  try {
-    const origW = imageBitmap.width;
-    const origH = imageBitmap.height;
-
-    const isPng = options?.preferredFormat
-      ? options.preferredFormat === 'image/png'
-      : imageDataUrl.startsWith('data:image/png');
-    const targetMime: 'image/jpeg' | 'image/png' = isPng ? 'image/png' : 'image/jpeg';
-    const quality = options?.quality ?? (targetMime === 'image/jpeg' ? 0.85 : undefined);
-
-    let s = 1.0;
-    if (Math.max(origW, origH) > JEV_VISION_MAX_DIM) {
-      s = JEV_VISION_MAX_DIM / Math.max(origW, origH);
-    } else if (origW < JEV_VISION_MIN_DIM && origH < JEV_VISION_MIN_DIM) {
-      const scaleUp = Math.max(JEV_VISION_MIN_DIM / origW, JEV_VISION_MIN_DIM / origH);
-      s =
-        Math.max(origW, origH) * scaleUp <= JEV_VISION_MAX_DIM
-          ? scaleUp
-          : JEV_VISION_MAX_DIM / Math.max(origW, origH);
-    }
-
-    let contentW = Math.max(1, Math.round(origW * s));
-    let contentH = Math.max(1, Math.round(origH * s));
-
-    if (contentW > JEV_VISION_MAX_DIM) contentW = JEV_VISION_MAX_DIM;
-    if (contentH > JEV_VISION_MAX_DIM) contentH = JEV_VISION_MAX_DIM;
-
-    const finalW = Math.max(JEV_VISION_MIN_DIM, contentW);
-    const finalH = Math.max(JEV_VISION_MIN_DIM, contentH);
-    const padX = Math.floor((finalW - contentW) / 2);
-    const padY = Math.floor((finalH - contentH) / 2);
-
-    const canvas = new OffscreenCanvas(finalW, finalH);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Unable to get canvas context for Jev vision preparation');
-    }
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, finalW, finalH);
-    ctx.drawImage(imageBitmap, 0, 0, origW, origH, padX, padY, contentW, contentH);
-
-    const finalDataUrl = await canvasToDataURL(canvas, targetMime, quality);
-    const byteLength = calculateDecodedBase64ByteLength(finalDataUrl);
-
-    return {
-      dataUrl: finalDataUrl,
-      mimeType: targetMime,
-      width: finalW,
-      height: finalH,
-      contentWidth: contentW,
-      contentHeight: contentH,
-      padX,
-      padY,
-      scaleRatio: s,
-      byteLength,
-    };
   } finally {
     if (imageBitmap && typeof imageBitmap.close === 'function') {
       imageBitmap.close();

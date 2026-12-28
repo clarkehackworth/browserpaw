@@ -1,4 +1,8 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
+import {
+  responsePatternMatcher,
+  startPassiveNetworkObservation,
+} from '@/utils/passive-network-observation';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { networkCaptureStartTool, networkCaptureStopTool } from './network-capture-web-request';
@@ -7,7 +11,7 @@ import { networkDebuggerStartTool, networkDebuggerStopTool } from './network-cap
 type NetworkCaptureBackend = 'webRequest' | 'debugger';
 
 interface NetworkCaptureToolParams {
-  action: 'start' | 'stop';
+  action: 'start' | 'stop' | 'status' | 'list' | 'show' | 'clear' | 'wait';
   needResponseBody?: boolean;
   url?: string;
   tabId?: number;
@@ -16,6 +20,15 @@ interface NetworkCaptureToolParams {
   maxCaptureTime?: number;
   inactivityTimeout?: number;
   includeStatic?: boolean;
+  requestUrlPattern?: string;
+  method?: string;
+  status?: number;
+  responsePattern?: string;
+  timeoutMs?: number;
+  resourceType?: string;
+  limit?: number;
+  requestId?: string;
+  outputPath?: string;
 }
 
 /**
@@ -47,18 +60,22 @@ function decorateJsonResult(result: ToolResult, extra: Record<string, unknown>):
   return result;
 }
 
-function isDebuggerCaptureActiveOnTab(tabId: number): boolean {
-  const captureData = (
-    networkDebuggerStartTool as unknown as { captureData?: Map<number, unknown> }
-  ).captureData;
-  return captureData instanceof Map && captureData.has(tabId);
-}
+const backends = {
+  debugger: { start: networkDebuggerStartTool, stop: networkDebuggerStopTool },
+  webRequest: { start: networkCaptureStartTool, stop: networkCaptureStopTool },
+};
+const tabCaptureSessions = new Map<
+  number,
+  { backend: NetworkCaptureBackend; sessionId?: string; busy: boolean }
+>();
 
-function isWebRequestCaptureActiveOnTab(tabId: number): boolean {
-  return networkCaptureStartTool.captureData.has(tabId);
+function captureBackend(tabId: number): NetworkCaptureBackend | undefined {
+  const selected = tabCaptureSessions.get(tabId)?.backend;
+  if (selected) return selected;
+  return (['debugger', 'webRequest'] as const).find((backend) =>
+    backends[backend].start.captureData.has(tabId),
+  );
 }
-
-const tabCaptureSessions = new Map<number, string>();
 
 /**
  * Unified Network Capture Tool
@@ -71,10 +88,12 @@ const tabCaptureSessions = new Map<number, string>();
 class NetworkCaptureTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.NETWORK_CAPTURE;
 
-  async execute(args: NetworkCaptureToolParams): Promise<ToolResult> {
+  async execute(args: NetworkCaptureToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const action = args?.action;
-    if (action !== 'start' && action !== 'stop') {
-      return createErrorResponse('Parameter [action] is required and must be one of: start, stop');
+    if (!['start', 'stop', 'status', 'list', 'show', 'clear', 'wait'].includes(action)) {
+      return createErrorResponse(
+        'Parameter [action] must be start, stop, status, list, show, clear, or wait',
+      );
     }
 
     const wantBody = args?.needResponseBody === true;
@@ -83,7 +102,175 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
       return this.handleStart(args, wantBody);
     }
 
-    return this.handleStop(args);
+    const sessionId = args.sessionId || args.sessionContext;
+    const tab = await this.resolveAffinityTab({ tabId: args.tabId, sessionId });
+    if (typeof tab.id !== 'number') return createErrorResponse('No target tab.');
+    if (action === 'wait') {
+      if (
+        args.status !== undefined &&
+        (!Number.isInteger(args.status) || args.status < 100 || args.status > 599)
+      )
+        return createErrorResponse('HTTP status must be an integer from 100 to 599.');
+      const timeoutMs = args.timeoutMs ?? 10000;
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000)
+        return createErrorResponse('Response timeout must be an integer from 1 to 300000.');
+      let matches: (url: string) => boolean;
+      try {
+        matches = responsePatternMatcher(args.responsePattern ?? '');
+      } catch (error) {
+        return createErrorResponse(
+          error instanceof Error ? error.message : 'Invalid response pattern.',
+        );
+      }
+      const observer = startPassiveNetworkObservation(
+        tab.id,
+        (response) =>
+          (args.status === undefined || response.statusCode === args.status) &&
+          matches(response.url),
+      );
+      try {
+        if (!observer.available)
+          return createErrorResponse('Network response observation is unavailable.');
+        const response = await observer.waitForResponse(timeoutMs, context?.signal);
+        if (!response) return createErrorResponse('Wait for a network response timed out.');
+        const result = { matched: true, conditionMet: true, ...response };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result,
+          isError: false,
+        };
+      } finally {
+        observer.dispose();
+      }
+    }
+    const capture = tabCaptureSessions.get(tab.id);
+    if (capture && capture.sessionId !== sessionId)
+      return createErrorResponse('Capture belongs to another task.');
+    if (capture?.busy) return createErrorResponse('Network capture is changing state.');
+    const backend = captureBackend(tab.id);
+    const tools = backend ? backends[backend] : undefined;
+    if (action === 'stop') {
+      if (!tools || (wantBody && backend !== 'debugger'))
+        return createErrorResponse('No matching network capture on this tab.');
+      if (capture) capture.busy = true;
+      try {
+        const result = await tools.stop.execute({ tabId: tab.id, keepResult: true });
+        return decorateJsonResult(result, {
+          backend,
+          needResponseBody: backend === 'debugger',
+          tabId: tab.id,
+        });
+      } finally {
+        if (capture) capture.busy = false;
+      }
+    }
+
+    {
+      const recording = tools?.start.captureData.get(tab.id);
+      const retained = tools?.start.getTerminalResult(tab.id);
+      const requests = recording?.requests ?? retained?.requests ?? {};
+      if (action === 'clear') {
+        if (recording) {
+          recording.requests = {};
+          tools?.start.requestCounters.set(tab.id, 0);
+        }
+        tools?.start.terminalResults.delete(tab.id);
+        if (!recording) tabCaptureSessions.delete(tab.id);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: true,
+                tabId: tab.id,
+                cleared: Boolean(recording || retained),
+              }),
+            },
+          ],
+          isError: false,
+        };
+      }
+      let entries = Object.values(requests) as Array<Record<string, any>>;
+      const captureCounters = recording
+        ? {
+            capturedCount: Object.keys(recording.requests || {}).length,
+            filteredOutCount: recording.filteredOutCount ?? 0,
+            limitDroppedCount: recording.limitDroppedCount ?? 0,
+            requestLimitReached: recording.limitReached === true,
+          }
+        : {
+            capturedCount: retained?.capturedCount ?? retained?.requestCount ?? entries.length,
+            filteredOutCount: retained?.filteredOutCount ?? 0,
+            limitDroppedCount: retained?.limitDroppedCount ?? 0,
+            requestLimitReached: retained?.requestLimitReached === true,
+          };
+      if (action === 'show') {
+        const requestId = args.requestId;
+        if (!requestId)
+          return createErrorResponse('Use network show ID to inspect one captured request.');
+        const item = entries.find((entry) => String(entry.requestId) === requestId);
+        if (!item) return createErrorResponse(`Network request ${requestId} was not found.`);
+        return this.showNetworkRequest(tab.id, item, args.outputPath);
+      }
+      const method = typeof args.method === 'string' ? args.method.toUpperCase() : undefined;
+      const status = Number(args.status);
+      const type =
+        typeof args.resourceType === 'string' ? args.resourceType.toLowerCase() : undefined;
+      const limit =
+        Number.isSafeInteger(args.limit) && Number(args.limit) > 0
+          ? Math.min(Number(args.limit), 100)
+          : 100;
+      if (args.requestUrlPattern)
+        entries = entries.filter((entry) => {
+          const pattern = String(args.requestUrlPattern);
+          const regex = /^\/(.+)\/([gimsuy]*)$/.exec(pattern);
+          if (!regex)
+            return String(entry.url || '')
+              .toLowerCase()
+              .includes(pattern.toLowerCase());
+          try {
+            const compiled = new RegExp(regex[1], regex[2]);
+            return compiled.test(String(entry.url || ''));
+          } catch {
+            return false;
+          }
+        });
+      if (method)
+        entries = entries.filter((entry) => String(entry.method || '').toUpperCase() === method);
+      if (Number.isFinite(status))
+        entries = entries.filter(
+          (entry) => Number(entry.statusCode ?? entry.status) === Math.floor(status),
+        );
+      if (type)
+        entries = entries.filter((entry) => String(entry.type || '').toLowerCase() === type);
+      entries.sort((a, b) => Number(a.requestTime || 0) - Number(b.requestTime || 0));
+      const payload = {
+        tabId: tab.id,
+        recording: Boolean(recording),
+        requestCount: entries.length,
+        ...captureCounters,
+        listedCount: Math.min(entries.length, limit),
+        truncated: entries.length > limit,
+        requests: entries.slice(0, limit).map((entry) => ({
+          id: String(entry.requestId),
+          method: entry.method,
+          url: entry.url,
+          status: entry.statusCode ?? entry.status,
+          type: entry.type,
+          requestTime: entry.requestTime,
+          responseTime: entry.responseTime,
+          mimeType: entry.mimeType,
+          encodedDataLength: entry.encodedDataLength ?? entry.responseSize,
+          responseBody: entry.responseBody
+            ? {
+                chars: entry.responseBody.length,
+                truncated: entry.responseBody.includes('[Response truncated'),
+              }
+            : undefined,
+        })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false };
+    }
   }
 
   private async handleStart(
@@ -109,111 +296,89 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
       return createErrorResponse('Invalid target tab ID');
     }
 
-    const debuggerOnTab = isDebuggerCaptureActiveOnTab(tabId);
-    const webOnTab = isWebRequestCaptureActiveOnTab(tabId);
-
-    if (debuggerOnTab || webOnTab) {
-      const activeMode = debuggerOnTab ? 'debugger' : 'webRequest';
+    if (
+      tabCaptureSessions.get(tabId)?.busy ||
+      Object.values(backends).some(({ start }) => start.captureData.has(tabId))
+    ) {
       return createErrorResponse(
-        `Network capture is already active on tab ${tabId} in ${activeMode} mode. Stop it before starting a new capture.`,
+        `Network capture is already active on tab ${tabId}. Stop it before starting a new capture.`,
       );
     }
 
-    const delegate = wantBody ? networkDebuggerStartTool : networkCaptureStartTool;
-    const backend: NetworkCaptureBackend = wantBody ? 'debugger' : 'webRequest';
-
-    const result = await delegate.execute({
-      url: args.url,
-      tabId,
-      maxCaptureTime: args.maxCaptureTime,
-      inactivityTimeout: args.inactivityTimeout,
-      includeStatic: args.includeStatic,
-    } as any);
-
-    // Only register session ownership if start actually succeeded
-    if (sessionId && !result.isError) {
-      tabCaptureSessions.set(tabId, sessionId);
+    for (const [previousTab, previous] of tabCaptureSessions) {
+      const { start } = backends[previous.backend];
+      if (
+        !previous.busy &&
+        !start.captureData.has(previousTab) &&
+        !start.getTerminalResult(previousTab)
+      )
+        tabCaptureSessions.delete(previousTab);
     }
-
-    return decorateJsonResult(result, { backend, needResponseBody: wantBody, tabId });
+    for (const { start } of Object.values(backends)) start.terminalResults.delete(tabId);
+    const backend = wantBody ? 'debugger' : 'webRequest';
+    const state: { backend: NetworkCaptureBackend; sessionId?: string; busy: boolean } = {
+      backend,
+      sessionId,
+      busy: true,
+    };
+    tabCaptureSessions.set(tabId, state);
+    try {
+      const result = await backends[backend].start.execute({
+        url: args.url,
+        tabId,
+        maxCaptureTime: args.maxCaptureTime,
+        inactivityTimeout: args.inactivityTimeout,
+        includeStatic: args.includeStatic,
+        requestUrlPattern: args.requestUrlPattern,
+      });
+      if (result.isError) tabCaptureSessions.delete(tabId);
+      return decorateJsonResult(result, { backend, needResponseBody: wantBody, tabId });
+    } finally {
+      state.busy = false;
+    }
   }
 
-  private async handleStop(
-    args: NetworkCaptureToolParams,
-  ): Promise<ToolResult> {
-    const sessionId = args?.sessionId || args?.sessionContext;
-    let targetTabId: number | undefined;
-
-    // Explicit tabId provided
-    if (typeof args?.tabId === 'number') {
-      targetTabId = args.tabId;
-      // ARCH-06 / Ownership: If this tab is captured by a different session, reject unauthorized stop!
-      const ownerSession = tabCaptureSessions.get(targetTabId);
-      if (ownerSession && sessionId && ownerSession !== sessionId) {
-        return createErrorResponse(
-          `Cannot stop network capture on tab ${targetTabId}: it is owned by another session (${ownerSession}).`,
-        );
+  private showNetworkRequest(tabId: number, item: Record<string, any>, outputPath?: string) {
+    const body = typeof item.responseBody === 'string' ? item.responseBody : undefined;
+    if (outputPath && body === undefined)
+      return createErrorResponse(
+        `Network request ${item.requestId} has no textual response body${item.bodyOmitted ? ` (${item.bodyOmitted})` : ''}.`,
+      );
+    const result: ToolResult = {
+      content: [{ type: 'text', text: JSON.stringify({ tabId, request: item }) }],
+      isError: false,
+    };
+    if (body !== undefined && outputPath) {
+      const bytes = new TextEncoder().encode(body);
+      let binary = '';
+      for (let index = 0; index < bytes.length; index += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
       }
-    } else if (sessionId) {
-      // Find tab captured specifically by this session
-      for (const [tId, sId] of tabCaptureSessions.entries()) {
-        if (sId === sessionId) {
-          targetTabId = tId;
-          break;
-        }
-      }
+      const mimeType = /json/i.test(String(item.mimeType || ''))
+        ? 'application/json'
+        : 'text/plain';
+      (result.content as any[]).push({
+        type: 'resource',
+        resource: {
+          uri: `browserpaw://network/${encodeURIComponent(String(item.requestId))}/body.txt`,
+          mimeType,
+          blob: btoa(binary),
+        },
+      });
+      result.structuredContent = {
+        tabId,
+        request: item,
+        file: {
+          path: null,
+          name: `${item.requestId}.txt`,
+          mimeType,
+          bytes: bytes.length,
+          outputPath,
+          resourceUri: `browserpaw://network/${encodeURIComponent(String(item.requestId))}/body.txt`,
+        },
+      };
     }
-
-    if (targetTabId === undefined && !sessionId) {
-      const targetTab = await this.resolveAffinityTab({ tabId: args?.tabId, sessionId }).catch(() => null);
-      if (targetTab?.id && (isDebuggerCaptureActiveOnTab(targetTab.id) || isWebRequestCaptureActiveOnTab(targetTab.id))) {
-        targetTabId = targetTab.id;
-      }
-    }
-
-    if (targetTabId === undefined) {
-      return createErrorResponse('No active network captures found for the specified tab or session.');
-    }
-
-    const debuggerActive = isDebuggerCaptureActiveOnTab(targetTabId);
-    const webActive = isWebRequestCaptureActiveOnTab(targetTabId);
-
-    if (!debuggerActive && !webActive) {
-      return createErrorResponse(`No active network captures found on tab ${targetTabId}.`);
-    }
-
-    // Determine which backend to stop
-    let backendToStop: NetworkCaptureBackend | null = null;
-
-    if (args?.needResponseBody === true) {
-      backendToStop = debuggerActive ? 'debugger' : null;
-    } else if (args?.needResponseBody === false) {
-      backendToStop = webActive ? 'webRequest' : null;
-    }
-
-    if (!backendToStop) {
-      if (debuggerActive) {
-        backendToStop = 'debugger';
-      } else if (webActive) {
-        backendToStop = 'webRequest';
-      }
-    }
-
-    if (!backendToStop) {
-      return createErrorResponse(`No matching network capture found on tab ${targetTabId}.`);
-    }
-
-    const delegateStop =
-      backendToStop === 'debugger' ? networkDebuggerStopTool : networkCaptureStopTool;
-    const result = await delegateStop.execute({ tabId: targetTabId } as any);
-
-    tabCaptureSessions.delete(targetTabId);
-
-    return decorateJsonResult(result, {
-      backend: backendToStop,
-      needResponseBody: backendToStop === 'debugger',
-      tabId: targetTabId,
-    });
+    return result;
   }
 }
 

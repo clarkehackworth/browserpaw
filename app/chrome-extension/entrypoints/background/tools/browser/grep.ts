@@ -1,10 +1,5 @@
 import { BaseBrowserToolExecutor } from '../base-browser';
-import {
-  TOOL_NAMES,
-  resolveToolName,
-  type IndexedElement,
-  type PrunedDOMTreeResult,
-} from 'chrome-mcp-shared';
+import { TOOL_NAMES, type IndexedElement, type PrunedDOMTreeResult } from 'chrome-mcp-shared';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { executeInPage } from './in-page-engine';
 
@@ -60,6 +55,10 @@ export class GrepTool extends BaseBrowserToolExecutor {
       const tabId = tab.id;
       const limit = Math.min(Math.max(1, args.limit ?? 20), 50);
       const searchType = args.searchType || 'interactive_only';
+
+      if (args.isRegex && args.query.length > 500) {
+        return createErrorResponse('Regular expression query is too long (maximum 500 characters)');
+      }
 
       let pattern: RegExp;
       try {
@@ -283,8 +282,8 @@ export class GrepTool extends BaseBrowserToolExecutor {
               {
                 query: args.query,
                 isRegex: args.isRegex,
-                maxSteps: args.maxSteps ?? 10,
-                stepPx: args.stepPx ?? 800,
+                maxSteps: args.maxSteps ?? 16,
+                ...(args.stepPx !== undefined ? { stepPx: args.stepPx } : {}),
               },
             ],
             20000,
@@ -357,7 +356,7 @@ export class GrepTool extends BaseBrowserToolExecutor {
                   : {}),
                 ...(textFallbackMatches
                   ? {
-                      note: `No interactive elements matched query "${args.query}". Displaying matches found in deep page text. Use ${resolveToolName('interact_index')} with coordinate or consult ${resolveToolName('read_dom')} for target context.`,
+                      note: `No interactive elements matched query "${args.query}". Displaying matches found in deep page text. Use browserpaw click with coordinate or consult browserpaw observe for target context.`,
                     }
                   : {}),
               },

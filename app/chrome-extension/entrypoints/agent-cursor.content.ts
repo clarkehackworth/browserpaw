@@ -3,7 +3,11 @@ export default defineContentScript({
   allFrames: false,
   runAt: 'document_start',
   main() {
-    initAgentCursor();
+    if (document.documentElement) {
+      initAgentCursor();
+    } else {
+      document.addEventListener('DOMContentLoaded', () => initAgentCursor(), { once: true });
+    }
   },
 });
 
@@ -63,9 +67,6 @@ const GLOW_FILTER = `drop-shadow(0 2px 6px rgba(0, 0, 0, 0.32)) drop-shadow(0 0 
 
 const DT_STEP = 1 / 240;
 const FRAME_DURATION = 1 / 60;
-const DISTANCE_THRESHOLD_SCOOT = 196;
-const VELOCITY_THRESHOLD_ARRIVED = 12;
-const POSITION_THRESHOLD_ARRIVED = 0.85;
 
 const SPRING_POS: SpringConfig = { dampingFraction: 0.92, response: 0.11 };
 const SPRING_ROT: SpringConfig = { dampingFraction: 0.9, response: 0.08 };
@@ -343,6 +344,42 @@ function initAgentCursor() {
       position: fixed;
       inset: 0;
     }
+    .codex-agent-wave-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      display: block;
+    }
+    .codex-agent-overlay::before, .codex-agent-overlay::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 280ms ease-out;
+    }
+    .codex-agent-overlay::before {
+      box-shadow:
+        inset 0 0 2px rgba(74, 144, 255, 0.72),
+        inset 0 0 26px rgba(45, 118, 255, 0.24),
+        inset 0 0 76px rgba(56, 134, 255, 0.11);
+    }
+    .codex-agent-overlay::after {
+      background:
+        radial-gradient(ellipse 78% 12% at 50% 100%, rgba(72, 136, 255, 0.28), transparent 72%),
+        radial-gradient(ellipse 68% 10% at 50% 0%, rgba(104, 165, 255, 0.22), transparent 70%),
+        radial-gradient(ellipse 10% 70% at 0% 50%, rgba(72, 136, 255, 0.18), transparent 72%),
+        radial-gradient(ellipse 10% 70% at 100% 50%, rgba(72, 136, 255, 0.18), transparent 72%);
+    }
+    .codex-agent-overlay.working::before { opacity: 1; }
+    .codex-agent-overlay.working::after { animation: edge-breathe 2.2s ease-in-out infinite alternate; }
+    @keyframes edge-breathe { from { opacity: .38; } to { opacity: .92; } }
+    @media (prefers-reduced-motion: reduce) {
+      .codex-agent-overlay.working::after { animation: none; }
+      .codex-agent-overlay::before, .codex-agent-tooltip { transition: none !important; }
+    }
     @media print {
       .codex-agent-overlay {
         display: none;
@@ -354,6 +391,222 @@ function initAgentCursor() {
   const overlay = document.createElement('div');
   overlay.className = 'codex-agent-overlay';
   overlay.setAttribute('aria-hidden', 'true');
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? {
+    matches: false,
+  };
+  const waveCanvas = document.createElement('canvas');
+  waveCanvas.className = 'codex-agent-wave-canvas';
+  waveCanvas.setAttribute('aria-hidden', 'true');
+  overlay.appendChild(waveCanvas);
+  const waveCtx = waveCanvas.getContext('2d');
+
+  const ensureOverlayMounted = () => {
+    if (!host.isConnected && document.documentElement) {
+      document.documentElement.appendChild(host);
+    }
+  };
+
+  let activeOperations = 0;
+  let activeLeaseTimer: number | undefined;
+  let edgePulseUntil = 0;
+  let edgeTimer: number | undefined;
+  let waveIntensity = 0;
+  let waveTarget = 0;
+  let waveRafId: number | null = null;
+  let waveLastFrame = 0;
+  let wavePhaseStart = performance.now();
+
+  const syncCanvasSize = () => {
+    const vw = Math.max(1, window.innerWidth || document.documentElement?.clientWidth || 1);
+    const vh = Math.max(1, window.innerHeight || document.documentElement?.clientHeight || 1);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(vw * dpr);
+    const targetH = Math.round(vh * dpr);
+    if (waveCanvas.width !== targetW || waveCanvas.height !== targetH) {
+      waveCanvas.width = targetW;
+      waveCanvas.height = targetH;
+    }
+    return { vw, vh, dpr };
+  };
+
+  const drawWaveDot = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    edgeFactor: number,
+    t: number,
+    intensity: number,
+  ) => {
+    const w1 = 0.5 + 0.5 * Math.sin(x * 0.015 + y * 0.011 - t * 2.5);
+    const w2 = 0.5 + 0.5 * Math.cos(x * 0.009 - y * 0.016 + t * 1.8);
+    const wave = 0.34 + 0.66 * (0.58 * w1 + 0.42 * w2);
+    const energy = edgeFactor * wave;
+    const alpha = Math.min(0.88, energy * 0.92 * intensity);
+    if (alpha < 0.024) return;
+    const radius = 0.62 + 1.52 * Math.pow(energy, 0.85);
+    const crest = Math.max(0, (energy - 0.55) / 0.45);
+    const r = Math.round(52 + crest * 124);
+    const g = Math.round(132 + crest * 86);
+    const b = 255;
+    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  const renderWaveFrame = (now: number) => {
+    waveRafId = null;
+    if (!waveCtx) return;
+    const dt =
+      waveLastFrame > 0 ? Math.min(0.05, Math.max(0.001, (now - waveLastFrame) / 1000)) : 1 / 60;
+    waveLastFrame = now;
+    if (reducedMotion.matches) {
+      waveIntensity = waveTarget;
+    } else {
+      const speed = waveTarget > waveIntensity ? 6.5 : 4.2;
+      waveIntensity += (waveTarget - waveIntensity) * Math.min(1, dt * speed);
+      if (Math.abs(waveTarget - waveIntensity) < 0.004) waveIntensity = waveTarget;
+    }
+
+    const { vw, vh, dpr } = syncCanvasSize();
+    waveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    waveCtx.clearRect(0, 0, vw, vh);
+
+    if (waveIntensity <= 0.004) {
+      waveLastFrame = 0;
+      return;
+    }
+
+    const t = reducedMotion.matches ? 0 : (now - wavePhaseStart) / 1000;
+    const step = 11;
+    const bandX = Math.max(58, Math.min(126, vw * 0.11));
+    const bandY = Math.max(54, Math.min(114, vh * 0.11));
+    const smooth = (d: number, band: number) => {
+      const u = Math.max(0, Math.min(1, 1 - d / band));
+      return u * u * (3 - 2 * u);
+    };
+
+    // Soft perimeter glow washes
+    const edgeAlpha = (0.14 * waveIntensity).toFixed(3);
+    const topGrad = waveCtx.createLinearGradient(0, 0, 0, bandY);
+    topGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    topGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = topGrad;
+    waveCtx.fillRect(0, 0, vw, bandY);
+
+    const botGrad = waveCtx.createLinearGradient(0, vh, 0, vh - bandY);
+    botGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    botGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = botGrad;
+    waveCtx.fillRect(0, vh - bandY, vw, bandY);
+
+    const leftGrad = waveCtx.createLinearGradient(0, 0, bandX, 0);
+    leftGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    leftGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = leftGrad;
+    waveCtx.fillRect(0, 0, bandX, vh);
+
+    const rightGrad = waveCtx.createLinearGradient(vw, 0, vw - bandX, 0);
+    rightGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    rightGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = rightGrad;
+    waveCtx.fillRect(vw - bandX, 0, bandX, vh);
+
+    // Halftone dot matrix along perimeter bands only (skip interior)
+    for (let y = 5; y < vh; y += step) {
+      const topFactor = y < bandY ? smooth(y, bandY) : 0;
+      const botFactor = y > vh - bandY ? smooth(vh - y, bandY) : 0;
+      const vEdge = Math.max(topFactor, botFactor);
+      if (vEdge > 0) {
+        for (let x = 5; x < vw; x += step) {
+          const hEdge = x < bandX ? smooth(x, bandX) : x > vw - bandX ? smooth(vw - x, bandX) : 0;
+          const edgeFactor = Math.max(vEdge, hEdge);
+          drawWaveDot(waveCtx, x, y, edgeFactor, t, waveIntensity);
+        }
+      } else {
+        for (let x = 5; x < bandX; x += step) {
+          drawWaveDot(waveCtx, x, y, smooth(x, bandX), t, waveIntensity);
+        }
+        const rightStart = Math.max(bandX, Math.floor((vw - bandX) / step) * step + 5);
+        for (let x = rightStart; x < vw; x += step) {
+          const hEdge = smooth(vw - x, bandX);
+          if (hEdge > 0) drawWaveDot(waveCtx, x, y, hEdge, t, waveIntensity);
+        }
+      }
+    }
+
+    if (!reducedMotion.matches && (waveTarget > 0 || waveIntensity > 0.004)) {
+      waveRafId = requestAnimationFrame(renderWaveFrame);
+    } else {
+      waveLastFrame = 0;
+    }
+  };
+
+  const scheduleWaveRender = () => {
+    if (waveRafId === null) {
+      waveRafId = requestAnimationFrame(renderWaveFrame);
+    }
+  };
+
+  const syncWorkingVisual = () => {
+    ensureOverlayMounted();
+    const working = activeOperations > 0 || Date.now() < edgePulseUntil;
+    if (working) {
+      if (waveIntensity <= 0.004 && waveTarget === 0) {
+        wavePhaseStart = performance.now();
+      }
+      overlay.classList.add('working');
+      waveTarget = 1;
+      scheduleWaveRender();
+    } else {
+      overlay.classList.remove('working');
+      waveTarget = 0;
+      if (waveIntensity > 0.004) scheduleWaveRender();
+    }
+  };
+
+  const showActivity = (duration = 3000) => {
+    edgePulseUntil = Math.max(edgePulseUntil, Date.now() + duration);
+    syncWorkingVisual();
+    clearTimeout(edgeTimer);
+    edgeTimer = window.setTimeout(() => {
+      if (Date.now() >= edgePulseUntil) {
+        edgePulseUntil = 0;
+      }
+      syncWorkingVisual();
+    }, duration);
+  };
+
+  const beginOperation = () => {
+    activeOperations += 1;
+    clearTimeout(activeLeaseTimer);
+    activeLeaseTimer = window.setTimeout(() => {
+      activeOperations = 0;
+      syncWorkingVisual();
+    }, 15000);
+    syncWorkingVisual();
+  };
+
+  const endOperation = (tailMs = 650) => {
+    activeOperations = Math.max(0, activeOperations - 1);
+    if (activeOperations === 0) {
+      clearTimeout(activeLeaseTimer);
+      activeLeaseTimer = undefined;
+      if (tailMs > 0) {
+        showActivity(tailMs);
+      } else {
+        syncWorkingVisual();
+      }
+    }
+  };
+
+  window.addEventListener(
+    'resize',
+    () => {
+      if (waveTarget > 0 || waveIntensity > 0.004) scheduleWaveRender();
+    },
+    { passive: true },
+  );
   (globalThis as any)[Symbol.for('__browserpaw_agent_overlay__')] = overlay;
 
   const cursorContainer = document.createElement('div');
@@ -416,13 +669,14 @@ function initAgentCursor() {
   actionTooltip.style.alignItems = 'center';
   actionTooltip.style.gap = '6px';
   actionTooltip.style.padding = '5px 12px';
-  actionTooltip.style.background = 'rgba(24, 24, 27, 0.94)';
+  actionTooltip.style.background = 'rgba(255, 255, 255, 0.88)';
   actionTooltip.style.backdropFilter = 'blur(12px)';
   actionTooltip.style.setProperty('-webkit-backdrop-filter', 'blur(12px)');
-  actionTooltip.style.border = '1px solid rgba(255, 255, 255, 0.14)';
+  actionTooltip.style.border = '1px solid rgba(15, 23, 42, 0.09)';
   actionTooltip.style.borderRadius = '8px';
-  actionTooltip.style.boxShadow = '0 4px 16px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.2)';
-  actionTooltip.style.color = '#ffffff';
+  actionTooltip.style.boxShadow =
+    '0 4px 16px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.1)';
+  actionTooltip.style.color = '#101828';
   actionTooltip.style.fontFamily =
     '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   actionTooltip.style.fontSize = '12px';
@@ -432,14 +686,13 @@ function initAgentCursor() {
   actionTooltip.style.opacity = '0';
   actionTooltip.style.transform = 'translate3d(0, 0, 0) scale(0.92)';
   actionTooltip.style.transformOrigin = 'center center';
-  actionTooltip.style.transition =
-    'opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)';
+  actionTooltip.style.transition = 'opacity 150ms ease-out';
   actionTooltip.style.willChange = 'transform, opacity';
 
   const tooltipText = document.createElement('span');
   tooltipText.style.overflow = 'hidden';
   tooltipText.style.textOverflow = 'ellipsis';
-  tooltipText.style.maxWidth = '340px';
+  tooltipText.style.maxWidth = 'min(340px, calc(100vw - 56px))';
   actionTooltip.appendChild(tooltipText);
   overlay.appendChild(actionTooltip);
 
@@ -448,17 +701,17 @@ function initAgentCursor() {
   let caretRemoveTimer: number | null = null;
   let currentNoteText = '';
   let tooltipVisible = false;
+  let tooltipWidth = 140;
+  let tooltipHeight = 28;
 
   const updateTooltipPosition = (scale = 1) => {
     if (!tooltipVisible) return;
-    const tooltipWidth = actionTooltip.offsetWidth || 140;
-    const tooltipHeight = actionTooltip.offsetHeight || 28;
-    // Horizontally centered below cursor
-    let tx = Math.round(cursorState.point.x - tooltipWidth / 2 + 10);
+    let tx = Math.round(cursorState.point.x + 14);
+    if (tx + tooltipWidth > window.innerWidth - 12) tx -= tooltipWidth + 28;
     tx = clamp(tx, 12, window.innerWidth - tooltipWidth - 12);
 
     // Below cursor by default, flip above if near bottom edge
-    let ty = Math.round(cursorState.point.y + 24);
+    let ty = Math.round(cursorState.point.y + 14);
     if (ty + tooltipHeight > window.innerHeight - 10) {
       ty = Math.round(cursorState.point.y - tooltipHeight - 12);
     }
@@ -466,6 +719,16 @@ function initAgentCursor() {
 
     actionTooltip.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
   };
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(([entry]) => {
+      const size = entry.borderBoxSize[0];
+      if (!size) return;
+      tooltipWidth = size.inlineSize;
+      tooltipHeight = size.blockSize;
+      updateTooltipPosition();
+    }).observe(actionTooltip);
+  }
 
   const showActionNote = (noteText: string, autoHideMs = 2800) => {
     if (cursorMode === 'off') {
@@ -483,6 +746,7 @@ function initAgentCursor() {
     }
 
     tooltipVisible = true;
+    showActivity(Math.max(3000, autoHideMs));
     agentActiveUntil = Math.max(agentActiveUntil, Date.now() + Math.max(3000, autoHideMs));
     actionTooltip.style.opacity = '1';
 
@@ -498,7 +762,7 @@ function initAgentCursor() {
       }
 
       // Smooth typewriter reveal (1:1 with reference video pCfdTz2KS1i7qtOM.mp4)
-      if (text.length <= 40) {
+      if (text.length <= 40 && !reducedMotion.matches) {
         let charIndex = 0;
         tooltipText.textContent = '';
         const caret = document.createElement('span');
@@ -546,6 +810,9 @@ function initAgentCursor() {
   };
 
   const hideActionNote = () => {
+    clearTimeout(edgeTimer);
+    edgePulseUntil = 0;
+    syncWorkingVisual();
     if (tooltipHideTimer) {
       clearTimeout(tooltipHideTimer);
       tooltipHideTimer = null;
@@ -601,6 +868,10 @@ function initAgentCursor() {
 
     if (note) {
       showActionNote(note);
+    } else showActivity();
+    if (reducedMotion.matches) {
+      if (cursorMode === 'auto') resetAutoIdleTimer();
+      return;
     }
     // Dynamic multi-ripple spawn (ensures rapid double/triple clicks render distinct concentric ripples)
     const ripple = clickRipple.cloneNode(true) as HTMLDivElement;
@@ -610,13 +881,14 @@ function initAgentCursor() {
     ripple.style.opacity = '0.95';
     ripple.style.transition = 'none';
     overlay.appendChild(ripple);
-    void ripple.offsetWidth;
-    ripple.style.transition = 'transform 0.35s cubic-bezier(0, 0, 0.2, 1), opacity 0.35s ease-out';
-    ripple.style.transform = 'scale(1.8)';
-    ripple.style.opacity = '0';
-    setTimeout(() => {
-      ripple.remove();
-    }, 380);
+    const pulse = ripple.animate(
+      [
+        { transform: 'scale(0.2)', opacity: 0.95 },
+        { transform: 'scale(1.8)', opacity: 0 },
+      ],
+      { duration: 350, easing: 'ease-out' },
+    );
+    pulse.onfinish = pulse.oncancel = () => ripple.remove();
 
     // Natural physiological dip on click
     assetImg.style.transition = 'transform 0.08s ease-out';
@@ -829,7 +1101,7 @@ function initAgentCursor() {
       const speed = dist(prevPt, cursorState.point) / dt;
       cursorState.stretchSpring.target = clamp(1 - speed / 5500, 0.65, 1);
 
-      if (prg >= 0.99 && dist(cursorState.point, motion.path.end) <= 1.5) {
+      if (prg >= 0.985 && dist(cursorState.point, motion.path.end) <= 2.5) {
         cursorState.point = motion.path.end;
         resetSpring(cursorState.positionXSpring, motion.path.end.x);
         resetSpring(cursorState.positionYSpring, motion.path.end.y);
@@ -893,6 +1165,7 @@ function initAgentCursor() {
     fromX?: number,
     fromY?: number,
   ) => {
+    ensureOverlayMounted();
     if (cursorMode === 'off') {
       triggerArrivalCallback(moveSequence);
       return;
@@ -925,7 +1198,7 @@ function initAgentCursor() {
 
     if (actionNote) {
       showActionNote(actionNote);
-    }
+    } else showActivity();
 
     const target: Point = {
       x: clamp(targetX, 0, window.innerWidth),
@@ -962,16 +1235,15 @@ function initAgentCursor() {
 
     const distance = dist(cursorState.point, target);
 
-    // STRICTLY FORBID TELEPORTATION:
-    // Only snap if distance < 1.5. Every movement between two points executes
-    // a natural Bezier curve trajectory with control point bias.
-    if (distance < 1.5) {
+    if (distance < 1.5 || reducedMotion.matches) {
+      resetSpring(cursorState.visibilitySpring, 1);
       cursorState.point = target;
       resetSpring(cursorState.positionXSpring, target.x);
       resetSpring(cursorState.positionYSpring, target.y);
       resetSpring(cursorState.stretchSpring, 1);
       cursorState.motion = null;
       renderCursor();
+      if (cursorMode === 'auto') resetAutoIdleTimer();
       pendingMoveSequence = null;
       triggerArrivalCallback(moveSequence);
       return;
@@ -1112,16 +1384,17 @@ function initAgentCursor() {
     { passive: true },
   );
 
-  let activeInterventionCleanup: (() => void) | null = null;
+  let activeInterventionCleanup: ((cancelReason?: 'cancelled' | 'preempted') => void) | null = null;
 
   // Message listener for Background commands
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
     if (!message || typeof message !== 'object') return false;
 
     if (message.type === 'HUMAN_INTERVENTION_REQUEST') {
       if (activeInterventionCleanup) {
         try {
-          activeInterventionCleanup();
+          activeInterventionCleanup('preempted');
         } catch {}
         activeInterventionCleanup = null;
       }
@@ -1129,10 +1402,10 @@ function initAgentCursor() {
       // Move virtual cursor smoothly to standby corner
       moveTo(window.innerWidth - 60, 40, null, false);
 
-      let banner = shadow.getElementById('codex-human-intervention-banner');
-      if (banner) banner.remove();
+      const existingBanner = shadow.getElementById('codex-human-intervention-banner');
+      if (existingBanner) existingBanner.remove();
 
-      banner = document.createElement('div');
+      const banner = document.createElement('div');
       banner.id = 'codex-human-intervention-banner';
       banner.style.cssText = [
         'position: fixed',
@@ -1207,23 +1480,40 @@ function initAgentCursor() {
 
       shadow.appendChild(banner);
 
-      const cleanup = () => {
+      let responded = false;
+      const respondOnce = (payload: Record<string, unknown>) => {
+        if (responded) return;
+        responded = true;
+        try {
+          sendResponse(payload);
+        } catch {}
+      };
+
+      const cleanup = (cancelReason?: 'cancelled' | 'preempted') => {
+        continueBtn.removeEventListener('click', onDone);
         window.removeEventListener('keydown', onKey);
         if (activeInterventionCleanup === cleanup) {
           activeInterventionCleanup = null;
         }
         if (banner && banner.parentNode) {
-          banner.style.transition = 'opacity 0.25s, transform 0.25s';
-          banner.style.opacity = '0';
-          banner.style.transform = 'translate(-50%, -15px) scale(0.95)';
-          setTimeout(() => banner?.remove(), 260);
+          if (cancelReason === 'preempted') {
+            banner.remove();
+          } else {
+            banner.style.transition = 'opacity 0.25s, transform 0.25s';
+            banner.style.opacity = '0';
+            banner.style.transform = 'translate(-50%, -15px) scale(0.95)';
+            setTimeout(() => banner?.remove(), 260);
+          }
+        }
+        if (cancelReason) {
+          respondOnce({ ok: false, cancelled: true, reason: cancelReason });
         }
       };
       activeInterventionCleanup = cleanup;
 
       const onDone = () => {
         cleanup();
-        sendResponse({ ok: true, action: 'completed_by_user' });
+        respondOnce({ ok: true, action: 'completed_by_user' });
       };
 
       const onKey = (e: KeyboardEvent) => {
@@ -1243,7 +1533,7 @@ function initAgentCursor() {
         }
       };
 
-      banner.querySelector('#codex-btn-continue')?.addEventListener('click', onDone);
+      continueBtn.addEventListener('click', onDone);
       window.addEventListener('keydown', onKey);
       return true;
     }
@@ -1251,7 +1541,7 @@ function initAgentCursor() {
     if (message.type === 'HUMAN_INTERVENTION_CANCEL') {
       if (activeInterventionCleanup) {
         try {
-          activeInterventionCleanup();
+          activeInterventionCleanup('cancelled');
         } catch {}
         activeInterventionCleanup = null;
       } else {
@@ -1309,6 +1599,24 @@ function initAgentCursor() {
       } else if (message.state?.isVisible === false) {
         hideCursor();
       }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_START') {
+      beginOperation();
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_PULSE') {
+      showActivity(typeof message.durationMs === 'number' ? message.durationMs : 2200);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_END') {
+      endOperation(typeof message.tailMs === 'number' ? message.tailMs : 650);
       sendResponse({ ok: true });
       return false;
     }

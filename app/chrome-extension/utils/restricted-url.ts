@@ -1,45 +1,27 @@
+import {
+  errorPageInjectionErrorMessage,
+  isChromiumErrorPageUrl,
+  isCloudMetadataUrl,
+  isErrorPageInjectionError,
+  isRestrictedChromeUrl,
+  restrictedUrlErrorMessage,
+} from 'chrome-mcp-shared';
+
 /**
  * Single source of truth for pages Chrome blocks extension content scripts /
  * CDP input from (browser internal pages, web store, etc.).
  *
- * Kept shared so chrome_read_dom / chrome_click_element / chrome_keyboard /
- * batch / screenshot all produce the SAME friendly error instead of leaking
- * the raw "Cannot access a chrome:// URL" exception into the extension error
- * panel with a spurious "ping content script failed" log line first.
+ * Pure URL and cloud-metadata predicates live in packages/shared so both
+ * chrome-extension and native-server webfetch share identical guards.
  */
-
-export function isCloudMetadataUrl(url: string | undefined | null): boolean {
-  if (!url) return false;
-  try {
-    const u = new URL(url);
-    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    return (
-      h === '169.254.169.254' ||
-      h === '169.254.169.253' ||
-      h === '100.100.100.200' ||
-      h === '169.254.0.2' ||
-      h === 'instance-data' ||
-      h === 'metadata.google.internal' ||
-      h === 'metadata.internal' ||
-      h.endsWith('.metadata.google.internal') ||
-      h === 'fd00:ec2::254'
-    );
-  } catch {
-    return false;
-  }
-}
-
-const CHROMIUM_ERROR_PAGE_URL = /^[a-z][a-z0-9+.-]*-error:\/\/chromewebdata(?:[/:?#]|$)/i;
-
-export function isChromiumErrorPageUrl(url: string | undefined | null): boolean {
-  return typeof url === 'string' && CHROMIUM_ERROR_PAGE_URL.test(url.trim());
-}
-
-export function isErrorPageInjectionError(error: unknown): boolean {
-  if (!error) return false;
-  const message = error instanceof Error ? error.message : String(error);
-  return /is showing error page/i.test(message);
-}
+export {
+  errorPageInjectionErrorMessage,
+  isChromiumErrorPageUrl,
+  isCloudMetadataUrl,
+  isErrorPageInjectionError,
+  isRestrictedChromeUrl,
+  restrictedUrlErrorMessage,
+};
 
 export class ExpectedPageRestrictionError extends Error {
   readonly code = 'page_restriction';
@@ -66,47 +48,6 @@ export function logUnexpectedToolError(message: string, error: unknown): void {
   console.error(message, error);
 }
 
-export function errorPageInjectionErrorMessage(url: string | undefined | null): string {
-  return (
-    'Chrome is showing an error page for this tab. Reload or navigate to a working page before retrying: ' +
-    (url || 'unknown URL')
-  );
-}
-
-export function isRestrictedChromeUrl(url: string | undefined | null): boolean {
-  if (!url) return false;
-  const lowerUrl = url.trim().toLowerCase();
-  return (
-    isChromiumErrorPageUrl(lowerUrl) ||
-    lowerUrl.startsWith('chrome://') ||
-    lowerUrl.startsWith('edge://') ||
-    lowerUrl.startsWith('devtools://') ||
-    lowerUrl.startsWith('chrome-extension://') ||
-    lowerUrl.startsWith('view-source:') ||
-    lowerUrl.startsWith('https://chrome.google.com/webstore') ||
-    lowerUrl.startsWith('https://chromewebstore.google.com') ||
-    lowerUrl.startsWith('https://microsoftedge.microsoft.com/') ||
-    isCloudMetadataUrl(lowerUrl)
-  );
-}
-
-export function restrictedUrlErrorMessage(url: string | undefined | null): string {
-  if (isChromiumErrorPageUrl(url)) {
-    return errorPageInjectionErrorMessage(url);
-  }
-  if (isCloudMetadataUrl(url)) {
-    return (
-      'Security Restriction: Navigation or requests to cloud instance metadata service (' +
-      (url || 'unknown URL') +
-      ') are strictly forbidden.'
-    );
-  }
-  return (
-    'Cannot operate on this browser internal page or web store page due to security restrictions: ' +
-    (url || 'unknown URL')
-  );
-}
-
 /**
  * Throw the friendly restricted-page error when the tab cannot be scripted.
  *
@@ -121,6 +62,19 @@ export async function assertTabInjectable(tabId: number): Promise<void> {
   if (isRestrictedChromeUrl(tab?.url)) {
     throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab?.url));
   }
+  if (isRestrictedChromeUrl(tab?.pendingUrl)) {
+    throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab?.pendingUrl));
+  }
+}
+
+export async function assertFrameInjectable(tabId: number, frameId: number): Promise<void> {
+  if (!Number.isInteger(frameId) || frameId <= 0) return;
+  const getFrame = chrome?.webNavigation?.getFrame;
+  if (typeof getFrame !== 'function') return;
+  const frame = await getFrame({ tabId, frameId }).catch(() => null);
+  if (isRestrictedChromeUrl(frame?.url)) {
+    throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(frame?.url));
+  }
 }
 
 /**
@@ -129,15 +83,24 @@ export async function assertTabInjectable(tabId: number): Promise<void> {
  * The previous per-tool ping (`${this.name}_ping`) could never match helpers
  * that answer a fixed action: accessibility-tree-helper answers
  * chrome_read_page_ping but is also injected by computer / interaction /
- * keyboard, wait-helper answers wait_helper_ping, web-fetcher-helper answers
- * chrome_web_fetcher_ping. Every mismatch cost a 300ms ping timeout plus a
+ * keyboard, keyboard-helper answers its file-set ping. Every mismatch cost a 300ms ping timeout plus a
  * "ping content script failed" log line before the script was re-injected
  * anyway. Keying the ping on the injected file set makes the answer depend on
  * what was actually injected, not on who asked.
  */
 export const PING_ACTION_PREFIX = 'mcp_ping_';
 
+const HELPER_PING_ACTIONS: Record<string, string> = {
+  'inject-scripts/accessibility-tree-helper.js': `${PING_ACTION_PREFIX}accessibility_tree_helper`,
+  'inject-scripts/keyboard-helper.js': `${PING_ACTION_PREFIX}keyboard_helper`,
+  'inject-scripts/network-helper.js': `${PING_ACTION_PREFIX}network_helper`,
+  'inject-scripts/screenshot-helper.js': `${PING_ACTION_PREFIX}screenshot_helper`,
+};
+
 export function pingActionForFiles(files: string[]): string {
+  if (files.length === 1 && HELPER_PING_ACTIONS[files[0]]) {
+    return HELPER_PING_ACTIONS[files[0]];
+  }
   let hash = 5381;
   const key = files.join(',');
   for (let i = 0; i < key.length; i++) {

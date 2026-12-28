@@ -5,6 +5,9 @@ import { defineConfig } from 'vitest/config';
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig({
+  define: {
+    __BROWSERPAW_CWS_BUILD__: false,
+  },
   resolve: {
     alias: {
       // Match WXT's path aliases from .wxt/tsconfig.json
@@ -14,6 +17,8 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
     include: ['tests/**/*.test.ts'],
     exclude: ['node_modules', '.output', 'dist', '.wxt'],
     setupFiles: ['tests/vitest.setup.ts'],

@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { javascriptTool, wrapUserCode } from '../entrypoints/background/tools/browser/javascript';
+import {
+  detectSingleExpression,
+  javascriptTool,
+  wrapUserCode,
+} from '../entrypoints/background/tools/browser/javascript';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
 describe('wrapUserCode', () => {
@@ -88,6 +92,109 @@ describe('JavaScript execution outcome classification', () => {
 
   afterEach(() => {
     delete (chrome as unknown as { scripting?: unknown }).scripting;
+  });
+
+  it.each([
+    {
+      value: { name: 'fixture', token: 'fixture-secret' },
+      expected: { name: 'fixture', token: '<redacted>' },
+    },
+    {
+      value: { ['__proto__']: { token: 'fixture-secret' } },
+      expected: { ['__proto__']: { token: '<redacted>' } },
+    },
+    { value: [1, { nested: true }], expected: [1, { nested: true }] },
+    { value: '{"name":"literal"}', expected: undefined },
+    { value: { large: 'x'.repeat(400) }, expected: undefined, maxOutputBytes: 100 },
+  ])(
+    'exposes sanitized structured results only for complete objects and arrays',
+    async ({ value, expected, maxOutputBytes }) => {
+      vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) =>
+        fn(),
+      );
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({ result: { value } });
+
+      const result = await javascriptTool.execute({
+        code: 'return document.title;',
+        tabId: 42,
+        maxOutputBytes,
+      });
+      expect(result.isError).toBe(false);
+      const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+      expect(payload.resultValue).toEqual(expected);
+      if (expected) expect(JSON.parse(payload.result)).toEqual(expected);
+      if (maxOutputBytes) expect(payload.truncated).toBe(true);
+    },
+  );
+
+  it.each([
+    { label: 'number', value: 42, expected: 42, resultType: 'number' },
+    { label: 'boolean true', value: true, expected: true, resultType: 'boolean' },
+    { label: 'boolean false', value: false, expected: false, resultType: 'boolean' },
+    { label: 'null', value: null, expected: null, resultType: 'null' },
+  ])('keeps the $label primitive resultValue typed', async ({ value, expected, resultType }) => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({ result: { value } });
+
+    const result = await javascriptTool.execute({
+      code: 'return document.title;',
+      tabId: 42,
+    });
+    expect(result.isError).toBe(false);
+    const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+    expect(payload.resultValue).toEqual(expected);
+    expect(payload.resultMeta).toMatchObject({ valueType: resultType });
+  });
+
+  it('does not parse JSON-looking strings into resultValue', async () => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
+      result: { value: '{"name":"literal"}' },
+    });
+
+    const result = await javascriptTool.execute({ code: 'return document.title;', tabId: 42 });
+    expect(result.isError).toBe(false);
+    const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+    expect(payload.result).toBe('{"name":"literal"}');
+    expect(payload.resultValue).toBeUndefined();
+    expect(payload.resultMeta).toMatchObject({ valueType: 'string' });
+  });
+
+  it('encodes the actual CDP expression result and reports observed URL changes', async () => {
+    let currentUrl = tab.url;
+    vi.spyOn(chrome.tabs, 'get').mockImplementation(async () => ({ ...tab, url: currentUrl }));
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async (_tab, method, args) => {
+      if (method !== 'Runtime.evaluate') return {};
+      const value = await (0, eval)(String(args?.expression));
+      currentUrl = 'https://example.com/changed';
+      return { result: { value: JSON.parse(JSON.stringify(value)) } };
+    });
+
+    const response = await javascriptTool.execute({
+      code: 'return await Promise.resolve({ map: new Map(), list: Array("201" - "0").fill(true), nested: {}, big: BigInt("123") });',
+      tabId: 42,
+    });
+    expect(response.isError).toBe(false);
+    const payload = JSON.parse((response.content[0] as { text: string }).text);
+    expect(payload).toMatchObject({
+      resultValue: { map: '[Map]', nested: {}, big: '123n' },
+      resultMeta: {
+        valueType: 'object',
+        structuralTruncated: true,
+        capsHit: ['array'],
+        unsupportedType: 'Map',
+      },
+      previousUrl: tab.url,
+      currentUrl,
+      urlChanged: true,
+    });
+    expect(payload.resultValue.list).toHaveLength(200);
+    expect(payload.truncated).toBeUndefined();
+    expect(payload.chainedSnapshot).toBeUndefined();
   });
 
   it('never replays root JavaScript through scripting after Runtime.evaluate was dispatched', async () => {
@@ -512,6 +619,7 @@ describe('D-15 scripting fallback teardown', () => {
       polyfillActiveDuringEval: true,
       pageGlobalsUntouched: true,
     });
+    expect(payload.resultValue).toEqual(JSON.parse(payload.result));
 
     expect(Document.prototype.querySelector).toBe(orig.docQS);
     expect(Document.prototype.querySelectorAll).toBe(orig.docQSA);
@@ -534,6 +642,29 @@ describe('D-15 scripting fallback teardown', () => {
     expect(Element.prototype.querySelectorAll).toBe(orig.elQSA);
     expect((globalThis as { __mcp?: unknown }).__mcp).toBeUndefined();
     expect((globalThis as { __mcpHasTextPolyfill?: unknown }).__mcpHasTextPolyfill).toBeUndefined();
+  });
+
+  it('serializes a cyclic asynchronous scripting result with special-type diagnostics', async () => {
+    const response = await javascriptTool.execute({
+      tabId: 42,
+      code: `
+        const value = { set: new Set(), date: new Date('2026-01-01'), node: document.body };
+        value.self = value;
+        return await Promise.resolve(value);
+      `,
+    });
+    expect(response.isError).toBe(false);
+    const payload = JSON.parse((response.content[0] as { text: string }).text);
+    expect(payload).toMatchObject({
+      engine: 'scripting',
+      resultMeta: { valueType: 'object', structuralTruncated: false, unsupportedType: 'Set' },
+      resultValue: {
+        set: '[Set]',
+        date: '2026-01-01T00:00:00.000Z',
+        node: '[DOM node]',
+        self: '[Circular]',
+      },
+    });
   });
 
   it('reinstalls the polyfill on the next scripting fallback run', async () => {
@@ -719,17 +850,13 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
     let stampCount = 0;
     let evalCount = 0;
     const observed: Array<string | null> = [];
-    // executeViaScripting's injected function is (userCode, inpageHelpers, attr);
-    // the bridge stamp is (attr, ids) and cleanup is (attr).
-    const isEvaluation = (opts: { args?: unknown[] }) =>
-      opts.args?.length === 3 && !String(opts.args[0]).startsWith('data-browserpaw-ref-');
     executeScript.mockImplementation(
-      async (opts: { func: (...a: any[]) => unknown; args?: unknown[] }) => {
+      async (opts: { func: (...a: any[]) => unknown; args?: unknown[]; world?: string }) => {
         if (opts.args?.length === 2) {
           stampCount++;
           return [{ result: await opts.func(...opts.args) }];
         }
-        if (!isEvaluation(opts)) {
+        if (opts.world !== 'MAIN') {
           return [{ result: await opts.func(...(opts.args ?? [])) }];
         }
         const call = ++evalCount;
@@ -778,7 +905,7 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
     let bothStamped!: () => void;
     const secondStamp = new Promise<void>((resolve) => (bothStamped = resolve));
     executeScript.mockImplementation(
-      async (opts: { func: (...a: any[]) => unknown; args?: unknown[] }) => {
+      async (opts: { func: (...a: any[]) => unknown; args?: unknown[]; world?: string }) => {
         if (opts.args?.length === 2) {
           // Stamps are (attr, ids); cleanup is (attr).
           stampCount++;
@@ -794,8 +921,8 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
           if (stampCount === 2) bothStamped();
           return out;
         }
-        if (opts.args?.length === 3) {
-          const attr = String(opts.args[2]);
+        if (opts.world === 'MAIN') {
+          const attr = String(opts.args?.[2]);
           await secondStamp;
           observed.push(
             (await inPageWorld(() =>
@@ -840,15 +967,15 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
   });
 
   it('charges bridge setup to the tool deadline instead of granting a fresh one', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     try {
-      vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
-        new Error('Another debugger is already attached to this target'),
-      );
+      const cdp = vi
+        .spyOn(cdpSessionManager, 'withSession')
+        .mockRejectedValue(new Error('Another debugger is already attached to this target'));
       // The bridge injection never settles, as with an open native dialog; the
       // evaluation itself would answer at once if it ever ran.
       executeScript.mockImplementation((opts: { args?: unknown[] }) =>
-        opts.args?.length === 3
+        opts.args?.length === 2
           ? new Promise(() => {})
           : Promise.resolve([{ result: { ok: true, value: 'done' } }]),
       );
@@ -865,6 +992,7 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
       const res = await pending;
       expect(res.isError).toBe(true);
       expect((res.content[0] as { text: string }).text).toContain('timed out');
+      expect(cdp).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -1052,5 +1180,127 @@ describe('findings 1 & 2 regression: unified index resolution & subframe targeti
     expect(res.isError).toBe(false);
     expect(JSON.parse((res.content[0] as { text: string }).text).result).toBe('open-shadow-target');
     expect(inner.attributes).toHaveLength(1);
+  });
+});
+
+describe('MV3 CSP-safe code analysis & synchronous scripting fallback', () => {
+  const tab = { id: 42, url: 'https://example.com/' } as chrome.tabs.Tab;
+
+  beforeEach(() => {
+    vi.spyOn(chrome.tabs, 'get').mockResolvedValue(tab);
+  });
+
+  afterEach(() => {
+    delete (chrome as unknown as { scripting?: unknown }).scripting;
+    vi.restoreAllMocks();
+  });
+
+  it('detects single expressions and single var declarations without invoking Function/AsyncFunction', () => {
+    // Expressions containing semicolons in strings, regexes, templates, or nested IIFEs
+    expect(detectSingleExpression('"https://example.com;test"; // trailing comment')).toBe(
+      '"https://example.com;test"',
+    );
+    expect(detectSingleExpression('(() => { const x = 1; return x + 2; })()')).toBe(
+      '(() => { const x = 1; return x + 2; })()',
+    );
+    expect(detectSingleExpression('{ return: 1, class: "btn" }')).toBe(
+      '{ return: 1, class: "btn" }',
+    );
+    expect(detectSingleExpression('/a;b/gi.test("a;b")')).toBe('/a;b/gi.test("a;b")');
+    expect(detectSingleExpression('`a;${1 + 2};b`')).toBe('`a;${1 + 2};b`');
+    expect(detectSingleExpression('async (x) => { const y = await x; return y; }')).toBe(
+      'async (x) => { const y = await x; return y; }',
+    );
+
+    // Multi-statement sequences (including ASI without semicolons) must NOT be wrapped as single expressions
+    expect(detectSingleExpression('x = 1\ny = 2')).toBeNull();
+    expect(detectSingleExpression('foo()\nbar()')).toBeNull();
+    expect(detectSingleExpression('a++\nb++')).toBeNull();
+    expect(detectSingleExpression('a\n++b')).toBeNull();
+    expect(detectSingleExpression('{ const x = 1; return x; }')).toBeNull();
+    expect(detectSingleExpression('label: foo()')).toBeNull();
+
+    // Single var declaration auto-returns without needing AsyncFunction syntax checks
+    const declWrapped = wrapUserCode('const items = [1, 2, 3]; // list');
+    expect(declWrapped).toContain('const items = [1, 2, 3]; // list\nreturn items;\n');
+
+    // Multi-statement starting with var declaration must NOT append auto-return of first var
+    const multiDeclWrapped = wrapUserCode('const x = 10;\nconst y = 20;\nreturn x + y;');
+    expect(multiDeclWrapped).not.toContain('\nreturn x;\n');
+    expect(multiDeclWrapped).toContain('return x + y;');
+
+    const multiLetWrapped = wrapUserCode('let x = 1;\nx++;');
+    expect(multiLetWrapped).not.toContain('\nreturn x;\n');
+  });
+
+  it('uses a synchronous executeScript func and polls async results without awaiting an async func', async () => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      new Error('Another debugger is already attached to this target'),
+    );
+
+    // Simulate Chrome 150 behavior: if an injected func returns a Promise, result becomes undefined!
+    const executeScript = vi.fn(
+      async (opts: { func: (...a: any[]) => unknown; args?: unknown[] }) => {
+        const raw = opts.func(...(opts.args ?? []));
+        const isPromiseLike =
+          raw !== null &&
+          (typeof raw === 'object' || typeof raw === 'function') &&
+          typeof (raw as { then?: unknown }).then === 'function';
+        return [{ result: isPromiseLike ? undefined : raw }];
+      },
+    );
+    (chrome as unknown as { scripting: unknown }).scripting = { executeScript };
+
+    // 1. Synchronous single-expression evaluation completes in one turn
+    const syncRes = await javascriptTool.execute({
+      tabId: 42,
+      code: '21 * 2',
+    });
+    expect(syncRes.isError).toBe(false);
+    expect(JSON.parse((syncRes.content[0] as { text: string }).text).result).toBe('42');
+    expect(executeScript).toHaveBeenCalledTimes(1);
+
+    // 2. Async top-level await evaluation starts synchronously and polls until settled
+    executeScript.mockClear();
+    const asyncRes = await javascriptTool.execute({
+      tabId: 42,
+      code: 'const val = await new Promise((resolve) => setTimeout(() => resolve("async-ok"), 15));\nreturn val;',
+    });
+    expect(asyncRes.isError).toBe(false);
+    expect(JSON.parse((asyncRes.content[0] as { text: string }).text).result).toBe('async-ok');
+    expect(executeScript.mock.calls.length).toBeGreaterThanOrEqual(2);
+    // Ensure none of the injected funcs are AsyncFunction instances
+    for (const [opts] of executeScript.mock.calls) {
+      expect(opts.func.constructor.name).toBe('Function');
+    }
+    // Ensure no __pawEval_ slot leaked on globalThis
+    const leakedSlots = Object.keys(globalThis).filter((key) => key.startsWith('__pawEval_'));
+    expect(leakedSlots).toEqual([]);
+  });
+
+  it('surfaces an actionable strict-CSP hint when scripting fallback hits EvalError', async () => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      new Error('Another debugger is already attached to this target'),
+    );
+
+    const executeScript = vi.fn(async () => [
+      {
+        result: {
+          ok: false,
+          error: {
+            name: 'EvalError',
+            message:
+              "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive.",
+          },
+        },
+      },
+    ]);
+    (chrome as unknown as { scripting: unknown }).scripting = { executeScript };
+
+    const res = await javascriptTool.execute({ tabId: 42, code: 'document.title' });
+    expect(res.isError).toBe(true);
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain('Content Security Policy');
+    expect(text).toContain('CDP Runtime.evaluate');
   });
 });

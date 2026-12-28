@@ -1,4 +1,18 @@
 import type { PageSettleResult } from 'chrome-mcp-shared';
+
+export interface ConfirmationTrapInfo {
+  detected: boolean;
+  title?: string;
+  buttons?: string[];
+}
+
+declare module 'chrome-mcp-shared' {
+  interface PageSettleResult {
+    trapCheckedInPage?: boolean;
+    unknown?: boolean;
+    error?: string;
+  }
+}
 import type { executeInPage as ExecuteInPageFn } from '@/entrypoints/background/tools/browser/in-page-engine';
 import type { cdpSessionManager as CDPSessionManagerInstance } from '@/utils/cdp-session-manager';
 
@@ -31,6 +45,10 @@ export function inPageWaitForDOMSettle(
   durationMs: number;
   mutationsObserved: number;
   autocompleteSettled?: boolean;
+  confirmationTrap?: ConfirmationTrapInfo;
+  trapCheckedInPage?: boolean;
+  unknown?: boolean;
+  error?: string;
 }> {
   let timeoutMs = 1500;
   if (typeof timeoutMsOrOptions === 'object' && timeoutMsOrOptions !== null) {
@@ -66,12 +84,42 @@ export function inPageWaitForDOMSettle(
       }
     };
 
-    const done = (settled: boolean, autocompleteSettled = false) => {
+    const done = (
+      settled: boolean,
+      autocompleteSettled = false,
+      unknown = false,
+      error?: string,
+    ) => {
       if (isDone) return;
       isDone = true;
       cleanup();
       const durationMs = Math.round(performance.now() - startTime);
-      resolve({ settled, durationMs, mutationsObserved: mutationCount, autocompleteSettled });
+
+      let confirmationTrap: ConfirmationTrapInfo | undefined;
+      let trapCheckedInPage = false;
+      try {
+        const detectFn = (globalThis as any).__MCP_INPAGE__?.inPageDetectConfirmationTrap;
+        if (typeof detectFn === 'function') {
+          const trapRes = detectFn();
+          trapCheckedInPage = typeof trapRes?.detected === 'boolean';
+          if (trapRes?.detected) {
+            confirmationTrap = trapRes;
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      resolve({
+        settled,
+        durationMs,
+        mutationsObserved: mutationCount,
+        autocompleteSettled,
+        confirmationTrap,
+        trapCheckedInPage,
+        ...(unknown ? { unknown: true } : {}),
+        ...(error ? { error } : {}),
+      });
     };
 
     // 1. Check for Combobox autocomplete candidate options (browser.py:46-65 pattern)
@@ -117,6 +165,7 @@ export function inPageWaitForDOMSettle(
 
     // 2. Hybrid rAF + MutationObserver Micro-Wait
     let frames = 0;
+    let quietWindowElapsed = false;
     const maxTimeout = isAutocomplete ? Math.min(timeoutMs, 200) : timeoutMs;
     const initialQuietMs =
       !hasActiveRequests && typeof adaptiveMs === 'number' && adaptiveMs > 0
@@ -124,37 +173,57 @@ export function inPageWaitForDOMSettle(
         : quietPeriodMs;
 
     timeoutTimer = setTimeout(() => {
-      done(false);
+      done(
+        false,
+        false,
+        true,
+        isAutocomplete
+          ? 'No option owned by or newly mounted for the active input appeared before the observation window expired'
+          : 'Observation window expired before the DOM settled',
+      );
     }, maxTimeout);
 
     // Combobox option discovery loop
     if (isAutocomplete && typeof requestAnimationFrame === 'function') {
+      const ownedIds = (
+        field?.getAttribute('aria-controls') ||
+        field?.getAttribute('aria-owns') ||
+        ''
+      )
+        .split(/\s+/)
+        .filter(Boolean);
+      const optionIsVisible = (element: Element): boolean => {
+        const rect = element.getBoundingClientRect();
+        return (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom > 0 &&
+          rect.top < window.innerHeight &&
+          (typeof (element as any).checkVisibility !== 'function' ||
+            (element as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
+        );
+      };
+      const initialOptions = new Set(
+        Array.from(document.querySelectorAll('[role="option"], [role="listbox"] > *')).filter(
+          optionIsVisible,
+        ),
+      );
+
       const checkCandidateOptions = () => {
         if (isDone) return;
-        const ids = (field?.getAttribute('aria-controls') || field?.getAttribute('aria-owns') || '')
-          .split(/\s+/)
-          .filter(Boolean);
-
-        const roots = ids.length
-          ? (ids.map((id) => document.getElementById(id)).filter(Boolean) as Element[])
-          : [document.body || document.documentElement];
-
-        const options = roots.flatMap((root) => [
-          ...root.querySelectorAll('[role="option"], [role="listbox"] > *'),
-        ]);
+        const roots = ownedIds
+          .map((id) => document.getElementById(id))
+          .filter(Boolean) as Element[];
+        const options = roots.length
+          ? roots.flatMap((root) => [
+              ...root.querySelectorAll('[role="option"], [role="listbox"] > *'),
+            ])
+          : Array.from(document.querySelectorAll('[role="option"], [role="listbox"] > *')).filter(
+              (option) => !initialOptions.has(option),
+            );
 
         frames++;
-        const hasVisibleOption = options.some((e) => {
-          const r = e.getBoundingClientRect();
-          return (
-            r.width > 0 &&
-            r.height > 0 &&
-            r.bottom > 0 &&
-            r.top < window.innerHeight &&
-            (typeof (e as any).checkVisibility !== 'function' ||
-              (e as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
-          );
-        });
+        const hasVisibleOption = options.some(optionIsVisible);
 
         if (frames >= 2 && hasVisibleOption) {
           done(true, true);
@@ -169,7 +238,7 @@ export function inPageWaitForDOMSettle(
         if (isDone) return;
         frames++;
         if (frames >= 2) {
-          if (mutationCount === 0 || !observer) {
+          if (mutationCount === 0 || quietWindowElapsed || !observer) {
             done(true);
             return;
           }
@@ -179,22 +248,26 @@ export function inPageWaitForDOMSettle(
       rAFId = requestAnimationFrame(rafLoop);
     }
 
-    quietTimer = setTimeout(() => {
-      if (frames >= 2 || typeof requestAnimationFrame !== 'function') {
+    const settleFromQuietWindow = () => {
+      if (isAutocomplete) return;
+      quietWindowElapsed = true;
+      const hiddenTab = typeof document !== 'undefined' && (document as Document).hidden === true;
+      const rafUnavailable = typeof requestAnimationFrame !== 'function';
+      const rafStalled = frames === 0 && mutationCount === 0;
+      if (frames >= 2 || rafUnavailable || hiddenTab || rafStalled) {
         done(true);
       }
-    }, initialQuietMs);
+    };
+
+    quietTimer = setTimeout(settleFromQuietWindow, initialQuietMs);
 
     try {
       observer = new MutationObserver((mutations) => {
         if (isDone) return;
         mutationCount += mutations.length;
+        quietWindowElapsed = false;
         if (quietTimer) clearTimeout(quietTimer);
-        quietTimer = setTimeout(() => {
-          if (frames >= 2 || typeof requestAnimationFrame !== 'function') {
-            done(true);
-          }
-        }, quietPeriodMs);
+        quietTimer = setTimeout(settleFromQuietWindow, quietPeriodMs);
       });
 
       const root = document.documentElement || document.body;
@@ -206,10 +279,17 @@ export function inPageWaitForDOMSettle(
           characterData: true,
         });
       } else {
-        done(true);
+        done(false, false, true, 'No document root was available to observe');
       }
-    } catch {
-      quietTimer = setTimeout(() => done(true), initialQuietMs);
+    } catch (observerError) {
+      done(
+        false,
+        false,
+        true,
+        `MutationObserver could not be installed: ${
+          observerError instanceof Error ? observerError.message : String(observerError)
+        }`,
+      );
     }
   });
 }
@@ -222,12 +302,9 @@ async function getCdpSessionManager(): Promise<typeof CDPSessionManagerInstance>
   return cdpSessionManagerCache;
 }
 
-let executeInPageCache: typeof ExecuteInPageFn | null = null;
 async function getExecuteInPage(): Promise<typeof ExecuteInPageFn> {
-  if (executeInPageCache) return executeInPageCache;
   const mod = await import('@/entrypoints/background/tools/browser/in-page-engine');
-  executeInPageCache = mod.executeInPage;
-  return executeInPageCache;
+  return mod.executeInPage;
 }
 
 /**
@@ -242,12 +319,21 @@ export async function waitForPageSettle(
   const quietPeriodMs = Math.max(35, Math.min(options?.quietPeriodMs ?? 100, 2000));
   const adaptiveMs = options?.adaptiveMs !== undefined ? options.adaptiveMs : 30;
 
-  // Retrieve 100% accurate in-flight request status via CDP session manager Network tracking
+  // Retrieve in-flight request status via CDP session manager Network tracking.
+  // Query immediately: the action has already been dispatched, so an artificial
+  // 40ms sleep only delays every settled action.
   let hasActiveNet = options?.hasActiveRequests;
-  if (hasActiveNet === undefined) {
-    await new Promise((r) => setTimeout(r, 40));
+  let cdpSessionManager: typeof CDPSessionManagerInstance | null = null;
+  const readInFlight = (): boolean => {
     try {
-      const cdpSessionManager = await getCdpSessionManager();
+      return cdpSessionManager?.hasInFlightRequests(tabId) ?? false;
+    } catch {
+      return false;
+    }
+  };
+  if (hasActiveNet === undefined) {
+    try {
+      cdpSessionManager = await getCdpSessionManager();
       hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
     } catch {
       hasActiveNet = false;
@@ -256,13 +342,9 @@ export async function waitForPageSettle(
 
   // If there are active in-flight requests, wait for them to reach quiescence before DOM settle
   if (hasActiveNet) {
-    await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000));
-    try {
-      const cdpSessionManager = await getCdpSessionManager();
-      hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
-    } catch {
-      hasActiveNet = false;
-    }
+    // The request is already in flight, so the initial grace period is redundant.
+    await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000), 25, 120, 0);
+    hasActiveNet = readInFlight();
   }
 
   try {
@@ -274,26 +356,68 @@ export async function waitForPageSettle(
       hasActiveNet,
       options?.action,
     ]);
-    const settleRes = results?.[0]?.result ?? {
-      settled: true,
-      durationMs: 0,
-      mutationsObserved: 0,
-    };
+    const inPageResult = results?.[0]?.result;
+    if (!inPageResult) {
+      return {
+        settled: false,
+        unknown: true,
+        durationMs: 0,
+        mutationsObserved: 0,
+        networkSettled: !hasActiveNet,
+        error: 'DOM settle observation returned no result',
+      };
+    }
+    const settleRes = inPageResult;
+    if (typeof settleRes.settled !== 'boolean') {
+      return {
+        settled: false,
+        unknown: true,
+        durationMs: settleRes.durationMs ?? 0,
+        mutationsObserved: settleRes.mutationsObserved ?? 0,
+        networkSettled: !hasActiveNet,
+        error: 'DOM settle observation returned an invalid settled state',
+      };
+    }
+    // A fetch/XHR can start while the in-page DOM observer is running. Re-check
+    // once after settling instead of paying a fixed pre-settle sleep.
+    if (options?.hasActiveRequests === undefined && !hasActiveNet) {
+      try {
+        cdpSessionManager ??= await getCdpSessionManager();
+        if (cdpSessionManager.hasInFlightRequests(tabId)) {
+          await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000), 25, 120, 0);
+          hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
+        }
+      } catch {}
+    }
     settleRes.networkSettled = !hasActiveNet;
 
-    // Check for secondary confirmation traps (e.g. "Discard draft?", "放弃帖子？")
-    try {
-      const trapRes = (await executeInPage({ tabId }, 'inPageDetectConfirmationTrap', []))?.[0]
-        ?.result;
-      if (trapRes?.detected) {
-        settleRes.confirmationTrap = trapRes;
-      }
-    } catch {}
+    // Check for secondary confirmation traps (e.g. "Discard draft?", "Discard post?")
+    if (!settleRes.trapCheckedInPage) {
+      try {
+        const trapRes = (
+          await executeInPage<ConfirmationTrapInfo>({ tabId }, 'inPageDetectConfirmationTrap', [])
+        )?.[0]?.result;
+        if (trapRes?.detected) {
+          settleRes.confirmationTrap = trapRes;
+        }
+      } catch {}
+    }
 
     return settleRes;
-  } catch {
-    // If navigation happened or scripting was blocked, return gracefully
-    return { settled: true, durationMs: 0, mutationsObserved: 0, networkSettled: true };
+  } catch (settleError) {
+    // A navigation, blocked scripting, or missing frame means stability was
+    // never observed. Report that uncertainty instead of claiming success.
+    return {
+      settled: false,
+      unknown: true,
+      durationMs: 0,
+      mutationsObserved: 0,
+      networkSettled: !hasActiveNet,
+      error:
+        settleError instanceof Error
+          ? settleError.message
+          : `DOM settle observation failed: ${String(settleError)}`,
+    };
   }
 }
 
@@ -316,10 +440,9 @@ export async function waitForNetworkQuiescence(
     }
     await cdpSessionManager.enableNetworkDomain(tabId).catch(() => {});
 
-    // Brief initial grace delay allowing asynchronous onClick/mutation handlers
-    // to dispatch fetch/XHR network requests to Chromium
-    if (initialGraceMs > 0) {
-      await new Promise((r) => setTimeout(r, initialGraceMs));
+    const graceMs = Math.max(0, Math.min(initialGraceMs, maxWaitMs));
+    if (graceMs > 0) {
+      await new Promise((r) => setTimeout(r, graceMs));
     }
 
     // Fast path: if zero in-flight requests exist after initial grace, return immediately
@@ -327,36 +450,80 @@ export async function waitForNetworkQuiescence(
       return true;
     }
 
-    const deadline = Date.now() + Math.max(0, maxWaitMs - initialGraceMs);
-    let consecutiveQuietStart = 0;
+    const deadline = Date.now() + Math.max(0, maxWaitMs - graceMs);
+    return await new Promise<boolean>((resolve) => {
+      let done = false;
+      let quietStartedAt = 0;
+      let quietTimer: any = null;
+      let deadlineTimer: any = null;
+      let fallbackTimer: any = null;
 
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
-      const hasReq = cdpSessionManager.hasInFlightRequests(tabId);
-      if (hasReq) {
-        consecutiveQuietStart = 0;
-      } else {
-        if (consecutiveQuietStart === 0) {
-          consecutiveQuietStart = Date.now();
-        } else if (Date.now() - consecutiveQuietStart >= quietSlidingWindowMs) {
-          return true; // Successfully sustained zero active requests for quietSlidingWindowMs
+      const cleanup = () => {
+        if (quietTimer) clearTimeout(quietTimer);
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        if (fallbackTimer) clearInterval(fallbackTimer);
+        try {
+          cdpSessionManager.removeCdpEventObserver?.(observer);
+        } catch {}
+      };
+
+      const finish = (value: boolean) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const evaluate = () => {
+        if (done) return;
+        const now = Date.now();
+        if (now >= deadline) {
+          finish(!cdpSessionManager.hasInFlightRequests(tabId));
+          return;
         }
-      }
-    }
-    return !cdpSessionManager.hasInFlightRequests(tabId);
+        if (cdpSessionManager.hasInFlightRequests(tabId)) {
+          quietStartedAt = 0;
+          if (quietTimer) {
+            clearTimeout(quietTimer);
+            quietTimer = null;
+          }
+          return;
+        }
+        if (quietStartedAt === 0) quietStartedAt = now;
+        const remaining = quietSlidingWindowMs - (now - quietStartedAt);
+        if (remaining <= 0) {
+          finish(true);
+          return;
+        }
+        if (!quietTimer) {
+          quietTimer = setTimeout(() => {
+            quietTimer = null;
+            evaluate();
+          }, remaining);
+        }
+      };
+
+      // CDP loadingFinished/loadingFailed events wake the waiter immediately.
+      // The interval is only a safety net for missed/unsupported events.
+      const observer = (observedTabId: number, method: string) => {
+        if (observedTabId !== tabId) return;
+        if (
+          method === 'Network.requestWillBeSent' ||
+          method === 'Network.loadingFinished' ||
+          method === 'Network.loadingFailed'
+        ) {
+          evaluate();
+        }
+      };
+
+      try {
+        cdpSessionManager.addCdpEventObserver?.(observer);
+      } catch {}
+      deadlineTimer = setTimeout(() => evaluate(), Math.max(0, deadline - Date.now()));
+      fallbackTimer = setInterval(evaluate, Math.max(100, pollIntervalMs));
+      evaluate();
+    });
   } catch {
     return true;
-  }
-}
-
-/**
- * Helper to check in-flight network requests for a tab via CDP session manager.
- */
-export async function hasActiveNetworkRequests(tabId: number): Promise<boolean> {
-  try {
-    const cdpSessionManager = await getCdpSessionManager();
-    return cdpSessionManager.hasInFlightRequests(tabId);
-  } catch {
-    return false;
   }
 }

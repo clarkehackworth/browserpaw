@@ -1,594 +1,261 @@
-# BrowserPaw Installation & Onboarding Guide
+# BrowserPaw Installation Guide
 
-An authoritative, step-by-step onboarding guide for **AI Agents** (Codex Desktop, Hermes, Claude Code, Cursor, Windsurf, ChatGPT) and human developers to install, configure, and operate BrowserPaw.
+Complete setup, client plugin, upgrade, and troubleshooting reference for BrowserPaw v5.
 
-> **Star on GitHub**: If BrowserPaw accelerates your automation workflows, please consider starring the project: https://github.com/GoldenLoaf24h/browserpaw
+- **Jump to:** [Prerequisites](#prerequisites) · [Choose Your Path](#choose-your-installation-path) · [Standard Setup](#standard-setup-recommended) · [Client Plugins](#official-client-plugins) · [Advanced Builds](#advanced-unpacked-chromium-offline--source-builds) · [Upgrade & Uninstall](#upgrade-an-existing-v5-installation) · [Troubleshooting](#troubleshooting--policies)
 
----
-
-## Overview & Setup Flow
-
-1. Install the extension from a release package or build it from source.
-2. Register the Native Messaging Host from the repository build.
-3. Connect an MCP client using Stdio or HTTP transport, or install the DeepSeek Harness plugin.
-4. Optionally configure Jev and pin the extension.
-5. Optionally enable Chromium's silent debugger flag.
-6. Install agent skills if your client supports them.
-7. Run the diagnostic script and resolve any reported issues.
+> **Upgrading from v4.x?** Read [docs/MIGRATION.md](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)) first to remove retired MCP (`127.0.0.1:12306`) and REPL configurations before installing v5.
 
 ## Prerequisites
 
-- **Source installation:** Node.js `>=22.6.0` and pnpm `12.6.0` (the version declared by this repository's `package.json`).
-- **Release extension installation:** Google Chrome and Node.js `>=22.6.0` for the native server (matching Native engine and repository requirements). The extension ZIP does not include the Native Messaging server or registration script; clone the repository and build it before continuing with Step 2.
-- **Local Jev mode:** Python plus the decider runtime dependencies (uvicorn, torch, and transformers) must be installed in the BrowserPaw virtual environment at ~/.browserpaw/venv, or available to the system Python. If they are unavailable, use Remote mode or Off.
+- **Node.js `>= 22.6.0`** (`node -v`) and `npm`
+- **Supported Desktop Browsers:**
+  - **Google Chrome** — install from the [Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) (Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac`).
+  - **Microsoft Edge** — install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) (Extension ID `kicdjjpdheljnbcoepjpaaecjlinobfo`, automatically registered by `browserpaw setup --browser edge` or `--browser all`).
+  - **Chromium** — use `browserpaw setup --browser chromium` with the staged unpacked extension below.
+- **Optional:** `pnpm` (`12.6.0`) only if building from source or installing `dsh-browserpaw` via the `dsh` CLI (DeepSeek Harness Desktop manages plugin installs independently).
 
-Commands below are written for a shell opened at the repository root unless noted otherwise.
+### Platform Path Reference
 
----
+| Purpose                            | macOS / Linux                 | Windows (PowerShell)                         |
+| :--------------------------------- | :---------------------------- | :------------------------------------------- |
+| Runtime data & learned workflows   | `~/.browserpaw`               | `$env:USERPROFILE\.browserpaw`               |
+| Default global Agent Skill         | `~/.agents/skills/browserpaw` | `$env:USERPROFILE\.agents\skills\browserpaw` |
+| Staged unpacked extension fallback | `~/.browserpaw/extension`     | `$env:USERPROFILE\.browserpaw\extension`     |
 
-## Step 1: Install BrowserPaw Chrome Extension
+## Choose Your Installation Path
 
-Choose the installation option matching your environment:
+Pick the single path that matches your setup:
 
-### Option A: Pre-built Release (Recommended for Most Users — No Build Required)
+| Scenario                                     | Recommended Route                                                | Entry Point                                                                       |
+| :------------------------------------------- | :--------------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+| **Everyday Chrome / Edge (Agent-led)**       | Copy the self-contained prompt to your AI Agent                  | [Track A: AI Agent Prompt](#track-a-copy-the-prompt-to-your-ai-agent-recommended) |
+| **Everyday Chrome / Edge (Manual)**          | Official Store + global `browserpaw` CLI                         | [Track B: Manual Terminal](#track-b-manual-terminal)                              |
+| **No global install / Project-scoped Skill** | Run via `npx` or keep Skill inside `./.agents/skills/browserpaw` | `npx browserpaw@latest setup --skill-scope project`                               |
+| **Official Client Plugin**                   | Native plugin manager for DSH, Hermes, Claude Code, or Codex     | [Official Client Plugins](#official-client-plugins)                               |
+| **Chromium / Offline / Source**              | Load unpacked fallback, offline `.tgz`, or contributor build     | [Advanced Builds](#advanced-unpacked-chromium-offline--source-builds)             |
 
-1. Download `browserpaw-extension.zip` from **[GitHub Releases](https://github.com/GoldenLoaf24h/browserpaw/releases/latest)**.
-2. Extract the ZIP archive into a persistent local folder (e.g., `~/browserpaw-extension` or `D:\browserpaw-extension`).
+## Standard Setup (Recommended)
 
-### Option B: Local Repository Build (For Developers)
+This single setup works out of the box across Codex, Claude Code, Cursor, Windsurf, DeepSeek Harness, and any Agent that reads `~/.agents/skills/`. For **Hermes Agent**, either add `~/.agents/skills` under `skills.external_dirs` in `~/.hermes/config.yaml` or install the native [Hermes plugin](#hermes-agent) below.
 
-If you have cloned this repository locally, build the extension package:
+### 1. Install the Browser Extension
 
-```bash
-pnpm install
-pnpm build
-```
+- **Google Chrome:** Open **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, click **Add to Chrome**, and pin BrowserPaw to the toolbar.
+- **Microsoft Edge:** Open **[BrowserPaw on Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)**, click **Get**, and pin BrowserPaw to the toolbar.
+- **Chromium:** Run Step 2 first with `--browser chromium`, then load the staged unpacked folder in [Unpacked Extension & Chromium](#unpacked-extension--chromium).
 
-The unpacked extension will be output to: `<repo-root>/app/chrome-extension/.output/chrome-mv3`.
+### 2. Connect the Local Bridge
 
-> **Local Development & Deployment Synchronization:**
-> The default build output is located at `<repo-root>/app/chrome-extension/.output/chrome-mv3`. To stage the unpacked extension to a custom local directory, configure `extensionSyncDir` in `browserpaw.local.json` or set the `BROWSERPAW_EXTENSION_SYNC_DIR` environment variable and run `pnpm build:deploy`. Standard pnpm build skips deployment synchronization by default. If no target directory is configured, pnpm build:deploy fails with an error rather than silently succeeding.
+#### Track A: Copy the Prompt to Your AI Agent (Recommended)
 
-Use one unpacked extension directory, and load that same directory in Chrome. Changing `extensionSyncDir` does not change an extension's registered path. When migrating an older directory, load the new build through `chrome://extensions`, verify the runtime `buildId` with verbose `chrome_doctor`, and retire the old directory only after the new path and build are confirmed. Keep the native host's registered extension ID aligned with the loaded build.
-
----
-
-### Loading into Google Chrome
-
-> **AI Agent Guidance:** You can assist the user by opening `chrome://extensions/` in Google Chrome.
-
-1. In Google Chrome, navigate to **`chrome://extensions/`**.
-2. Enable **Developer mode** via the toggle switch in the top-right corner.
-3. Either:
-   - Click the **Load unpacked** button and select the extracted extension folder (for local builds on Windows, either your configured local staging directory or `<repo-root>/app/chrome-extension/.output/chrome-mv3`).
-   - Or drag and drop the extension folder directly into the `chrome://extensions/` page.
-4. Verify that **BrowserPaw** appears in your extensions list with its status enabled.
-
----
-
-## Step 2: Register Native Messaging Host (One-Time OS Binding)
-
-The Native Messaging Host provides local IPC between Chrome and your local AI Agent clients.
-
-This step requires a source checkout with the native server built. A prebuilt extension ZIP alone does not include this server.
-
-For an unpacked build, copy its 32-character ID from its card in `chrome://extensions/` **before registering**. Chrome checks the native host manifest's `allowed_origins` before launching the host; learning an ID from the launch argument cannot admit an ID missing from that manifest. Set `CHROME_EXTENSION_ID` in the registration shell so the ID is included (comma-separated IDs are also supported).
-
-Windows PowerShell:
-
-```powershell
-$env:CHROME_EXTENSION_ID = '<your-32-character-id>'
-```
-
-macOS/Linux:
-
-```bash
-export CHROME_EXTENSION_ID='<your-32-character-id>'
-```
-
-Then, from the repository root in the same shell, run (store installations can run this directly):
-
-```bash
-node app/native-server/dist/scripts/register-dev.js
-```
-
-Re-run registration after changing the unpacked extension ID. Chrome-launched hosts learn their admitted caller's ID from the launch argument for HTTP Origin checks. If you launch the bridge independently, also set `CHROME_EXTENSION_ID` in that process's environment.
-
-The registration script writes the Native Messaging manifest and browser registration. The bridge token is created exclusively by the Native Messaging server when it starts for the first time (preserving valid 48-hex or 64-hex tokens with exclusive `wx` creation; clients never generate tokens, and environment variable overrides are not supported). The token is stored at `~/.chrome-mcp/bridge-token` (Windows: `%USERPROFILE%\.chrome-mcp\bridge-token`).
-
-**What This Does:**
-
-- **Windows**: Adds registry key `com.chromemcp.nativehost` under `HKCU\Software\Google\Chrome\NativeMessagingHosts`.
-- **macOS**: Places the manifest JSON under `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`.
-- **Linux**: Places the manifest JSON under `~/.config/google-chrome/NativeMessagingHosts/`.
-- **Security Bridge Token**: Created on first server startup and used to authenticate local HTTP and WebSocket connections.
-
----
-
-## Step 3: Connect to Your AI Agent Client
-
-BrowserPaw connects via **Direct Stdio** (recommended for Codex Desktop, Hermes, Cursor, Claude Desktop, and CLI agents) or optional **HTTP Transport** (for custom authenticated loopback integrations). Choose your client configuration below:
-
-### 3.1 Codex Desktop & ChatGPT (Stdio vs. Marketplace Plugin)
-
-You can connect BrowserPaw either via Direct Stdio (recommended for CLI / local developers) or via the Marketplace Plugin UI (recommended for ChatGPT Desktop / Codex Desktop users):
-
-#### Option A: Direct Stdio Configuration (Recommended)
-
-Configure the Stdio MCP entry in Codex's `config.toml`:
-
-- **Bridge requirement**: The Stdio process forwards MCP requests to the local bridge. Google Chrome must be open with BrowserPaw enabled, and the bridge must be available before calling tools. For Codex Desktop plugin migration, ensure `mcp-chrome-stdio` is available or configure absolute Node + script paths.
-- **Direct Environment Injection**: You can set the tool profile and Jev API key in the client configuration without changing global environment variables.
-
-**Configuration File Location:**
-
-- **Windows**: `%USERPROFILE%\.codex\config.toml` (e.g. `C:\Users\<Username>\.codex\config.toml`)
-- **macOS / Linux**: `~/.codex/config.toml`
-
-Add the following block to your `config.toml`:
-
-```toml
-[mcp_servers.browserpaw]
-command = "node"
-# Use absolute paths with forward slashes on all platforms:
-args = ["<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js"]
-startup_timeout_sec = 60
-
-[mcp_servers.browserpaw.env]
-# "full" exposes the complete runtime tool surface, including chrome_act_toward_goal.
-# Use chrome_tool_docs for the live list instead of relying on a version-specific count.
-# "core" exposes standard CDP tools
-CHROME_MCP_TOOL_PROFILE = "full"
-# Optional: Inject Jev API key directly here for instant autonomous execution
-TYPESAFE_API_KEY = "your-typesafe-api-key-here"
-```
-
-#### Option B: ChatGPT / Codex Desktop Marketplace Plugin UI Installation
-
-If installing through the ChatGPT Desktop or Codex Plugin Marketplace:
-
-1. Add the marketplace source or repository URL in your client configuration.
-2. Open the application and go to **Settings** > **Plugins** (or open the Plugins panel).
-3. In the Plugins view, select the **"Personal"** tab.
-4. Locate **BrowserPaw** and click the **"+" (Add / Install)** button to install the plugin.
-   For a local repository installation, add the `<repo-root>/plugins/browserpaw` directory as the plugin source.
-5. After installing or changing the MCP configuration, start a new task if the client has not refreshed its available tools.
-
----
-
-### 3.2 Hermes Agent
-
-- **Option A: Direct Stdio Configuration in config.yaml (Default & Recommended)**:
-
-  Configure Hermes with native Stdio transport in your Hermes configuration (`config.yaml`) to expose the full standard MCP tool set:
-
-  ```yaml
-  mcp_servers:
-    browserpaw:
-      command: 'node'
-      args: ['<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js']
-      enabled: true
-      env:
-        CHROME_MCP_TOOL_PROFILE: full
-  ```
-
-- **Option B: Optional Native Hermes Plugin**:
-
-  Hermes also has a native plugin (`plugins/browserpaw-hermes`) with a curated
-  `browserpaw_*` wrapper surface. It requires Hermes `>=0.21.5` and explicit user
-  authorization in `config.yaml`:
-
-  ```yaml
-  plugins:
-    entries:
-      browserpaw:
-        mcp_allowlist: ['browserpaw']
-  ```
-
-  You can optionally configure `settings.isolate_modal: false` as needed. To avoid duplicate tool exposure, keep the native plugin disabled unless its wrapper surface is specifically required:
-
-  ```bash
-  hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
-  # Only enable if the native browserpaw_* wrapper set is required:
-  hermes plugins enable browserpaw
-  ```
-
-- **Option C: Advanced Manual HTTP Transport**:
-  ```bash
-  hermes mcp add browserpaw --url http://127.0.0.1:12306/mcp --auth header
-  ```
-  When prompted for headers, enter: `x-mcp-token: <TOKEN_FROM_~/.chrome-mcp/bridge-token>`.
-
----
-
-### 3.3 Cursor (`.cursor/mcp.json` or Cursor Settings > MCP)
-
-Add to `.cursor/mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "browserpaw": {
-      "command": "node",
-      "args": ["<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js"],
-      "env": {
-        "CHROME_MCP_TOOL_PROFILE": "full"
-      }
-    }
-  }
-}
-```
-
----
-
-### 3.4 Claude Desktop (`claude_desktop_config.json`)
-
-Config file paths:
-
-- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "browserpaw": {
-      "command": "node",
-      "args": ["<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js"],
-      "env": {
-        "CHROME_MCP_TOOL_PROFILE": "full"
-      }
-    }
-  }
-}
-```
-
----
-
-### 3.5 Claude Code (`/browserpaw` Marketplace Plugin)
-
-Claude Code installs BrowserPaw through its official plugin marketplace flow. The plugin bundles the operating skill and the stdio MCP server, so one install provides both the `/browserpaw` command and the browser tools. Official references: [install and manage plugins](https://code.claude.com/docs/en/plugins/install) and [plugin commands](https://code.claude.com/docs/en/plugins/cli-reference).
-
-**Prerequisites**: complete Steps 1-2, keep Chrome running with the BrowserPaw extension loaded, and make the bundled stdio command reachable. `mcp-chrome-stdio` is a bin exported by this repository's `mcp-chrome-bridge` package. From a built checkout:
-
-```bash
-pnpm build
-npm install -g ./app/native-server
-```
-
-**Install from a session**:
+Paste this self-contained prompt into your AI Agent. It includes the repository URL so the Agent knows what BrowserPaw is even in an empty workspace, and verifies the live bridge without asking you to run terminal commands:
 
 ```text
-/plugin marketplace add GoldenLoaf24h/browserpaw
-/plugin install browserpaw@browserpaw
+Install and verify BrowserPaw (https://github.com/GoldenLoaf24h/browserpaw) on this computer without asking me to run terminal commands. Reference guide if needed: https://github.com/GoldenLoaf24h/browserpaw/blob/main/skills/browserpaw/references/SETUP-GUIDE.md
+
+Steps:
+1. Confirm Node.js is >= 22.6.0 (`node -v`). Stop and tell me if an upgrade is needed.
+2. Install `browserpaw@latest` globally via npm, or use the CLI bundled with my host plugin.
+3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers). Both Chrome Web Store and Microsoft Edge Add-ons extension IDs are registered automatically.
+4. If I have not installed the browser extension yet, give me the matching store link — Chrome Web Store (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) or Microsoft Edge Add-ons (https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) — and wait for me to confirm.
+5. Poll `browserpaw status --json` until `data.connected` is `true`, then run `browserpaw doctor` to confirm zero issues.
+6. Remind me to pin BrowserPaw in the browser toolbar and complete the Welcome Setup Assistant.
 ```
 
-`/plugin install` opens the plugin details in the `/plugin` panel. Review them and choose:
+#### Track B: Manual Terminal
 
-- **User scope**: every project on this machine.
-- **Project scope**: everyone who works in this repository; recorded in `.claude/settings.json`.
-- **Local scope**: this repository only, for your user.
+```sh
+node -v   # must be 22.6.0 or newer
+npm install -g browserpaw@latest
+browserpaw setup            # Edge: --browser edge | Chromium: --browser chromium | All: --browser all
+```
 
-The panel reloads the plugin automatically. If it warns that the reload would invalidate the prompt cache, run `/reload-plugins --force`.
+Alternative without a global install (prefix later commands with `npx --yes browserpaw@latest`):
 
-For a local checkout, point the marketplace at the repository root instead: `/plugin marketplace add <ABSOLUTE_PATH_TO_REPO>`.
+```sh
+npx browserpaw@latest setup
+```
 
-**Install from a shell**:
+`browserpaw setup` stages the Native Host outside npm's cache, automatically registers `com.browserpaw.nativehost` for the Chrome Web Store ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`), the Microsoft Edge Add-ons ID (`kicdjjpdheljnbcoepjpaaecjlinobfo`), and the staged unpacked fallback (`~/.browserpaw/extension`), and installs the base Agent Skill.
 
-```bash
+#### Common `browserpaw setup` Flags
+
+| Flag                    | Behavior                                                                                                   | Default / When to Use                                                                 |
+| :---------------------- | :--------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------ |
+| `--browser <target>`    | Registers Native Messaging for `chrome`, `edge`, `chromium`, `auto`, or `all`                              | Default `chrome`; use `edge` for Edge, `all` for multi-browser                        |
+| `--extension-id <id>`   | Adds a custom 32-character store extension ID (persisted across `setup` and `doctor --fix`)                | Only needed for private/enterprise store IDs; official Chrome & Edge IDs are built in |
+| `--skill-scope <scope>` | Installs base Skill to `~/.agents/skills/browserpaw` (`user`) or `./.agents/skills/browserpaw` (`project`) | Default `user`                                                                        |
+| `--skill-dir <dir>`     | Installs base Skill to `<dir>/browserpaw`                                                                  | Custom Agent skill paths                                                              |
+| `--no-skill`            | Skips installing the base Skill                                                                            | Required when using an official client plugin                                         |
+| `--replace-skill`       | Backs up and replaces an existing unmanaged Skill copy                                                     | Migrating a manual Skill copy                                                         |
+| `--system`              | Registers Native Messaging machine-wide from an admin-controlled install                                   | Shared or managed machines                                                            |
+
+### 3. Verify the Live Bridge & First-Run Setup
+
+```sh
+browserpaw status --json
+browserpaw doctor
+```
+
+A healthy store connection reports `"connected": true` and `"buildComparison": "store"`, and `browserpaw doctor` reports zero blocking issues. Click the BrowserPaw toolbar icon to confirm **Connected** and complete the **Welcome Setup Assistant**.
+
+## Official Client Plugins
+
+Install the browser extension once (from Chrome Web Store or Microsoft Edge Add-ons), then follow your host section below. All four plugins ship the exact same canonical `skills/browserpaw/` base skill while leaving `~/.browserpaw` free for self-learned workflows.
+
+> **CLI bundling note:** Only **DeepSeek Harness (`dsh-browserpaw`)** bundles the `browserpaw` npm package automatically. **Hermes Agent**, **Claude Code**, and **ChatGPT / Codex** require installing `browserpaw@latest` globally via npm and running `browserpaw setup --no-skill` first (see [PLUGIN_COMPATIBILITY.md](docs/development/PLUGIN_COMPATIBILITY.md)).
+
+### DeepSeek Harness
+
+```sh
+# Installs dsh-browserpaw with bundled browserpaw CLI (requires pnpm on PATH)
+dsh plugin --profile web add dsh-browserpaw
+
+# Register the Native Host using the profile's bundled CLI
+dsh plugin --profile web exec browserpaw setup --no-skill
+
+# Restart the DSH profile, then verify
+dsh plugin --profile web exec browserpaw status
+```
+
+### Hermes Agent
+
+```sh
+npm install -g browserpaw@latest
+browserpaw setup --no-skill
+hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
+hermes plugins enable browserpaw
+browserpaw status
+```
+
+If upgrading over an existing `browserpaw` v4 plugin install, pass `--force --no-enable` first (`hermes plugins install --force --no-enable GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes && hermes plugins enable browserpaw`). No `mcp_servers` or `mcp_allowlist` configuration is required in v5.
+
+### Claude Code
+
+```sh
+npm install -g browserpaw@latest
+browserpaw setup --no-skill
 claude plugin marketplace add GoldenLoaf24h/browserpaw
-claude plugin install browserpaw@browserpaw --scope user
+claude plugin install browserpaw@browserpaw
 ```
 
-Installed plugins load at the next Claude Code session, or after `/reload-plugins` in a running session. Use `claude plugin install --help` for the flags supported by the installed Claude Code version.
+Start a new Claude Code session (or run `/reload-plugins`), then verify with `browserpaw status`.
 
-**Verify**:
+### ChatGPT / Codex (Portable Agent Plugins v1)
 
-- `claude plugin list` shows `browserpaw@browserpaw` with its scope and enabled status.
-- `/mcp` lists the `browserpaw` server as connected.
-- Tools are exposed as `mcp__plugin_browserpaw_browserpaw__chrome_*`. The bundled server starts the full 52-tool profile; Core exposes 16 tools and Crawl exposes 12.
-
-Type `/browserpaw` to load the operating guide. Its namespaced form is `/browserpaw:browserpaw`.
-
-**Without the plugin**: register the same stdio server directly without mounting the plugin:
-
-```bash
-claude mcp add --scope user --transport stdio --env CHROME_MCP_TOOL_PROFILE=full browserpaw -- node <ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js
-browserpaw skill install --target ~/.claude/skills
+```sh
+npm install -g browserpaw@latest
+browserpaw setup --no-skill
+codex plugin marketplace add GoldenLoaf24h/browserpaw
+codex plugin add browserpaw@browserpaw
+browserpaw status
 ```
 
-Use either the plugin or the direct server entry, not both; registering both exposes two copies of every tool.
+To refresh an existing marketplace checkout later, run `codex plugin marketplace upgrade browserpaw`.
 
-**Troubleshooting**:
+## Advanced: Unpacked, Chromium, Offline & Source Builds
 
-- Open the **Errors** tab in `/plugin` if the plugin or server does not load. A missing `mcp-chrome-stdio` is usually a `PATH` problem.
-- Confirm the shim resolves in the environment that launched Claude Code: `where mcp-chrome-stdio` on Windows, `which mcp-chrome-stdio` elsewhere.
-- `claude --debug` records server startup errors in `~/.claude/debug/<session-id>.txt`.
-- `claude plugin validate <ABSOLUTE_PATH_TO_REPO>/plugins/browserpaw-claude --strict` checks the manifest, `.mcp.json` and bundled skill.
+Use this section for **Chromium** without store access, offline tarballs, or contributor source builds.
 
-**Update or remove**:
+### Unpacked Extension & Chromium
 
-```bash
-claude plugin update browserpaw@browserpaw
-claude plugin uninstall browserpaw@browserpaw
+`browserpaw setup` always stages the bundled unpacked MV3 extension at `~/.browserpaw/extension` (`$env:USERPROFILE\.browserpaw\extension` on Windows).
+
+1. Register Native Messaging for your target browser:
+
+```sh
+browserpaw setup --browser chromium   # Chromium
+browserpaw setup --browser all        # Chrome + Edge + Chromium
 ```
 
-Marketplaces added manually do not auto-update by default. Refresh the catalog with `claude plugin marketplace update browserpaw`, or enable auto-update from the **Marketplaces** tab in `/plugin`.
-
----
-
-### 3.6 Windsurf / Cascade (`~/.codeium/windsurf/mcp_config.json`)
-
-```json
-{
-  "mcpServers": {
-    "browserpaw": {
-      "command": "node",
-      "args": ["<ABSOLUTE_PATH_TO_REPO>/app/native-server/dist/mcp/mcp-server-stdio.js"],
-      "env": {
-        "CHROME_MCP_TOOL_PROFILE": "full"
-      }
-    }
-  }
-}
-```
-
----
-
-### 3.7 Generic Streamable HTTP MCP
-
-For clients connecting over Streamable HTTP:
-
-```json
-{
-  "mcpServers": {
-    "browserpaw": {
-      "url": "http://127.0.0.1:12306/mcp",
-      "headers": {
-        "x-mcp-token": "<TOKEN_FROM_~/.chrome-mcp/bridge-token>"
-      }
-    }
-  }
-}
-```
-
----
-
-### 3.8 DeepSeek Harness (Plugin Package, Not an MCP Entry)
-
-DeepSeek Harness consumes BrowserPaw as a **plugin package**, not as an `mcpServers` entry. The package in `plugins/browserpaw-dsh` (npm name `dsh-browserpaw`) registers the `browserpaw` skill and a single `browserpaw_session` tool; that tool opens the connection to this bridge at `http://127.0.0.1:12306/mcp` and authenticates with the token in `~/.chrome-mcp/bridge-token`.
-
-Steps 1 and 2 must already be complete, and Chrome must be running with the extension enabled, because the plugin only proxies to the bridge.
-
-> **Not published to a registry.** The package name is `dsh-browserpaw`, but no npm release exists yet. DSH Git installs expect a package at the repository root, so this monorepo plugin must be installed from a packed tarball or a local checkout.
-
-#### Option A: DeepSeek Harness Desktop
-
-Use the Desktop CLI shim with the same tarball or local-path commands shown below. The profile records the package as a bundle layer and applies its `cordis.patch.yml` on the next start.
-
-#### Option B: `dsh plugin` CLI
-
-```bash
-cd plugins/browserpaw-dsh
-npm pack
-dsh plugin --profile <PROFILE> add ./dsh-browserpaw-4.1.2.tgz
-
-# Or from a local checkout:
-dsh plugin --profile <PROFILE> add "<ABSOLUTE_PATH_TO_REPO>/plugins/browserpaw-dsh"
-```
-
-- `<PROFILE>` is a profile directory under `$DSH_HOME/profiles`. `--profile` is mandatory, and the command initializes the profile when it does not exist yet.
-- The Desktop application owns its reserved `desktop` profile: a standalone npm `dsh` refuses `--profile desktop` with `profile "desktop" is managed exclusively by the Electron application`. Use the Desktop CLI shim (`<DSH_INSTALL>/resources/runtime/cli/bin/dsh.cmd` on Windows).
-- `dsh plugin` installs through pnpm, so the host needs registry and `codeload.github.com` access. Failures print the path of a diagnostics log naming the exact failing step.
-
-#### Verify the Plugin
-
-```bash
-dsh --profile <PROFILE> --dump-config
-```
-
-The composed tree lists a `# == dsh-browserpaw` layer header followed by its inserted `browserpaw-skill` entry. Then, inside a DeepSeek Harness session:
-
-```text
-browserpaw_session { "action": "open" }
-```
-
-`open` connects to the bridge and injects the tools, `status` reports whether the session is active, and `close` unloads them. A missing bridge token or a bridge that is not listening makes `open` reject rather than report a false success.
-
-#### Tool-Profile Boundary
-
-The native host announces its `core` profile by default, and a DeepSeek Harness session sees exactly that list. `chrome_tool_docs` with `activateForSession: true` widens the list on the server side; BrowserPaw advertises `tools.listChanged` and forwards that notification through the HTTP and stdio bridge, so clients that implement the standard refresh observe the new list. Use `CHROME_MCP_TOOL_PROFILE=full` when a client cannot refresh its tool table.
-
----
-
-## Step 4: Pin Extension & Configure Jev Decision Engine (Recommended)
-
-### 4.1 Pin BrowserPaw to the Chrome Toolbar
-
-Click the puzzle piece icon (Extensions) in Chrome's top toolbar, locate **BrowserPaw**, and click the **Pin** icon. This keeps BrowserPaw visible at all times for quick health inspection, connection monitoring, and instant one-click settings.
-
----
-
-### 4.2 Why Enable Jev? (Interactive Micro-Loop)
-
-BrowserPaw offers an optional **interactive micro-loop**:
-
-- **Macro Planner**: The host agent performs broad reasoning and decomposes complex goals.
-- **Semantic Micro-Loop**: The Jev Decision Engine (`chrome_act_toward_goal`) performs supported on-page perceive-decide-act steps without a separate MCP request for each internal step. Latency depends on the selected Jev mode, hardware, and page complexity.
-
-**Tri-State Decision Mode**:
-Click the BrowserPaw icon in your Chrome toolbar to open the popup, and select your preferred mode:
-
----
-
-### Mode 1: Local Jev
-
-1. In the BrowserPaw extension popup, select **Local**.
-2. Click **Download Model** to download the `decider-2b` weights (approximately 3.8 GB) to the configured model directory.
-3. Local inference requires a working Python environment with the decider's runtime dependencies. The bridge manages the local service lifecycle at `http://127.0.0.1:8009` when that environment is available. Resource use and inference speed depend on the model runtime and hardware.
-
-> **💡 AI Agent Hardware Check Guide:**
-> When setting up for a user, the AI Agent should check their computer specifications:
->
-> - **Operating System & Architecture**: Windows / macOS / Linux, x86_64 / arm64.
-> - **Inference Acceleration Strategy**:
->   - **NVIDIA GPU**: CUDA acceleration may be used when the required runtime and compatible hardware are available.
->   - **Apple Silicon**: PyTorch MPS is used where supported by the installed runtime.
->   - **CPU**: CPU inference is available where supported by the configured runtime, with performance depending on the host.
-
----
-
-### Mode 2: Remote Cloud Jev (TypeSafe System One / Custom Endpoints)
-
-1. In the BrowserPaw extension popup, select **Remote**, then click **Manage**.
-2. **Using Official TypeSafe Jev**:
-   - Enter your API Key, or configure the environment variable `TYPESAFE_API_KEY` (or `JEV_API_KEY`).
-   - **Need an API Key?** If you are not yet registered, the AI Agent can assist by opening:
-     👉 [https://typesafe.ai/blog/introducing-system-one-models-and-jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)
-     _(New accounts receive $5 in free credits)._
-
-   **Setting Environment Variable (Alternative to Popup):**
-   - **Windows (PowerShell, persistent for current user):**
-     ```powershell
-     [Environment]::SetEnvironmentVariable("TYPESAFE_API_KEY", "your-key-here", "User")
-     $env:TYPESAFE_API_KEY = "your-key-here"
-     ```
-   - **macOS / Linux:**
-     ```bash
-     export TYPESAFE_API_KEY="your-key-here"
-     echo 'export TYPESAFE_API_KEY="your-key-here"' >> ~/.zshrc
-     ```
-
-3. **Multimodal Jev Vision (Optional, Experimental)**:
-   - **Prerequisites & SDK**: Requires Node.js `>=22.6.0` and `@typesafe-ai/sdk` `0.7.0` (pinned).
-   - **Remote Mode Exclusive**: Jev Vision operates strictly in Remote mode. Local decider and Off modes strictly prohibit vision requests.
-   - **Capability Routed by Upstream, Not Pinned**: There is no vision switch and no hardcoded vision model. The popup **Model** field accepts any id (including a custom or self-hosted one) and is forwarded verbatim. Before any screenshot is captured, BrowserPaw asks upstream which concrete release answers that endpoint and enables the visual fallback only when it can answer `box` questions — Jev 1.14 or newer, read from the version upstream reports rather than from the alias you typed. `jev-preview` and `jev-1.14.0` currently qualify; `jev-latest` still resolves to Jev 1.13 and is declined without sending an image. When upstream promotes an alias, the gate follows automatically.
-   - **Image Constraints**: Captures active viewport screenshots in PNG or JPEG format, with width and height each bounded to `280..1568px` (using proportional scaling and letterbox padding).
-   - **Click-Only Fallback & Escalation**: Initial visual fallback strictly allows a single, unambiguous click/tap target. Rejects `type`/`fill`/`select` and multi-step goals; complex goals escalate. When the text model selects `type` or `select`, vision fallback is never triggered.
-   - **Execution Guard & Verification**: At most one visual click per autonomous run. On successful dispatch, the next step re-reads the DOM: if the text model confirms the goal is completed (`done`), execution completes; empty DOM or any additional attempted action escalates immediately without blindly reporting done.
-   - **Box & Noul Guardrails**: Because TypeSafe `Box` returns bounding-box coordinates even when an object is absent, BrowserPaw enforces strict `Noul` presence (`target_exists >= 0.85`), ambiguity (`target_ambiguous < 0.5`), and destructive gates before dispatching any interaction.
-   - **Fail-Closed Screenshot Lifecycle**: Each screenshot is assigned a unique frame ID and TTL. Any drift in tab affinity, URL, document origin, scroll offset, viewport dimensions, or expired frame ID triggers immediate fail-closed rejection without dispatching clicks.
-   - **Perception Boundaries on Canvas**: Perceptive signatures compare URL, title, question/progress markers, alerts, and active inputs. They do not compare pixels or the complete layout; canvas/video redraws and changes outside those fields can escape detection.
-   - **Vision Billing Accounting**: TypeSafe bills images as ordinary input tokens at the same per-token rate as text, with no separate image charge, and `usage.input_tokens` includes image tokens. Telemetry `estCostUsd` accumulates those tokens at the documented Jev rate ($0.042/1M input tokens) and therefore covers vision requests; it remains an input-only estimate (output tokens are excluded).
-   - **Smoke Benchmark Verification**: The 4 mixed fixtures (`search-preview`, `icon-toolbar`, `canvas-interactive`, `missing-target`) serve as a functional smoke verification suite across perception pathways; p95 latency is indicative smoke data, not a statistical benchmark or performance promise. Benchmark success is evaluated on actual in-page state changes rather than trusting `result.status done`.
-4. **Using Custom / Self-Hosted Gateways**:
-   - In the **Manage** dialog, configure your custom `Base URL` (e.g. `http://localhost:8000` or private gateway) and custom `modelId`. The SDK appends `/v1/systemone` to this value, so do **not** include a trailing `/v1` — the default `https://api.typesafe.ai` already resolves to `https://api.typesafe.ai/v1/systemone`.
-   - Settings are cleanly persisted to `~/.browserpaw/jev-remote.json`.
-
----
-
-### Mode 3: Off (Standard CDP Toolset Only)
-
-If you prefer not to use autonomous micro-loops:
-
-- Select **Off** in the popup.
-- `chrome_act_toward_goal` is dynamically omitted from the MCP tool registry, while all standard CDP tools (clicking, typing, scrolling, reading DOM) remain fully operational.
-
----
-
-## Step 5: Silent Debugger Mode (Zero-Jitter UX Optimization)
-
-When Chrome DevTools Protocol (CDP) attaches to a tab, Chromium displays a native warning banner at the top of the viewport:
-
-> _"BrowserPaw is debugging this browser"_
-
-This banner shifts the page viewport downward by ~36px, causing minor visual layout jitter. You can completely eliminate this banner by adding `--silent-debugger-extension-api` to your Chrome shortcut.
-
-**Ask the User:**
-
-> _"Would you like me to configure Chromium Silent Debugger Mode? This adds `--silent-debugger-extension-api` to your Chrome shortcut so automation runs completely invisibly with zero page-height jitter."_
-
-### Windows (Automated PowerShell One-Liner)
-
-Run this command in PowerShell to automatically patch the Desktop Google Chrome shortcut:
+2. Optional — copy the staged folder path to your clipboard:
 
 ```powershell
-$wsh = New-Object -ComObject WScript.Shell
-$desktop = [Environment]::GetFolderPath('Desktop')
-$shortcutPath = Join-Path $desktop "Google Chrome.lnk"
-if (Test-Path $shortcutPath) {
-    $shortcut = $wsh.CreateShortcut($shortcutPath)
-    if ($shortcut.Arguments -notmatch "--silent-debugger-extension-api") {
-        $shortcut.Arguments = "$($shortcut.Arguments) --silent-debugger-extension-api".Trim()
-        $shortcut.Save()
-        Write-Host "[SUCCESS] Chrome desktop shortcut patched with --silent-debugger-extension-api"
-    } else {
-        Write-Host "[INFO] Silent debugger flag already present on shortcut."
-    }
-} else {
-    Write-Host "[NOTICE] Desktop shortcut not found at $shortcutPath. You can manually add the flag in Chrome shortcut properties."
-}
+# Windows PowerShell
+Set-Clipboard -Value (Join-Path $env:USERPROFILE '.browserpaw\extension')
 ```
 
-### macOS
-
-Launch Chrome from terminal or create an application wrapper:
-
-```bash
-open -a "Google Chrome" --args --silent-debugger-extension-api
+```sh
+# macOS / Linux (X11)
+printf '%s' "$HOME/.browserpaw/extension" | pbcopy
+printf '%s' "$HOME/.browserpaw/extension" | xclip -selection clipboard
 ```
 
-### Linux
+3. Open `chromium://extensions` (or `chrome://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the staged folder.
+4. Verify exact build identity against `browserpaw-build.json`:
 
-```bash
-google-chrome --silent-debugger-extension-api &
+```sh
+browserpaw status --extension-dir ~/.browserpaw/extension --strict-build
 ```
 
----
+### Offline Release Tarball
 
-## Step 6: Install the Client-Neutral Agent Skill (Optional)
-
-The official plugin packages already include their matching skill. For a standalone
-Agent Skills client, install the same client-neutral `skills/browserpaw/` package with
-the BrowserPaw CLI instead of copying files by hand:
-
-```bash
-browserpaw skill install
+```sh
+npx --yes --package /path/to/browserpaw-5.2.0.tgz browserpaw setup
 ```
 
-This writes `~/.agents/skills/browserpaw`. To use another skills root:
+### Build from Source (Contributors)
 
-```bash
-browserpaw skill install --target <skills-root>
-browserpaw skill install --target <skills-root> --force
+From the repository root, run the verification gate and pack the verified build into a local directory:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm verify
+pnpm pack:native --pack-destination ./.artifacts/install-test
+npx --yes --package=./.artifacts/install-test/browserpaw-5.2.0.tgz browserpaw setup
 ```
 
-`--target` is the skills root, so the resulting directory is always
-`<skills-root>/browserpaw`. The installer refuses an existing unmarked directory;
-`--force` only replaces a previous BrowserPaw installation carrying its marker.
-It also rejects symlinks or junctions on the target path.
+Use the tarball path printed by `pnpm pack:native` if you choose a different pack destination. See [docs/development/DEVELOPMENT.md](docs/development/DEVELOPMENT.md) and [docs/QUALITY.md](docs/QUALITY.md) for local verification gates.
 
-Use the official plugin-specific installation paths for packaged clients:
+## Upgrade an Existing v5 Installation
 
-- **ChatGPT/Codex**: install the portable plugin from `.agents/plugins/marketplace.json`.
-- **Hermes Agent**: install `plugins/browserpaw-hermes`; its Hermes-specific skill is
-  loaded as `skill_view("browserpaw:browserpaw")`.
-- **Claude Code**: install the `browserpaw@browserpaw` marketplace plugin.
-- **DeepSeek Harness**: install the `dsh-browserpaw` bundle package.
+When invoked on demand (with no background daemon), the CLI checks npm's stable `latest` tag at most once every 24 hours per BrowserPaw home (with a 10-minute retry backoff on transient errors), downloads and SHA-512-verifies newer stable releases into `~/.browserpaw/cli-versions/<version>`, delegates execution automatically, and refreshes the staged Native Host, bundled recipes, and managed base Skills.
 
-Self-learning skills are different: `chrome_skill` stores them in
-`$BROWSERPAW_HOME/skills` (default `~/.browserpaw/skills`). All clients connected to the
-same Native Host share that library; it is never copied into a client plugin.
+| Environment Variable           | Effect                                                                      |
+| :----------------------------- | :-------------------------------------------------------------------------- |
+| `BROWSERPAW_NO_AUTO_UPDATE=1`  | Prints update notices to `stderr` without auto-installing                   |
+| `BROWSERPAW_NO_UPDATE_CHECK=1` | Disables all npm update checks (recommended for offline or CI environments) |
 
----
+1. **Manual CLI upgrade:** Finish active browser tasks and run `npm install -g browserpaw@latest && browserpaw setup` (or `npx browserpaw@latest setup`). For client plugin installs, run `browserpaw setup --no-skill` and update the plugin through its host manager.
+2. **Migrating from an unpacked v5 build to Chrome Web Store or Microsoft Edge Add-ons:**
+   - Upgrade to `browserpaw@latest` and run `browserpaw setup` (add `--browser edge` for Edge) so the official store extension ID is registered in `allowed_origins`.
+   - Open `chrome://extensions` or `edge://extensions` and **remove or disable** the older unpacked BrowserPaw entry so two copies do not compete for the Native Host.
+   - Install BrowserPaw from the **[Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** or **[Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)** — future extension updates arrive automatically.
+3. **Staying on an unpacked build:** Finish active browser tasks and click **Reload** on the unpacked extension card in `chrome://extensions` (or `edge://extensions`). For a separately managed directory, extract `browserpaw-extension.zip` from the matching [GitHub release](https://github.com/GoldenLoaf24h/browserpaw/releases) and verify with `browserpaw status --extension-dir DIR --strict-build`.
 
-## Step 7: System Preflight Health Check
+## Uninstall
 
-Verify your complete BrowserPaw installation with the built-in diagnostic doctor:
-
-```bash
-node skills/browserpaw/scripts/doctor.mjs
+```sh
+browserpaw uninstall
 ```
 
----
+By default, `browserpaw uninstall` removes the managed Native Host registration, managed base Skill, and staged unpacked copy while preserving learned workflows under `~/.browserpaw`. Pass `--purge` to delete BrowserPaw data inside `~/.browserpaw` as well. Remove the store extension directly in `chrome://extensions` (or `edge://extensions`).
 
-## You're All Set
+## Troubleshooting & Policies
 
-Run the diagnostic script and follow its reported checks. Its output varies with the local environment and configured optional features; there is no single expected output for every installation.
+| Symptom                                           | Likely Cause                                                                      | Fix                                                                                                                                |
+| :------------------------------------------------ | :-------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
+| `connected: false` or Native Host blocked         | Missing/stale `com.browserpaw.nativehost` manifest or browser blocked host access | Run `browserpaw doctor --fix`, then reload BrowserPaw once in `chrome://extensions` or `edge://extensions`                         |
+| Intermittent disconnects after switching to Store | Both unpacked and Store copies of BrowserPaw are enabled in the same profile      | Disable or remove the older unpacked copy in `chrome://extensions` or `edge://extensions`                                          |
+| Connected to wrong host / port `12306`            | Stale BrowserPaw v4 extension (`com.chromemcp.nativehost`) is still active        | Remove the v4 extension and follow [Migration Guide](docs/MIGRATION.md) (v5 uses `com.browserpaw.nativehost` on `127.0.0.1:12307`) |
+| Commands rejected on specific domains             | Extension paused (persistent pause) or blocked by Site Policy / task domain rules | Check the BrowserPaw toolbar Popup and Options **Control** tab; commands must satisfy both extension and task policies             |
+| Unpacked build mismatch                           | Browser loaded an older extension directory                                       | Reload `~/.browserpaw/extension` and verify with `browserpaw status --extension-dir ~/.browserpaw/extension --strict-build`        |
 
-1. Start a new conversation or task in your AI Agent.
-2. Instruct your agent:
-   > _"Open a website in Chrome and report its page title."_
-3. Verify the result in Chrome.
+- **Further help & policies:** [Troubleshooting Guide](docs/TROUBLESHOOTING.md) · [Migration Guide](docs/MIGRATION.md) · [Security Policy](SECURITY.md) · [Privacy Policy](PRIVACY.md)
 
-For troubleshooting and common edge cases, see **[docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)**.
+<details>
+<summary><strong>Architecture Overview & Protocol for AI Agents</strong></summary>
+
+```text
+[AI Agent + Base Skill] ──► [browserpaw CLI] ──► [Native Host: com.browserpaw.nativehost (127.0.0.1:12307)]
+                                                        │  Browser Native Messaging
+                                                        ▼
+                              [Chrome / Edge MV3 Extension (Store / unpacked fallback)]
+```
+
+- **Base Skill:** Instructs the Agent on CLI syntax, task lifecycle, and verification (`~/.agents/skills/browserpaw`, `./.agents/skills/browserpaw`, or read-only inside a client plugin).
+- **Self-Learned Workflows (`~/.browserpaw`):** Saved recipes (`recipes/`), verified site skills (`skills/`), and the routing index (`learned-index.json`) always stay in `~/.browserpaw` and never conflict with read-only base skills.
+- **Agent Execution Protocol:** When assisting a user, follow [skills/browserpaw/references/SETUP-GUIDE.md](skills/browserpaw/references/SETUP-GUIDE.md): complete Node check, CLI install, and `browserpaw setup` first; hand only the browser UI install step to the human; poll `browserpaw status --json` until `data.connected` is `true`; confirm `browserpaw doctor` reports zero issues; and remind the user to pin BrowserPaw and finish the Welcome Setup Assistant.
+
+</details>

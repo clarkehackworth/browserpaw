@@ -1,41 +1,15 @@
-# BrowserPaw Troubleshooting
+# Troubleshooting
 
-Run the generic diagnostics from the installed skill root when the bridge is unhealthy:
+- Run `browserpaw doctor` to inspect the installed path, registration, and host connection. Run `browserpaw doctor --fix` to repair a missing registration.
+- On first setup, install BrowserPaw from the Chrome Web Store (`https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac`) and run `browserpaw setup`. Chrome Web Store installs update automatically. If you use an unpacked or Chromium fallback build, load or reload the path printed by `setup` in `chrome://extensions` and verify with `browserpaw status --extension-dir ~/.browserpaw/extension --strict-build`.
+- Keep only one BrowserPaw extension enabled per Chrome profile. If upgrading from an older unpacked copy to the Chrome Web Store build, remove or disable the unpacked entry in `chrome://extensions`.
+- Use the same `BROWSERPAW_HOME` for setup and CLI calls. A second Chrome profile using the same installation can conflict with the listener.
+- Use the ref and capture ID from fresh observations. Exit 4 means an action may have reached Chrome. Inspect the page before deciding the next action.
+- `browserpaw help COMMAND` lists the supported flags from the current build.
 
-```powershell
-node scripts/doctor.mjs
-```
+## CLI Updates
 
-`--fix` is available only in a BrowserPaw source checkout or when `BROWSERPAW_REPO_ROOT`
-points to one. Installed skills check the live Native/MCP runtime instead of source build files.
-
-## Common Causes
-
-- Chrome is closed, the BrowserPaw extension is not loaded, or the Native Host is not registered.
-- Port `12306` is occupied by another process; check the configured loopback port.
-- The bridge token is missing or unreadable; never copy it into prompts or skill files.
-- A tab or frame navigated after observation; refresh the page and obtain new refs.
-- A strict locator matched more than one element; provide a more specific selector, role, label, or frame.
-- A screenshot coordinate is stale; capture a fresh screenshot and use its returned capture identity.
-- A dialog, download, popup, or upload has multiple sources; select an explicit source before proceeding.
-- Chrome is showing its native error page (`chrome-error://chromewebdata/`); content scripts cannot run there. Reload or navigate to a working page and obtain fresh refs. This is an expected page restriction, not a bridge failure.
-- Jev semantic assistance can be temporarily paused after a network, timeout or rate-limit failure. The saved user preference remains Remote or Local, and the same backend may resume after 30 seconds on the next use. Authentication or configuration faults wait for correction; saving corrected settings restores the requested mode. A deliberate Off choice remains off.
-- A semantic query returned `none` or `ambiguous`: `none` indicates no candidate satisfied the criteria (a valid business outcome, not a failure), while confidence < 0.85, top margin < 0.20, candidate count > 32, or a timeout beyond 1500ms halts execution safely without guessing.
-- Deterministic locator failed: deterministic matching requires zero inference; ensure exact text, selectors, or refs are current rather than relying on semantic guessing.
-- `ECONNREFUSED 127.0.0.1:12306` on an agent machine while the bridge works on the browser machine: the shim is loopback-only, so the browser machine's bridge ports must be forwarded (`node scripts/ensure-tunnel.mjs <user@host> 12306 12307 ...`). See `remote-tunnel.md`.
-- Skill execution failure: `chrome_skill` find only recommends candidates; `run` requires a matching verified version and immutable definition hash.
-
-## Recovery Order
-
-1. Run `chrome_doctor` and preserve its diagnostic output.
-2. Reconnect the extension by opening its normal connection control.
-3. Observe the exact tab and document again before retrying a read.
-4. For an unknown mutation, observe the current state instead of replaying the request.
-5. For CAPTCHA, 2FA, payment, or a login wall, hand control to the user.
-6. Temporary network, timeout and rate-limit failures pause the selected backend for 30 seconds; the next use can resume it. Authentication/configuration faults wait for correction; saving a corrected configuration restores the requested mode. A deliberate Off selection stays off across restarts. Backends never change automatically. Real-model evaluation is bounded; unknown prices remain null.
-
-## Component Paths
-
-- Diagnostic scripts: `../scripts/`
-- Static recipes: `../assets/recipes/`
-- Learned skills: `$BROWSERPAW_HOME/skills` (default `~/.browserpaw/skills`)
+- For an npx-only installation, use `npx --yes browserpaw@latest` in place of `browserpaw`.
+- On demand, the CLI checks npm every 24 hours, installs verified updates under `~/.browserpaw/cli-versions/`, and refreshes the host, bundled recipes, and managed Skills. Set `BROWSERPAW_NO_AUTO_UPDATE=1` to disable automatic installation or `BROWSERPAW_NO_UPDATE_CHECK=1` to disable checks.
+- If auto-update is disabled and stderr reports an update, mention it once after finishing the task. Use `browserpaw status` to check the connected extension version; Chrome Web Store updates arrive automatically, while unpacked builds require a manual reload in `chrome://extensions`.
+- Update plugin-bundled Skills through the Agent client's plugin manager.

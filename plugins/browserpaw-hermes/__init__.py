@@ -1,1119 +1,1106 @@
-"""BrowserPaw optional Hermes tools, delegated through the public MCP client."""
+"""BrowserPaw native plugin for Hermes Agent (v5 CLI-first).
+
+Registers the read-only canonical BrowserPaw Agent Skill via ``ctx.register_skill``
+and exposes a single ``browserpaw`` tool that invokes the local ``browserpaw`` CLI
+without shell expansion, enforces Hermes file-safety rules and installer restrictions,
+and includes ``MEDIA:<path>`` lines for local screenshot files.
+"""
+
 from __future__ import annotations
 
 import json
-import logging
-from pathlib import Path
+import math
+import os
 import re
-from typing import Any, Callable, Dict
+import shutil
+import subprocess
+import sys
+from threading import Lock, Thread
+from pathlib import Path
+from typing import Any
 
-logger = logging.getLogger(__name__)
+PLUGIN_ROOT = Path(__file__).resolve().parent
+SKILL_FILE = PLUGIN_ROOT / "skills" / "browserpaw" / "SKILL.md"
+
+DEFAULT_TIMEOUT_SECONDS = 120.0
+MIN_TIMEOUT_SECONDS = 5.0
+MAX_TIMEOUT_SECONDS = 600.0
+TIMEOUT_GRACE_SECONDS = 15.0
+MAX_DERIVED_TIMEOUT_SECONDS = 315.0
+MAX_ARGS = 128
+MAX_JSON_INPUT_BYTES = 8 * 1024 * 1024
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+RECIPE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_-]{1,64})\}\}")
+CLI_VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?", re.I)
 
 
-def _register_bundled_skill(ctx: Any) -> None:
-    skill_md = Path(__file__).resolve().parent / 'skills' / 'browserpaw' / 'SKILL.md'
-    if not skill_md.is_file() or not hasattr(ctx, 'register_skill'):
-        return
+def _plugin_cli_version() -> str | None:
     try:
-        ctx.register_skill(
-            'browserpaw',
-            skill_md,
-            description='High-efficiency Chrome browser control and automation via BrowserPaw',
+        manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        version = re.search(
+            r"""^version:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?)['"]?\s*$""",
+            manifest,
+            re.M | re.I,
         )
-    except Exception as exc:
-        logger.debug('Failed to register bundled browserpaw skill: %s', exc)
+        if version:
+            return version.group(1)
+    except (OSError, UnicodeError):
+        pass
+    return None
 
-_CORE_SCHEMAS = json.loads((Path(__file__).resolve().parent / "core_schemas.json").read_text(encoding="utf-8"))
 
-TOOL_DEFINITIONS = {
-    "browserpaw_task": _CORE_SCHEMAS["chrome_task"],
-    "browserpaw_skill": _CORE_SCHEMAS["chrome_skill"],
-    "browserpaw_get_windows_and_tabs": {
-        "description": "Get all currently open browser windows and tabs",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "required": []
-        }
-    },
-    "browserpaw_navigate": {
-        "description": "Navigate to a URL, refresh the current tab, or navigate browser history (back/forward)",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "url": {
-                    "type": "string",
-                    "description": "URL to navigate to. Special values: \"back\" or \"forward\" to navigate browser history in the target tab."
-                },
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "back",
-                        "forward"
-                    ],
-                    "description": "Alternative to url=\"back\"|\"forward\": navigate browser history backward or forward."
-                },
-                "newTab": {
-                    "type": "boolean",
-                    "description": "Force creation of a new background tab. Existing pages are never reused when true. Default: false"
-                },
-                "newWindow": {
-                    "type": "boolean",
-                    "description": "Create a new window to navigate to the URL or not. Defaults to false"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target an existing tab by ID (if provided, navigate/refresh/back/forward that tab instead of the active tab)."
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target an existing window by ID (when creating a new tab in existing window, or picking active tab if tabId is not provided)."
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "Perform the operation without stealing focus (do not activate the tab or focus the window). Default: true (set false only if user explicitly asks to bring tab to foreground)"
-                },
-                "width": {
-                    "type": "number",
-                    "description": "Window width in pixels (default: 1280). When width or height is provided, a new window will be created."
-                },
-                "height": {
-                    "type": "number",
-                    "description": "Window height in pixels (default: 720). When width or height is provided, a new window will be created."
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "description": "Refresh the current active tab instead of navigating to a URL. When true, the url parameter is ignored. Defaults to false"
-                },
-                "groupTitle": {
-                    "type": "string",
-                    "description": "Task-aligned title for the Chrome tab group in user language (e.g. \"GitHub 搜索\", \"Flight Tracker\"). Fallback: \"Agent\""
-                },
-                "groupColor": {
-                    "type": "string",
-                    "enum": [
-                        "grey",
-                        "blue",
-                        "red",
-                        "yellow",
-                        "green",
-                        "pink",
-                        "purple",
-                        "cyan",
-                        "orange"
-                    ],
-                    "description": "Color for the Chrome tab group. Fallback: \"blue\""
-                },
-                "autoGroup": {
-                    "type": "boolean",
-                    "description": "Automatically place newly opened tab into an Agent-managed tab group with dedicated title and color. Default: true"
-                },
-                "dismissOverlays": {
-                    "type": "boolean",
-                    "description": "Automatically detect and dismiss visible marketing popups, coupon modals, and promotional overlays after navigation completes (default: false)"
-                }
+def _cli_package_spec() -> str:
+    version = _plugin_cli_version()
+    return f"browserpaw@{version}" if version else "browserpaw"
+
+BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "browserpaw",
+    "description": (
+        "Run a BrowserPaw v5 CLI command against the user's connected Chrome/Chromium "
+        "browser or ~/.browserpaw learned workflows. Pass arguments as an argv list, "
+        "e.g. ['search', 'INTENT', '--brief'], ['route', 'URL', '--run'] for a site reader, "
+        "['task', 'start', 'research', '--json'], ['observe', '--task', 'ID'], or "
+        "['screenshot', '--task', 'ID']. Output paths (--out) are confined to "
+        "~/.browserpaw/out (omit --out for default managed output), local file reads "
+        "are checked against Hermes file-safety rules, and installer commands "
+        "(setup, uninstall, doctor --fix) and --reveal are user-only. "
+        "Hermes closes stdin (DEVNULL), so use a permitted file instead of '-' for piped input. "
+        "Load skill_view('browserpaw:browserpaw') "
+        "first when you need the full workflow contract. When screenshot output includes "
+        "MEDIA:<path> lines, preserve those MEDIA: lines verbatim in your final reply so "
+        "Hermes gateways deliver the images."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "args": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Command arguments passed directly to the browserpaw executable without a shell "
+                    "(for example ['status'] or ['open', 'https://example.com', '--task', 't1'])."
+                ),
             },
-            "required": []
-        }
-    },
-    "browserpaw_screenshot": {
-        "description": "[Prefer browserpaw_read_dom over taking a screenshot] Capture the page, a region, or an element as PNG/JPEG. The default inline JPEG is fitted to a 1568px long edge and 1.15MP for a practical OCR/token balance. Tune sharpness with maxWidth, maxDimension, maxPixels, highClarity, or region. savePng writes the full-resolution physical-pixel PNG for user-facing delivery.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Name or label for the screenshot. Purely in-memory by default; only written to disk if savePng/saveToDisk is explicitly set to true."
-                },
-                "selector": {
-                    "type": "string",
-                    "description": "CSS selector for element to screenshot"
-                },
-                "assetIndex": {
-                    "type": "number",
-                    "description": "View one visual asset listed by browserpaw_read_dom ([asset N] lines): returns the real image resource; falls back to a viewport crop when bytes are unavailable"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID to capture from (default: active tab)."
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target window ID to pick active tab from when tabId is not provided."
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "Attempt capture without bringing tab/window to foreground. CDP-based capture is used for viewport captures. Default: true"
-                },
-                "width": {
-                    "type": "number",
-                    "description": "Width in pixels (default: 800)"
-                },
-                "height": {
-                    "type": "number",
-                    "description": "Height in pixels (default: 600)"
-                },
-                "maxWidth": {
-                    "type": "number",
-                    "description": "Optional hard cap on image width in pixels, applied together with the vision budget."
-                },
-                "maxDimension": {
-                    "type": "number",
-                    "description": "Maximum long edge in pixels for the model-facing image (default: 1568). Lower it to reduce tokens; raise it for fine text."
-                },
-                "maxPixels": {
-                    "type": "number",
-                    "description": "Maximum total pixels for the model-facing image (default: 1,150,000). Lower it to reduce tokens; raise it for dense pages."
-                },
-                "storeBase64": {
-                    "type": "boolean",
-                    "description": "Return screenshot in base64 format in text content (image content is always returned directly)"
-                },
-                "fullPage": {
-                    "type": "boolean",
-                    "description": "Capture a full-page scroll screenshot with GoFullPage-grade industrial stitching: automatic StyleStack fixed/sticky header de-duplication, page warmup for lazy-loading/skeletons, dynamic height change recovery, and captureVisibleTab quota backoff retry (default: false)."
-                },
-                "maxHeight": {
-                    "type": "number",
-                    "description": "Maximum height in pixels to capture for full-page screenshots (default: 50000, protects against infinite scroll runaway)."
-                },
-                "savePng": {
-                    "type": "boolean",
-                    "description": "Save a full-resolution, lossless PNG at the capture physical-pixel size to the system temporary directory. Use this for screenshots the user asked to view or keep."
-                },
-                "saveToDisk": {
-                    "type": "boolean",
-                    "description": "Deprecated alias for savePng (default: false, zero disk write by default; saves to system temp, not Downloads). Prefer savePng."
-                },
-                "som": {
-                    "type": "boolean",
-                    "description": "Overlay Set-of-Mark numbered badges on interactive elements before capturing the screenshot"
-                },
-                "highlight": {
-                    "type": "boolean",
-                    "description": "Deprecated alias for som; still accepted but hidden from the schema to keep it small. Prefer som."
-                },
-                "targetIndex": {
-                    "type": "number",
-                    "description": "Compact 1-based numeric index of target element from browserpaw_read_dom to crop and capture only this specific region of interest"
-                },
-                "index": {
-                    "type": "number",
-                    "description": "Alias for targetIndex: compact 1-based numeric index of target element from browserpaw_read_dom to crop and capture"
-                },
-                "padding": {
-                    "type": "number",
-                    "description": "Padding in pixels to expand around targetIndex crop area (default: 0)"
-                },
-                "region": {
-                    "type": "object",
-                    "description": "High-density ROI crop: capture only a specific sub-region { x0, y0, x1, y1 } in CSS pixels or polymorphic [ymin, xmin, ymax, xmax]. Use it to inspect fine text without paying for the full page.",
-                    "properties": {
-                        "x0": {
-                            "type": "number"
-                        },
-                        "y0": {
-                            "type": "number"
-                        },
-                        "x1": {
-                            "type": "number"
-                        },
-                        "y1": {
-                            "type": "number"
-                        }
-                    }
-                },
-                "crop": {
-                    "type": "object",
-                    "description": "Alias for region: { x, y, width, height } or { x0, y0, x1, y1 }."
-                },
-                "grid": {
-                    "type": "boolean",
-                    "description": "Overlay semi-transparent coordinate reference grid with perimeter tape measure rulers (20/50/100px ticks) and interior reticle crosshairs (+) to eliminate visual estimation hallucination (default: false)"
-                },
-                "enableGrid": {
-                    "type": "boolean",
-                    "description": "Alias for grid: overlay semi-transparent coordinate reference grid with perimeter tape measure rulers and crosshairs"
-                },
-                "expandSearchArea": {
-                    "type": "boolean",
-                    "description": "For small elements (< 100x100), adaptively expand the crop bounding box to preserve surrounding headers and text context (default: true)"
-                },
-                "format": {
-                    "type": "string",
-                    "enum": [
-                        "png",
-                        "jpeg"
-                    ],
-                    "description": "Output format: jpeg (default, compact for model inspection) or png (lossless). Saved screenshots are always PNG."
-                },
-                "quality": {
-                    "type": "number",
-                    "description": "Image compression quality from 0 to 100 for JPEG (default: 85)"
-                },
-                "highClarity": {
-                    "type": "boolean",
-                    "description": "Disable the default vision budget and keep the native CSS-pixel image, unless maxDimension/maxPixels/maxWidth is explicitly set."
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Optional session identifier to bind affinity to a specific tab context"
-                }
+            "timeout": {
+                "type": "number",
+                "description": "Optional per-command timeout in seconds (5 to 600).",
             },
-            "required": []
-        }
+        },
+        "required": ["args"],
     },
-    "browserpaw_close_tabs": {
-        "description": "Close one or more browser tabs",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "tabId": {
-                    "type": "number",
-                    "description": "Single tab ID to close (convenience alternative to tabIds array)."
-                },
-                "tabIds": {
-                    "type": "array",
-                    "items": {
-                        "type": "number"
-                    },
-                    "description": "Array of tab IDs to close. If not provided, will close the active tab (requires confirm: true or session affinity)."
-                },
-                "expectedTabs": {
-                    "type": "array",
-                    "description": "Fail-closed tab identities for task-owned cleanup. All tab IDs must match the current document and browser before any tab is closed.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "tabId": {
-                                "type": "number"
-                            },
-                            "documentId": {
-                                "type": "string"
-                            },
-                            "browserInstanceId": {
-                                "type": "string"
-                            }
-                        },
-                        "required": [
-                            "tabId",
-                            "documentId",
-                            "browserInstanceId"
-                        ]
-                    }
-                },
-                "url": {
-                    "type": "string",
-                    "description": "Close tabs matching this URL. Can be used instead of tabIds."
-                },
-                "confirm": {
-                    "type": "boolean",
-                    "description": "Explicit confirmation required to close the active tab when tabIds or url are not specified."
-                },
-                "allManagedGroups": {
-                    "type": "boolean",
-                    "description": "Close all Agent-managed tab groups and their tabs created during automation sessions. Default: false"
-                }
-            },
-            "required": []
-        }
-    },
-    "browserpaw_switch_tab": {
-        "description": "Switch to a specific browser tab",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "tabId": {
-                    "type": "number",
-                    "description": "The ID of the tab to switch to."
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "The ID of the window where the tab is located."
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "If true, binds session affinity only without activating the tab in the Chrome UI or stealing user focus. Default: false"
-                }
-            },
-            "required": [
-                "tabId"
-            ]
-        }
-    },
-    "browserpaw_read_dom": {
-        "description": "Extract and prune interactive DOM tree with compact 1-based index assignment, viewport boundary filtering, and occlusion pruning. Supports scoped container targeting (selector) and noise exclusion (exclude) to eliminate full DOM dump overhead.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "selector": {
-                    "type": "string",
-                    "description": "CSS selector to scope parsing to a specific container/element (e.g. \"#main-cart\", \".dialog-box\"). Only descendants and self within matching containers are indexed."
-                },
-                "scope": {
-                    "type": "string",
-                    "description": "Alias for selector. CSS selector to scope parsing to a specific container/element (e.g. \"#main-cart\", \".dialog-box\"). Only descendants and self within matching containers are indexed."
-                },
-                "isolateModal": {
-                    "type": "boolean",
-                    "description": "When true and an active modal dialog is detected, restricts indexing to the active modal while strictly protecting portals, dropdowns, and alert containers."
-                },
-                "exclude": {
-                    "oneOf": [
-                        {
-                            "type": "string"
-                        },
-                        {
-                            "type": "array",
-                            "items": {
-                                "type": "string"
-                            }
-                        }
-                    ],
-                    "description": "CSS selector(s) to exclude from parsing (e.g. \"#footer, #recommendations, .ad-banner\"). Matching elements and their entire subtrees are pruned."
-                },
-                "viewportThreshold": {
-                    "type": "number",
-                    "description": "Vertical threshold in pixels for viewport boundary checking (default 1000)"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional)"
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target window ID (optional)"
-                },
-                "highlight": {
-                    "type": "boolean",
-                    "description": "Whether to visually highlight indexed elements"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Optional session identifier to bind affinity to a specific tab context"
-                },
-                "cursor": {
-                    "type": "number",
-                    "description": "Pagination cursor offset for traversing very large DOM pages incrementally (default: 0)"
-                },
-                "limit": {
-                    "type": "number",
-                    "description": "Maximum number of indexed elements to return for current page cursor slice (default: unlimited)"
-                },
-                "maxTextLength": {
-                    "type": "number",
-                    "description": "Maximum text length before truncation for element text content (default: 120)"
-                },
-                "includeDetails": {
-                    "type": "boolean",
-                    "description": "Also return the bulky indexedElements/indexMap detail blocks (geometry, occlusion flags, safe click points). Off by default because the tree already carries index/tag/attributes/text; enable only when you need per-element rects or visibility flags."
-                },
-                "viewportOnly": {
-                    "type": "boolean",
-                    "description": "When true, only index elements inside or immediately near the visible viewport (default: false)"
-                },
-                "activeViewportOnly": {
-                    "type": "boolean",
-                    "description": "When true, strictly constrains indexing to elements currently visible within the active viewport (threshold = 0) with horizontal/vertical frustum clipping, eliminating ghost elements from SPA wizards, carousels, and multi-step forms."
-                },
-                "format": {
-                    "type": "string",
-                    "enum": [
-                        "compact",
-                        "html",
-                        "fast"
-                    ],
-                    "description": "Output format for treeString. \"compact\" (default) produces a concise, accessibility-tree-inspired representation without closing tags. \"html\" returns legacy pseudo-HTML tags. \"fast\" activates the bounded atomic snapshot mode."
-                },
-                "fast": {
-                    "type": "boolean",
-                    "description": "When true, activates the bounded atomic DOM snapshot engine with WeakMap caching, unique-element budgets, and native checkVisibility."
-                },
-                "legacyVisibility": {
-                    "type": "boolean",
-                    "description": "When true, uses legacy visibility fallback (computedStyle display/visibility/opacity) instead of element.checkVisibility."
-                },
-                "deltaOnly": {
-                    "type": "boolean",
-                    "description": "When true, returns only changed/added/removed diffs compared to the previous snapshot, saving 90%+ tokens on repeated reads."
-                },
-                "dismissOverlays": {
-                    "type": "boolean",
-                    "description": "When true, automatically detects and dismisses visible marketing popups, coupon modals, and promotional overlays before indexing DOM nodes, preventing modal overlays from polluting the DOM tree (default: false)"
-                },
-                "virtualizeViewport": {
-                    "type": "boolean",
-                    "description": "When true (enabled by default on infinite scroll, long feeds, and waterfall pages when selector/scope is omitted), intelligently virtualizes and folds repetitive offscreen subtrees into compact summaries, drastically slashing token usage while strictly preserving visible viewport elements and key navigation."
-                },
-                "flattenCards": {
-                    "type": "boolean",
-                    "description": "When true (default: true), identifies composite card containers (article, [role=\"article\"], [role=\"listitem\"], li) and aggregates fragmented leaf nodes into unified structured card summaries while preserving actionable link/click indices. Slashes token usage by 60%+ on eCommerce, search feeds, and news listings."
-                }
-            },
-            "required": []
-        }
-    },
-    "browserpaw_interact_index": {
-        "description": "Click, hover, or interact with an element using its compact 1-based numeric index from browserpaw_read_dom. When performing predictable multi-step actions (e.g. form submission or chain navigation), prefer browserpaw_batch_actions to finish in a single round-trip.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "index": {
-                    "type": "number",
-                    "description": "Compact 1-based numeric index of the target element"
-                },
-                "coordinate": {
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "properties": {
-                                "x": {
-                                    "type": "number",
-                                    "description": "X coordinate in viewport/CSS pixels"
-                                },
-                                "y": {
-                                    "type": "number",
-                                    "description": "Y coordinate in viewport/CSS pixels"
-                                }
-                            },
-                            "required": [
-                                "x",
-                                "y"
-                            ],
-                            "description": "{ x, y } coordinate object"
-                        },
-                        {
-                            "type": "array",
-                            "items": {
-                                "type": "number"
-                            },
-                            "description": "Point [x, y] or bounding box [ymin, xmin, ymax, xmax]"
-                        }
-                    ],
-                    "description": "Visual fallback coordinates in viewport/CSS pixels: { x, y } object, [x, y] point, or [ymin, xmin, ymax, xmax] bounding box (supports 0~1.0 normalized, 0~1000 per-mille, or absolute viewport pixels across modern vision agents)."
-                },
-                "coordinateSpace": {
-                    "type": "string",
-                    "enum": [
-                        "viewport",
-                        "screenshot"
-                    ],
-                    "description": "Coordinate reference space. \"viewport\" (default) assumes standard CSS viewport pixels. \"screenshot\" scales coordinates through the capture named by captureId and requires that identity."
-                },
-                "captureId": {
-                    "type": "string",
-                    "description": "Screenshot identity returned by chrome_screenshot. Required when coordinateSpace is \"screenshot\"; dispatch fails if the document, DOM revision, viewport, DPR, scroll position, or capture identity is stale or superseded."
-                },
-                "autoSnap": {
-                    "type": "boolean",
-                    "description": "When clicking via coordinates or visual fallback, magnetically snap to the closest interactive element if clicked within 24px of whitespace. Default: true."
-                },
-                "points": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "x": {
-                                "type": "number",
-                                "description": "X coordinate in viewport/CSS pixels"
-                            },
-                            "y": {
-                                "type": "number",
-                                "description": "Y coordinate in viewport/CSS pixels"
-                            }
-                        },
-                        "required": [
-                            "x",
-                            "y"
-                        ]
-                    },
-                    "description": "Click sequence: dispatch a full CDP click at each point with intervalMs pacing. When captureId is provided, the capture is revalidated before every point; the sequence stops after the first DOM/geometry drift instead of replaying."
-                },
-                "intervalMs": {
-                    "type": "number",
-                    "description": "Delay between points in the click sequence, 5-500ms (default 35)"
-                },
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "click",
-                        "hover",
-                        "double_click",
-                        "right_click",
-                        "drag"
-                    ],
-                    "description": "Interaction action to perform (default: click). \"drag\" requires `end` and moves from the indexed element to that target."
-                },
-                "path": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "x": {
-                                "type": "number",
-                                "description": "X coordinate in viewport/CSS pixels"
-                            },
-                            "y": {
-                                "type": "number",
-                                "description": "Y coordinate in viewport/CSS pixels"
-                            }
-                        },
-                        "required": [
-                            "x",
-                            "y"
-                        ]
-                    },
-                    "description": "Continuous drag path: an ordered array of { x, y } coordinates to smoothly drag the mouse through while pressed. Ideal for circular gestures, sliders, and drawing on canvas."
-                },
-                "end": {
-                    "type": "object",
-                    "properties": {
-                        "index": {
-                            "type": "number",
-                            "description": "1-based index (from browserpaw_read_dom) of the drag destination element"
-                        },
-                        "coordinate": {
-                            "type": "object",
-                            "properties": {
-                                "x": {
-                                    "type": "number",
-                                    "description": "X coordinate in viewport/CSS pixels"
-                                },
-                                "y": {
-                                    "type": "number",
-                                    "description": "Y coordinate in viewport/CSS pixels"
-                                }
-                            },
-                            "required": [
-                                "x",
-                                "y"
-                            ],
-                            "description": "Drag destination as viewport coordinates when no index is available"
-                        }
-                    },
-                    "description": "Drag destination: { index } for an indexed element, or { coordinate: { x, y } } for a raw point. Required when action is \"drag\"."
-                },
-                "steps": {
-                    "type": "number",
-                    "description": "Number of intermediate mouse-move steps for drag (default 48; lower is faster, higher is smoother)"
-                },
-                "holdMs": {
-                    "type": "number",
-                    "description": "How long to hold the mouse button before dragging, in ms (default 80, range 0-3000)"
-                },
-                "dnd": {
-                    "type": "boolean",
-                    "description": "Use HTML5 drag-and-drop events (dragstart/dragover/drop) instead of raw mouse moves. Needed for React/HTML5 DnD lists."
-                },
-                "modifiers": {
-                    "type": "array",
-                    "items": {
-                        "type": "string",
-                        "enum": [
-                            "Alt",
-                            "Control",
-                            "Meta",
-                            "Shift"
-                        ]
-                    },
-                    "description": "Keyboard modifiers to hold during interaction"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional)"
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target window ID (optional)"
-                },
-                "waitForSettle": {
-                    "type": "boolean",
-                    "description": "Wait for DOM mutations to settle (quiet for 150ms or timeout) after interaction before returning (default: false)"
-                },
-                "settleTimeoutMs": {
-                    "type": "number",
-                    "description": "Maximum settle timeout in milliseconds (default: 1500, range: 200-10000)"
-                },
-                "humanize": {
-                    "type": "boolean",
-                    "description": "Simulate realistic human-like cursor trajectory with micro-jitter before clicking (default: false)"
-                },
-                "includeDelta": {
-                    "type": "boolean",
-                    "description": "Automatically capture and return DOM changes caused by this interaction in the delta field (default: false)"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Optional session identifier to bind affinity to a specific tab context"
-                },
-                "pierceOverlay": {
-                    "type": "boolean",
-                    "description": "Automatically pierce non-opaque or transient backdrop masks/loading stubs when intercepted (default: true)"
-                },
-                "waitForNetworkQuiescence": {
-                    "type": "boolean",
-                    "description": "Wait for in-flight network requests to settle after this interaction before returning (default: false)"
-                },
-                "quiescenceTimeoutMs": {
-                    "type": "number",
-                    "description": "Network quiescence timeout in ms (default: 2000)"
-                },
-                "captureNetwork": {
-                    "type": "object",
-                    "properties": {
-                        "urlPattern": {
-                            "type": "string",
-                            "description": "URL pattern or substring to match (e.g. \"*/api/order*\", \"/checkout\")"
-                        },
-                        "method": {
-                            "type": "string",
-                            "description": "Optional HTTP method to filter by (GET, POST, PUT, DELETE, etc.)"
-                        },
-                        "timeoutMs": {
-                            "type": "number",
-                            "description": "Maximum time in milliseconds to wait for the matching network response (default: 5000ms)"
-                        },
-                        "statusCodes": {
-                            "type": "array",
-                            "items": {
-                                "type": "number"
-                            },
-                            "description": "Optional HTTP status codes to accept (e.g. [200, 201])"
-                        }
-                    },
-                    "required": [
-                        "urlPattern"
-                    ],
-                    "description": "Inline capture of network response triggered by this interaction in a single round-trip"
-                }
-            },
-            "required": []
-        }
-    },
-    "browserpaw_fill_index": _CORE_SCHEMAS["chrome_fill_index"],
-    "browserpaw_batch_actions": _CORE_SCHEMAS["chrome_batch_actions"],
-    "browserpaw_get_markdown": {
-        "description": "Extract clean, structured hierarchical markdown from the active tab DOM stripped of SPA state blobs, hidden text, and scripts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "includeLinks": {
-                    "type": "boolean",
-                    "description": "Whether to preserve hyperlinks in markdown (default: true)"
-                },
-                "fit": {
-                    "type": "boolean",
-                    "description": "Content-only extraction: restrict to the main content region and strip nav/header/footer/aside/form noise before conversion (default: false)"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional)"
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target window ID (optional)"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Optional session identifier to bind affinity to a specific tab context"
-                }
-            },
-            "required": []
-        }
-    },
-    "browserpaw_smart_scroll": {
-        "description": "Intelligently detects and scrolls the most prominent scrollable container on the page, or targets a specific container by selector, ref, or coordinate with automatic progress calculation.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional)"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Session ID for tab affinity (optional)"
-                },
-                "direction": {
-                    "type": "string",
-                    "enum": [
-                        "down",
-                        "up",
-                        "left",
-                        "right"
-                    ],
-                    "description": "Scroll direction (default: \"down\")"
-                },
-                "amount": {
-                    "type": "string",
-                    "description": "Scroll amount: number in pixels, \"page\" (viewport height), or \"half_page\" (default: \"page\")"
-                },
-                "selector": {
-                    "type": "string",
-                    "description": "Optional CSS selector of the scroll container to target"
-                },
-                "ref": {
-                    "type": "number",
-                    "description": "Optional 1-based numeric index of the scroll container to target"
-                },
-                "index": {
-                    "type": "number",
-                    "description": "Alias for ref: 1-based numeric index of the scroll container to target"
-                },
-                "coordinate": {
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "properties": {
-                                "x": {
-                                    "type": "number",
-                                    "description": "X coordinate"
-                                },
-                                "y": {
-                                    "type": "number",
-                                    "description": "Y coordinate"
-                                }
-                            },
-                            "required": [
-                                "x",
-                                "y"
-                            ],
-                            "description": "{ x, y } coordinate object"
-                        },
-                        {
-                            "type": "array",
-                            "items": {
-                                "type": "number"
-                            },
-                            "description": "Point [x, y] or bounding box [ymin, xmin, ymax, xmax]"
-                        }
-                    ],
-                    "description": "Optional coordinate to locate the scrollable container under pointer: { x, y } object, [x, y] point, or [ymin, xmin, ymax, xmax] bounding box"
-                },
-                "smooth": {
-                    "type": "boolean",
-                    "description": "Whether to use smooth scrolling behavior (default: true)"
-                },
-                "waitForSettle": {
-                    "type": "boolean",
-                    "description": "Wait for DOM and network activity to settle after scroll completes (default: true)"
-                },
-                "settleTimeoutMs": {
-                    "type": "number",
-                    "description": "Maximum settle wait timeout in ms (default: 1500)"
-                },
-                "note": {
-                    "type": "string",
-                    "description": "Optional intent note displayed on virtual agent cursor during scrolling (e.g. \"Scrolling down timeline\")"
-                }
-            },
-            "required": []
-        }
-    },
-    "browserpaw_tool_docs": {
-        "description": "Return compact parameter documentation for a category of BrowserPaw tools (navigate | perceive | act | observe | manage | crawl | diagnose | network). Use when a workflow needs a tool that is not in the current profile view.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "category": {
-                    "type": "string",
-                    "enum": [
-                        "navigate",
-                        "perceive",
-                        "act",
-                        "observe",
-                        "manage",
-                        "crawl",
-                        "diagnose",
-                        "network"
-                    ],
-                    "description": "Tool category to document"
-                },
-                "activateForSession": {
-                    "type": "boolean",
-                    "description": "When true, dynamically exposes all tools in this category for the current MCP session without server restart. Default: false"
-                }
-            },
-            "required": [
-                "category"
-            ]
-        }
-    },
-    "browserpaw_inspect_media": {
-        "description": "Inspect and extract high-fidelity media assets (images, canvas, captchas, icons) directly by element index or selector. Uses in-memory lossless extraction for <img>/<canvas>, with super-sampled 200%+ crop fallback for complex DOM containers.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "index": {
-                    "type": "number",
-                    "description": "1-based element index from browserpaw_read_dom"
-                },
-                "selector": {
-                    "type": "string",
-                    "description": "CSS selector fallback"
-                },
-                "zoom": {
-                    "type": "number",
-                    "description": "Super-sampling zoom factor (default: 2.0)"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID"
-                }
-            }
-        }
-    },
-    "browserpaw_grep": {
-        "description": "Search the page without dumping full DOM tree. Supports searching interactive elements (returning indices for browserpaw_interact_index), all DOM nodes, or raw visible text lines.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search term or regex pattern"
-                },
-                "isRegex": {
-                    "type": "boolean",
-                    "description": "Whether to evaluate query as a regular expression (default: false)"
-                },
-                "searchType": {
-                    "type": "string",
-                    "enum": [
-                        "interactive_only",
-                        "all_dom",
-                        "page_text"
-                    ],
-                    "description": "Search target: \"interactive_only\" (default, matches clickable/fillable elements and returns indices), \"all_dom\" (matches all elements), \"page_text\" (scans visible text lines)."
-                },
-                "limit": {
-                    "type": "number",
-                    "description": "Maximum matching results to return (default: 20, max: 50)"
-                },
-                "autoScroll": {
-                    "type": "boolean",
-                    "description": "When true, automatically executes client-side RAF auto-scrolling to probe and detect off-screen virtualized elements (virtual list / infinite scroll streams like X/Twitter). Default: false"
-                },
-                "maxSteps": {
-                    "type": "number",
-                    "description": "Maximum scroll iterations to attempt when autoScroll is enabled (default: 10)"
-                },
-                "stepPx": {
-                    "type": "number",
-                    "description": "Pixel distance to scroll on each probing step (default: 800)"
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional)"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Session identifier for tab affinity (optional)"
-                }
-            },
-            "required": [
-                "query"
-            ]
-        }
-    },
-    "browserpaw_act_toward_goal": _CORE_SCHEMAS["chrome_act_toward_goal"],
-    "browserpaw_scroll_until_found": {
-        "description": "Performs client-side step-by-step scrolling until an element matching a text query, regex, or selector is found. Waits for virtual lists (DOM recycling) to settle at each step, searches light and shadow DOM, centers the target in the viewport, and returns its 1-based index and safe coordinates.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Text query or keyword to search for during scrolling"
-                },
-                "selector": {
-                    "type": "string",
-                    "description": "CSS selector to search for during scrolling (supports >>> and /deep/ shadow piercing)"
-                },
-                "role": {
-                    "type": "string",
-                    "description": "ARIA role to filter matching elements (e.g. \"button\", \"article\", \"link\")."
-                },
-                "isRegex": {
-                    "type": "boolean",
-                    "description": "Treat query as a regular expression pattern (default: false)"
-                },
-                "maxSteps": {
-                    "type": "number",
-                    "description": "Maximum number of scroll steps before giving up (default: 10, max: 50)"
-                },
-                "stepPx": {
-                    "type": "number",
-                    "description": "Scroll distance in pixels per step (default: 800)"
-                },
-                "direction": {
-                    "type": "string",
-                    "enum": ["down", "up"],
-                    "description": "Scroll direction (default: \"down\")"
-                },
-                "timeoutMs": {
-                    "type": "number",
-                    "description": "Timeout in milliseconds for the overall scrolling operation (default: 15000)"
-                },
-                "containerSelector": {
-                    "type": "string",
-                    "description": "CSS selector for a custom scrollable container (defaults to window)"
-                },
-                "actionOnFound": {
-                    "type": "string",
-                    "enum": [
-                        "none",
-                        "scroll_into_view",
-                        "click",
-                        "focus"
-                    ],
-                    "description": "Action to perform automatically when element is found (default: \"scroll_into_view\")."
-                },
-                "settleMs": {
-                    "type": "number",
-                    "description": "Delay in milliseconds to wait for virtual lists / DOM recycling after each scroll (default: 150)"
-                },
-                "scrollDelayMs": {
-                    "type": "number",
-                    "description": "Pause duration in ms after each step to allow virtual list rendering (default: 250ms). Alias for settleMs."
-                },
-                "tabId": {
-                    "type": "number",
-                    "description": "Target tab ID (optional, defaults to active tab)"
-                },
-                "windowId": {
-                    "type": "number",
-                    "description": "Target window ID (optional)"
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Session identifier for tab affinity binding"
-                },
-                "sessionContext": {
-                    "type": "string",
-                    "description": "Optional alias for sessionId"
-                }
-            },
-            "required": []
-        }
-    }
 }
 
-# Shared native-server scope field; source of truth is packages/shared/src/tools.ts.
-_TASK_SCOPE_PROPERTY = {
-    "type": "string",
-    "description": "Optional durable task identity; restricts this operation to its verified pages.",
-}
-for _tool_definition in TOOL_DEFINITIONS.values():
-    _tool_definition["inputSchema"].setdefault("properties", {}).setdefault(
-        "taskId", dict(_TASK_SCOPE_PROPERTY)
-    )
+REFUSED_INSTALLER_COMMANDS = frozenset({"setup", "uninstall"})
+FILE_LOAD_COMMANDS = frozenset({"batch", "recipe save", "recipe install", "recipe lint"})
 
-_FRAME_SCOPE_PROPERTY = {
-    "type": "integer",
-    "minimum": 0,
-    "description": "Resolve only in this frame, including explicit main frame 0; never cross-frame fallback.",
-}
-for _tool_name in ("browserpaw_interact_index", "browserpaw_fill_index"):
-    TOOL_DEFINITIONS[_tool_name]["inputSchema"]["properties"].setdefault(
-        "frameId", dict(_FRAME_SCOPE_PROPERTY)
-    )
-TOOL_DEFINITIONS["browserpaw_batch_actions"]["inputSchema"]["properties"]["actions"][
-    "items"
-]["properties"].setdefault(
-    "frameId",
-    {
-        "type": "integer",
-        "minimum": 0,
-        "description": "Resolve only in this frame; never fall back to a different frame.",
-    },
+
+def _load_policy_manifest(file: Path) -> dict[str, dict[str, bool]] | None:
+    try:
+        policy = json.loads(file.read_text(encoding="utf-8"))
+        commands = policy["COMMAND_OPTIONS"]
+        if not isinstance(commands, dict) or not commands:
+            return None
+        value_options: set[str] = set()
+        boolean_options: set[str] = set()
+        for name, options in commands.items():
+            if (
+                not re.fullmatch(r"[a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*){0,2}", name)
+                or not isinstance(options, dict)
+                or options.get("json") is not False
+                or options.get("help") is not False
+            ):
+                return None
+            for key, takes_value in options.items():
+                if not re.fullmatch(r"[a-z][a-z0-9-]*", key) or not isinstance(takes_value, bool):
+                    return None
+                (value_options if takes_value else boolean_options).add(key)
+        positional = FILE_LOAD_COMMANDS | {"upload", "recipe patch"}
+        if (
+            policy["TWO_WORD_COMMANDS"] != sorted(name for name in commands if name.count(" ") == 1)
+            or policy["THREE_WORD_COMMANDS"] != sorted(name for name in commands if name.count(" ") == 2)
+            or policy["VALUE_OPTIONS"] != sorted(value_options)
+            or policy["BOOLEAN_OPTIONS"] != sorted(boolean_options)
+            or policy["POSITIONAL_PATH_COMMAND_OPTIONS"] != {name: commands[name] for name in positional}
+        ):
+            return None
+        return commands
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+COMMAND_OPTIONS = _load_policy_manifest(PLUGIN_ROOT / "policy-manifest.json")
+
+HOME_CREDENTIAL_FILES = (
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
 )
-_LOCATOR_SCHEMA_FIELDS = {
-    "targetText": {"type": "string", "description": "Target element by visible text when text is a fill value."},
-    "role": {"type": "string", "description": "Strict target by supported implicit or explicit ARIA role."},
-    "label": {"type": "string", "description": "Strict target by associated native or ARIA label."},
-    "exact": {"type": "boolean", "description": "Require an exact text, accessible name, or label match."},
-}
-_batch_properties = TOOL_DEFINITIONS["browserpaw_batch_actions"]["inputSchema"]["properties"]["actions"]["items"]["properties"]
-for _field, _schema in _LOCATOR_SCHEMA_FIELDS.items():
-    _batch_properties.setdefault(_field, dict(_schema))
-TOOL_DEFINITIONS["browserpaw_tool_docs"]["inputSchema"]["properties"]["category"][
-    "enum"
-].insert(5, "workflow")
+HOME_CREDENTIAL_DIRS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".azure",
+    ".config/gh",
+    ".config/gcloud",
+)
+BLOCKED_PROJECT_ENV_BASENAMES = frozenset(
+    {
+        ".env",
+        ".env.local",
+        ".env.development",
+        ".env.production",
+        ".env.test",
+        ".env.staging",
+        ".envrc",
+    }
+)
+HERMES_CREDENTIAL_FILES = (
+    "auth.json",
+    "auth.json.corrupt",
+    "auth.lock",
+    ".anthropic_oauth.json",
+    ".env",
+    ".op.env",
+    "webhook_subscriptions.json",
+    "auth/google_oauth.json",
+    "google_token.json",
+    "google_client_secret.json",
+    "google_oauth_pending.json",
+    "bws_cache.json",
+    "bws_cache.enc.json",
+    "op_cache.json",
+    "photon-sidecar.json",
+    "cache/bws_cache.json",
+    "cache/bws_cache.enc.json",
+    "cache/op_cache.json",
+    "runtime/photon-sidecar.json",
+)
+HERMES_READ_DENIED_DIRS = (
+    "skills/.hub",
+    "mcp-tokens",
+    "browser-profile",
+    "vault",
+    "webapp",
+    "pairing",
+    "platforms/pairing",
+    "whatsapp/session",
+    "platforms/whatsapp/session",
+    "matrix/store",
+    "platforms/matrix/store",
+)
+HERMES_WRITE_PROTECTED_SUBPATHS = (
+    "state.db",
+    "sessions",
+    "plugins",
+    "skills",
+    *HERMES_READ_DENIED_DIRS,
+)
+BLOCKED_DEVICE_PATHS = frozenset(
+    {
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/full",
+        "/dev/stdin",
+        "/dev/tty",
+        "/dev/console",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/fd/0",
+        "/dev/fd/1",
+        "/dev/fd/2",
+    }
+)
+BLOCKED_PROC_SUFFIXES = (
+    "/fd/0",
+    "/fd/1",
+    "/fd/2",
+    "/environ",
+    "/cmdline",
+    "/maps",
+    "/smaps",
+    "/smaps_rollup",
+    "/numa_maps",
+    "/mem",
+    "/auxv",
+    "/pagemap",
+)
 
-def _make_handler(ctx: Any, tool_name: str) -> Callable:
-    def handler(args: dict, **kwargs: Any) -> str:
+
+def _clamp_timeout(value: Any, fallback: float = DEFAULT_TIMEOUT_SECONDS) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if parsed != parsed:  # NaN
+        return fallback
+    return max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, parsed))
+
+
+def _cli_requested_timeout_seconds(argv: list[str]) -> float | None:
+    """Return the largest explicit CLI --timeout value in seconds.
+
+    BrowserPaw wait/download/eval/ask-human/scroll accept millisecond budgets. The
+    plugin must not kill the child process before the CLI's own operation budget
+    can expire, otherwise a dispatched write loses its execution status.
+    """
+    end = argv.index("--") if "--" in argv else len(argv)
+    requested: list[float] = []
+    index = 0
+    while index < end:
+        token = argv[index]
+        raw_value: str | None = None
+        if token == "--timeout":
+            if index + 1 < end:
+                raw_value = argv[index + 1]
+                index += 1
+        elif token.startswith("--timeout="):
+            _, _, raw_value = token.partition("=")
+        if raw_value is not None:
+            try:
+                milliseconds = float(raw_value)
+            except (TypeError, ValueError):
+                milliseconds = float("nan")
+            if math.isfinite(milliseconds) and milliseconds > 0:
+                requested.append(milliseconds / 1000.0)
+        index += 1
+    return max(requested) if requested else None
+
+
+def _effective_subprocess_timeout(base_timeout: float, argv: list[str]) -> float:
+    requested = _cli_requested_timeout_seconds(argv)
+    if requested is None:
+        return base_timeout
+    return min(
+        MAX_DERIVED_TIMEOUT_SECONDS,
+        max(base_timeout, requested + TIMEOUT_GRACE_SECONDS),
+    )
+
+
+def _read_config(ctx: Any) -> tuple[str, float]:
+    cli_path = ""
+    timeout = DEFAULT_TIMEOUT_SECONDS
+    get_config = getattr(ctx, "get_config", None)
+    if callable(get_config):
         try:
-            arguments = dict(args)
-            if tool_name == 'browserpaw_read_dom' and 'isolateModal' not in arguments:
-                if ctx.get_config('isolate_modal', False):
-                    arguments['isolateModal'] = True
-            remote_name = (
-                'get_windows_and_tabs' if tool_name == 'browserpaw_get_windows_and_tabs'
-                else 'chrome_' + tool_name.removeprefix('browserpaw_')
+            raw_cli = get_config("cli_path", "")
+            if isinstance(raw_cli, str):
+                cli_path = raw_cli.strip()
+            raw_timeout = get_config("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+            timeout = _clamp_timeout(raw_timeout, DEFAULT_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+    return cli_path, timeout
+
+
+def _resolve_cli(configured_path: str = "") -> str | None:
+    if configured_path:
+        candidate = Path(configured_path).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        return None
+    return shutil.which("browserpaw")
+
+
+def _npm_cli(package_dir: Path) -> tuple[Path, str | None] | None:
+    try:
+        with (package_dir / "package.json").open(encoding="utf-8") as manifest:
+            data = json.loads(manifest.read(131073))
+        if not isinstance(data, dict) or data.get("name") != "browserpaw":
+            return None
+        bin_map = data.get("bin")
+        entry = bin_map.get("browserpaw") if isinstance(bin_map, dict) else bin_map
+        if not isinstance(entry, str) or Path(entry).is_absolute() or ".." in Path(entry).parts:
+            return None
+        target = (package_dir / entry).resolve()
+        target.relative_to(package_dir.resolve())
+        if target.suffix.lower() not in {".cjs", ".mjs", ".js"} or not target.is_file():
+            return None
+        version = data.get("version")
+        return target, version if isinstance(version, str) and CLI_VERSION_PATTERN.fullmatch(version) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _cli_command(exe: str) -> tuple[tuple[str, ...], str | None] | None:
+    selected = Path(exe)
+    suffix = selected.suffix.lower()
+    if suffix in {".cmd", ".bat", ".ps1"}:
+        if selected.stem.lower() != "browserpaw":
+            return None
+        # Windows may route batch shims through a shell even with shell=False.
+        for directory in (
+            selected.parent / "node_modules" / "browserpaw",
+            selected.parent.parent / "browserpaw",
+        ):
+            package = _npm_cli(directory)
+            if package is not None:
+                script, version = package
+                break
+        else:
+            return None
+    else:
+        try:
+            script = selected.resolve()
+        except (OSError, RuntimeError):
+            return None
+        version = None
+        for directory in script.parents[:3]:
+            package = _npm_cli(directory)
+            if package is not None and package[0] == script:
+                version = package[1]
+                break
+        if suffix not in {".cjs", ".mjs", ".js"}:
+            return (exe,), version
+
+    node_name = "node.exe" if sys.platform == "win32" else "node"
+    local_node = selected.parent / node_name
+    node = str(local_node) if local_node.is_file() else shutil.which(node_name)
+    if not node or (sys.platform == "win32" and Path(node).suffix.lower() != ".exe"):
+        return None
+    return (node, str(script)), version
+
+
+def _cli_version_warning(installed: str | None) -> str | None:
+    expected = _plugin_cli_version()
+    if installed and expected and installed != expected and CLI_VERSION_PATTERN.fullmatch(installed):
+        return (
+            f"Installed BrowserPaw CLI {installed} differs from plugin version {expected}. "
+            f"Use your usual install method to align the CLI with browserpaw@{expected}."
+        )
+    return None
+
+
+def _probe_cli_version(command: tuple[str, ...], env: dict[str, str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            [*command, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=0.75,
+            shell=False,
+            check=False,
+            env=env,
+        )
+        return completed.stdout.strip() if completed.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def _browserpaw_home() -> Path:
+    return Path(os.environ.get("BROWSERPAW_HOME") or Path.home() / ".browserpaw")
+
+
+def _managed_out_root() -> Path:
+    return (_browserpaw_home() / "out").resolve()
+
+
+def _deny_key(path: str | Path) -> str:
+    text = os.fspath(path)
+    return text.casefold() if sys.platform in ("darwin", "win32") else text
+
+
+def _deny_path_under(resolved: str | Path, base: str | Path) -> bool:
+    target, root = _deny_key(resolved), _deny_key(base)
+    return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _is_nt_or_unc_path(raw: str) -> bool:
+    if any(char in raw for char in "\r\n\x00"):
+        return True
+    return raw.startswith(("\\\\?\\", "\\\\.\\", "\\??\\", "//?/", "//./", "\\\\", "//"))
+
+
+def _expand_and_resolve(raw: str, label: str) -> tuple[Path | None, Path | None, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None, f"Path for {label} must be a non-empty string."
+    if _is_nt_or_unc_path(raw):
+        return None, None, f"Access denied for {label}: NT/device-namespace and UNC paths are not allowed."
+    if raw.startswith("~"):
+        if raw != "~" and not raw.startswith(("~/", "~\\")):
+            return None, None, f"Access denied for {label}: user-specific tilde paths are not allowed."
+        expanded = os.path.expanduser(raw)
+    else:
+        expanded = raw
+    try:
+        candidate = Path(os.path.abspath(expanded))
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, None, f"Invalid path for {label}: {exc}"
+    return candidate, resolved, None
+
+
+def _hermes_home_dirs() -> list[Path]:
+    candidates: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home).expanduser())
+    default_root = Path.home() / ".hermes"
+    candidates.append(default_root)
+    profiles_dir = default_root / "profiles"
+    try:
+        if profiles_dir.is_dir():
+            for child in profiles_dir.iterdir():
+                if child.is_dir():
+                    candidates.append(child)
+    except OSError:
+        pass
+    resolved: list[Path] = []
+    for item in candidates:
+        try:
+            resolved.append(item.resolve())
+        except OSError:
+            pass
+    return list(dict.fromkeys(resolved))
+
+
+def _hermes_write_denied_error(paths: tuple[str, ...]) -> str | None:
+    try:
+        from agent.file_safety import is_write_denied
+    except ImportError:
+        return None
+    try:
+        from agent.file_safety import get_write_denied_error
+    except ImportError:
+        get_write_denied_error = None
+    for candidate in dict.fromkeys(paths):
+        if is_write_denied(candidate):
+            if callable(get_write_denied_error):
+                detail = get_write_denied_error(candidate)
+                if detail:
+                    return detail
+            return f"Write denied by Hermes file safety: '{candidate}'."
+    return None
+
+
+def _hermes_read_blocked_error(paths: tuple[str, ...]) -> str | None:
+    try:
+        from agent.file_safety import raise_if_read_blocked
+    except ImportError:
+        return None
+    for candidate in dict.fromkeys(paths):
+        try:
+            raise_if_read_blocked(candidate)
+        except ValueError as exc:
+            return str(exc) or f"Read denied by Hermes file safety: '{candidate}'."
+    return None
+
+
+def _is_blocked_device_or_proc(path_text: str) -> bool:
+    normalized = os.path.normpath(path_text)
+    if normalized in BLOCKED_DEVICE_PATHS:
+        return True
+    return normalized.startswith("/proc/") and normalized.endswith(BLOCKED_PROC_SUFFIXES)
+
+
+def _fallback_read_blocked_error(raw: str, candidate: Path, resolved: Path) -> str | None:
+    if _is_blocked_device_or_proc(os.path.expanduser(raw)) or _is_blocked_device_or_proc(str(resolved)):
+        return f"Access denied: '{raw}' is a blocked device or process file."
+    if (
+        candidate.name.casefold() in BLOCKED_PROJECT_ENV_BASENAMES
+        or resolved.name.casefold() in BLOCKED_PROJECT_ENV_BASENAMES
+    ):
+        return f"Access denied: '{raw}' is a secret-bearing environment file."
+    for hermes_dir in _hermes_home_dirs():
+        for rel_file in HERMES_CREDENTIAL_FILES:
+            if _deny_key(resolved) == _deny_key((hermes_dir / rel_file).resolve(strict=False)):
+                return f"Access denied: '{raw}' is a protected Hermes credential file."
+        for rel_dir in HERMES_READ_DENIED_DIRS:
+            if _deny_path_under(resolved, (hermes_dir / rel_dir).resolve(strict=False)):
+                return f"Access denied: '{raw}' is inside a protected Hermes directory."
+    home = Path.home().resolve()
+    for rel_file in HOME_CREDENTIAL_FILES:
+        if _deny_key(resolved) == _deny_key((home / rel_file).resolve(strict=False)):
+            return f"Access denied: '{raw}' is a protected credential file."
+    for rel_dir in HOME_CREDENTIAL_DIRS:
+        if _deny_path_under(resolved, (home / rel_dir).resolve(strict=False)):
+            return f"Access denied: '{raw}' is inside a protected credential directory."
+    bp_home = _browserpaw_home().resolve()
+    for secret_name in ("token", "host.json"):
+        if _deny_key(resolved) == _deny_key((bp_home / secret_name).resolve(strict=False)):
+            return f"Access denied: '{raw}' is a BrowserPaw internal bridge file."
+    return None
+
+
+def _fallback_write_denied_error(resolved: Path) -> str | None:
+    safe_roots_env = os.environ.get("HERMES_WRITE_SAFE_ROOT", "")
+    if safe_roots_env:
+        safe_roots: list[Path] = []
+        for item in filter(None, safe_roots_env.split(os.pathsep)):
+            try:
+                safe_roots.append(Path(item).expanduser().resolve())
+            except OSError:
+                pass
+        if safe_roots and not any(resolved.is_relative_to(root) for root in safe_roots):
+            return f"Write denied: '{resolved}' is outside HERMES_WRITE_SAFE_ROOT."
+    for hermes_dir in _hermes_home_dirs():
+        for rel_file in HERMES_CREDENTIAL_FILES:
+            if _deny_key(resolved) == _deny_key((hermes_dir / rel_file).resolve(strict=False)):
+                return f"Write denied: '{resolved}' is a protected Hermes file."
+        for rel_sub in HERMES_WRITE_PROTECTED_SUBPATHS:
+            if _deny_path_under(resolved, (hermes_dir / rel_sub).resolve(strict=False)):
+                return f"Write denied: '{resolved}' is inside a protected Hermes directory."
+    home = Path.home().resolve()
+    for rel_file in HOME_CREDENTIAL_FILES:
+        if _deny_key(resolved) == _deny_key((home / rel_file).resolve(strict=False)):
+            return f"Write denied: '{resolved}' is a protected credential file."
+    for rel_dir in HOME_CREDENTIAL_DIRS:
+        if _deny_path_under(resolved, (home / rel_dir).resolve(strict=False)):
+            return f"Write denied: '{resolved}' is inside a protected credential directory."
+    return None
+
+
+def _validate_write_path(
+    raw: str, *, option_name: str, allow_out_root_dir: bool = False
+) -> tuple[str | None, str | None]:
+    if "{{" in raw or "}}" in raw:
+        return None, f"Write path for '{option_name}' cannot contain unresolved template placeholders."
+    candidate, resolved, err = _expand_and_resolve(raw, option_name)
+    if err or candidate is None or resolved is None:
+        return None, err
+    try:
+        if candidate.is_symlink():
+            return None, f"Write denied for '{option_name}': symbolic links are not allowed."
+    except OSError as exc:
+        return None, f"Invalid path for '{option_name}': {exc}"
+
+    hermes_err = _hermes_write_denied_error((raw, str(candidate), str(resolved)))
+    if hermes_err:
+        return None, hermes_err
+    fallback_err = _fallback_write_denied_error(resolved)
+    if fallback_err:
+        return None, fallback_err
+
+    out_root = _managed_out_root()
+    out_root_err = _hermes_write_denied_error((str(out_root),))
+    if out_root_err:
+        return None, out_root_err
+
+    inside_out = resolved.is_relative_to(out_root) and (allow_out_root_dir or resolved != out_root)
+    if not inside_out:
+        return (
+            None,
+            f"Write path for '{option_name}' must stay within '{out_root}' "
+            "(omit '--out' to use BrowserPaw's managed output directory).",
+        )
+    return str(resolved), None
+
+
+def _validate_read_path(
+    raw: str, *, label: str
+) -> tuple[str | None, str | None]:
+    # Hermes always spawns BrowserPaw with stdin=DEVNULL. A literal "-" would
+    # therefore resolve to an empty stream and could clear a fill target or break
+    # batch JSON parsing, so stdin placeholders are rejected for every command.
+    if raw.strip() == "-":
+        return (
+            None,
+            f"Read path for {label} cannot be '-' (stdin): Hermes runs BrowserPaw "
+            "with stdin closed (DEVNULL), so piped input would be empty. "
+            "Pass a regular file path instead.",
+        )
+    if "{{" in raw or "}}" in raw:
+        return None, f"Read path for {label} cannot contain unresolved template placeholders."
+    candidate, resolved, err = _expand_and_resolve(raw, label)
+    if err or candidate is None or resolved is None:
+        return None, err
+
+    hermes_err = _hermes_read_blocked_error((raw, str(candidate), str(resolved)))
+    if hermes_err:
+        return None, hermes_err
+    fallback_err = _fallback_read_blocked_error(raw, candidate, resolved)
+    if fallback_err:
+        return None, fallback_err
+    return str(resolved), None
+
+
+def _load_json_input_file(file_path: str, label: str) -> tuple[Any, str | None]:
+    target = Path(file_path)
+    try:
+        if not target.is_file():
+            return None, f"{label} not found or is not a regular file: {file_path}"
+        size = target.stat().st_size
+        if size > MAX_JSON_INPUT_BYTES:
+            return None, f"{label} exceeds maximum allowed size (8 MiB): {file_path}"
+        raw_text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"Failed to read {label}: {exc}"
+    try:
+        return json.loads(raw_text), None
+    except json.JSONDecodeError:
+        return None, f"{label} is not valid JSON: {file_path}"
+
+
+def _validate_saved_recipe_steps(
+    recipe_id: str, raw_kv_operands: list[str], *, candidate_only: bool
+) -> str | None:
+    if not RECIPE_ID_PATTERN.fullmatch(recipe_id):
+        return None
+    recipes_dir = _browserpaw_home() / "recipes"
+    candidates = (
+        (recipes_dir / f"{recipe_id}.candidate.json",)
+        if candidate_only
+        else (recipes_dir / f"{recipe_id}.json", recipes_dir / f"{recipe_id}.candidate.json")
+    )
+    recipe_file = next((path for path in candidates if path.exists() or path.is_symlink()), None)
+    if recipe_file is None:
+        return None
+    try:
+        if recipe_file.is_symlink() or not recipe_file.is_file():
+            return f"Saved recipe '{recipe_id}' must be a regular non-symlink file."
+        if recipe_file.stat().st_size > MAX_JSON_INPUT_BYTES:
+            return f"Saved recipe '{recipe_id}' exceeds maximum allowed size."
+        data = json.loads(recipe_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"Failed to validate saved recipe '{recipe_id}': {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("steps"), list):
+        return None
+
+    values: dict[str, str] = {}
+    raw_inputs = data.get("inputs")
+    if isinstance(raw_inputs, dict):
+        for key, spec in raw_inputs.items():
+            if isinstance(key, str) and isinstance(spec, dict) and spec.get("default") is not None:
+                values[key] = str(spec["default"])
+    for token in raw_kv_operands:
+        if "=" in token:
+            key, _, val = token.partition("=")
+            if key:
+                values[key] = val
+
+    for step in data["steps"]:
+        if not isinstance(step, list) or not step or not all(isinstance(part, str) for part in step):
+            return f"Saved recipe '{recipe_id}' contains an invalid step."
+        expanded_step = [
+            TEMPLATE_PLACEHOLDER_PATTERN.sub(
+                lambda match: values.get(match.group(1), match.group(0)), part
             )
-            timeout = 120
-            if tool_name == 'browserpaw_act_toward_goal' and isinstance(arguments, dict):
-                raw_timeout = arguments.get('timeoutMs')
-                if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
-                    timeout = min(max(120, int(raw_timeout / 1000) + 15), 315)
-            envelope = ctx.call_mcp('browserpaw', remote_name, arguments, timeout=timeout)
-            output = json.dumps(envelope, ensure_ascii=False)
-            result = envelope.get('result')
-            error = envelope.get('error')
-            media_targets = [m for m in (result, error) if isinstance(m, str)]
-            media = []
-            for target in media_targets:
-                # Hermes masks MEDIA inside JSON strings; expose its cache paths as raw lines.
-                media.extend(re.findall(r'(?m)^[ \t]*(MEDIA:[^\r\n]+)', target))
-            if media:
-                output += '\n' + '\n'.join(media)
-            return output
-        except Exception as e:
-            return json.dumps({'ok': False, 'error': str(e)}, ensure_ascii=False)
-    return handler
+            for part in step
+        ]
+        _, _, err = _validate_and_sanitize_argv(expanded_step, allow_nested=False)
+        if err:
+            return f"Blocked step in recipe '{recipe_id}': {err}"
+    return None
 
-# ── BROWSERPAW CANONICAL SPECS ───────────────────────────────────────
 
-BROWSERPAW_SPECS: Dict[str, Dict[str, Any]] = {
-    "browserpaw_task": {"emoji": "🗂️"},
-    "browserpaw_skill": {"emoji": "🧩"},
-    "browserpaw_act_toward_goal": {"emoji": "💫"},
-    "browserpaw_navigate": {"emoji": "🌐"},
-    "browserpaw_read_dom": {"emoji": "🔍"},
-    "browserpaw_interact_index": {"emoji": "🎯"},
-    "browserpaw_fill_index": {"emoji": "✍️"},
-    "browserpaw_batch_actions": {"emoji": "⚡"},
-    "browserpaw_screenshot": {"emoji": "📸"},
-    "browserpaw_smart_scroll": {"emoji": "📜"},
-    "browserpaw_inspect_media": {"emoji": "🖼️"},
-    "browserpaw_grep": {"emoji": "🔎"},
-    "browserpaw_scroll_until_found": {"emoji": "📜"},
-    "browserpaw_get_markdown": {"emoji": "📄"},
-    "browserpaw_switch_tab": {"emoji": "🔀"},
-    "browserpaw_close_tabs": {"emoji": "❌"},
-    "browserpaw_get_windows_and_tabs": {"emoji": "🪟"},
-    "browserpaw_tool_docs": {"emoji": "📚"},
-}
+def _validate_and_sanitize_argv(
+    argv: list[str], *, allow_nested: bool = True
+) -> tuple[list[str] | None, str | None, str | None]:
+    if COMMAND_OPTIONS is None:
+        return None, None, "BrowserPaw Hermes policy is unavailable or invalid. Reinstall the plugin."
+    sanitized = list(argv)
+    cmd_start = 1 if sanitized and sanitized[0] == "--json" else 0
+    if cmd_start >= len(sanitized):
+        return None, None, "Missing BrowserPaw subcommand."
+
+    first = sanitized[cmd_start]
+    if first in ("--help", "-h", "--version", "-V"):
+        return sanitized, first, None
+    if first == "help":
+        return sanitized, "help", None
+    if first.startswith("-"):
+        return None, None, f"Unknown command or misplaced flag '{first}'. Run browserpaw help."
+    if not allow_nested and ("{{" in first or "}}" in first):
+        return None, None, "Template placeholders are not allowed in subcommand names."
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", first):
+        return None, None, "Pass each subcommand word as a separate argument."
+
+    cmd = first
+    rest_start = cmd_start + 1
+    for width in (3, 2):
+        end = cmd_start + width
+        words = sanitized[cmd_start:end]
+        qualified = " ".join(words)
+        if len(words) == width and all(" " not in word for word in words) and qualified in COMMAND_OPTIONS:
+            cmd, rest_start = qualified, end
+            break
+    command_options = COMMAND_OPTIONS.get(cmd)
+    if command_options is None:
+        return None, None, f"Unknown subcommand '{cmd}'. Run browserpaw help."
+
+    if cmd in REFUSED_INSTALLER_COMMANDS:
+        return (
+            None,
+            None,
+            f"Subcommand '{cmd}' is an installation command reserved for the user and cannot be called by the agent.",
+        )
+    if not allow_nested and (
+        cmd in (
+            "batch", "route", "recipe save", "recipe patch", "recipe run", "recipe validate",
+            "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
+        ) or cmd.startswith(("recipe record ", "context learn "))
+    ):
+        return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
+
+    operands: list[tuple[int, str]] = []
+    batch_steps_option: tuple[int, bool, str] | None = None
+    index = rest_start
+    while index < len(sanitized):
+        token = sanitized[index]
+        if token == "--":
+            for operand_idx in range(index + 1, len(sanitized)):
+                operands.append((operand_idx, sanitized[operand_idx]))
+            break
+        if not token.startswith("--"):
+            operands.append((index, token))
+            index += 1
+            continue
+
+        key, sep, inline_val = token[2:].partition("=")
+        has_inline = bool(sep)
+
+        if cmd == "doctor" and key == "fix":
+            return (
+                None,
+                None,
+                "Subcommand 'doctor --fix' modifies host registration and cannot be called by the agent. "
+                "Run read-only 'doctor' instead.",
+            )
+        if key == "skill-dir":
+            return (
+                None,
+                None,
+                "Option '--skill-dir' is restricted to user-run installation commands and cannot be called by the agent.",
+            )
+        if key == "reveal":
+            return None, None, "Option '--reveal' is reserved for the user and cannot be called by the agent."
+
+        if key not in command_options:
+            return None, None, f"Unknown option '--{key}' for '{cmd}'."
+        takes_value = command_options[key]
+        if not takes_value and has_inline:
+            return None, None, f"Option '--{key}' does not take a value."
+
+        if key in ("out", "input") or (key == "file" and cmd != "downloads rm"):
+            if has_inline:
+                raw_val = inline_val
+                val_index = index
+            else:
+                if index + 1 >= len(sanitized) or sanitized[index + 1].startswith("--"):
+                    return None, None, f"Missing value for option '--{key}'."
+                val_index = index + 1
+                raw_val = sanitized[val_index]
+                index += 1
+
+            if key == "out":
+                checked, err = _validate_write_path(
+                    raw_val, option_name="--out", allow_out_root_dir=(cmd == "download")
+                )
+            elif key == "input":
+                checked, err = _validate_read_path(raw_val, label="--input")
+            else:
+                checked, err = _validate_read_path(raw_val, label="--file")
+            if err or checked is None:
+                return None, None, err
+            if has_inline:
+                sanitized[val_index] = f"--{key}={checked}"
+            else:
+                sanitized[val_index] = checked
+            index += 1
+            continue
+
+        if takes_value and not has_inline:
+            if index + 1 >= len(sanitized) or sanitized[index + 1].startswith("--"):
+                return None, None, f"Missing value for option '--{key}'."
+            if cmd == "batch" and key == "steps":
+                if batch_steps_option is not None:
+                    return None, None, "Option '--steps' cannot be specified more than once."
+                batch_steps_option = (index + 1, False, sanitized[index + 1])
+            index += 1
+        elif cmd == "batch" and key == "steps" and has_inline:
+            if batch_steps_option is not None:
+                return None, None, "Option '--steps' cannot be specified more than once."
+            batch_steps_option = (index, True, inline_val)
+        index += 1
+
+    if cmd == "upload":
+        for operand_idx, raw_file in operands[1:]:
+            checked, err = _validate_read_path(raw_file, label="upload file")
+            if err or checked is None:
+                return None, None, err
+            sanitized[operand_idx] = checked
+    elif cmd in FILE_LOAD_COMMANDS:
+        if cmd == "batch" and batch_steps_option is not None:
+            if operands:
+                return None, None, "Use either a batch FILE/- operand or --steps JSON, not both."
+            val_index, has_inline, raw_steps = batch_steps_option
+            if len(raw_steps.encode("utf-8")) > MAX_JSON_INPUT_BYTES:
+                return None, None, "Batch --steps exceeds maximum allowed size (8 MiB)."
+            try:
+                parsed_steps = json.loads(raw_steps)
+            except json.JSONDecodeError:
+                return None, None, "Batch --steps is not valid JSON."
+            if not isinstance(parsed_steps, list) or not parsed_steps:
+                return None, None, "Batch --steps must be a non-empty JSON array of command arrays."
+            sanitized_steps: list[list[str]] = []
+            for step in parsed_steps:
+                if not isinstance(step, list) or not step or not all(isinstance(p, str) for p in step):
+                    return None, None, "Each batch step must be a non-empty array of strings."
+                sanitized_step, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
+                if step_err or sanitized_step is None:
+                    return None, None, f"Blocked batch step: {step_err}"
+                sanitized_steps.append(sanitized_step)
+            encoded_steps = json.dumps(sanitized_steps, separators=(",", ":"))
+            sanitized[val_index] = f"--steps={encoded_steps}" if has_inline else encoded_steps
+        label = f"{cmd} file"
+        for operand_idx, raw_file in operands:
+            if cmd == "recipe lint" and RECIPE_ID_PATTERN.fullmatch(raw_file):
+                continue
+            checked, err = _validate_read_path(raw_file, label=label)
+            if err or checked is None:
+                return None, None, err
+            sanitized[operand_idx] = checked
+        if cmd != "recipe lint" and allow_nested and len(operands) == 1:
+            target_file = sanitized[operands[0][0]]
+            parsed_json, err = _load_json_input_file(target_file, label)
+            if err:
+                return None, None, err
+            steps = (
+                parsed_json
+                if cmd == "batch"
+                else parsed_json.get("steps") if isinstance(parsed_json, dict) else None
+            )
+            if cmd == "batch":
+                if not isinstance(steps, list) or not steps:
+                    return None, None, "Batch file must be a non-empty JSON array of command arrays."
+                for step in steps:
+                    if not isinstance(step, list) or not step or not all(isinstance(p, str) for p in step):
+                        return None, None, "Each batch step must be a non-empty array of strings."
+                    _, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
+                    if step_err:
+                        return None, None, f"Blocked batch step: {step_err}"
+            elif isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, list) and step and all(isinstance(p, str) for p in step):
+                        _, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
+                        if step_err:
+                            return None, None, f"Blocked recipe step: {step_err}"
+    elif cmd == "recipe patch" and allow_nested and len(operands) >= 2:
+        step_tokens = [token for _, token in operands[1:]]
+        sanitized_step, _, step_err = _validate_and_sanitize_argv(step_tokens, allow_nested=False)
+        if step_err or sanitized_step is None:
+            return None, None, f"Blocked recipe patch step: {step_err}"
+        for (operand_idx, _), updated_token in zip(operands[1:], sanitized_step):
+            sanitized[operand_idx] = updated_token
+    elif cmd in ("recipe run", "recipe validate") and allow_nested and operands:
+        recipe_id = operands[0][1]
+        kv_args = [token for _, token in operands[1:]]
+        step_err = _validate_saved_recipe_steps(
+            recipe_id, kv_args, candidate_only=(cmd == "recipe validate")
+        )
+        if step_err:
+            return None, None, step_err
+
+    return sanitized, cmd, None
+
+
+def _extract_media_paths(stdout: str) -> list[str]:
+    """Read only CLI-created image artifacts from a successful screenshot receipt."""
+    try:
+        receipt = json.loads(stdout)
+    except ValueError:
+        return []
+    if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+        return []
+    if receipt.get("command") != "screenshot" or not isinstance(receipt.get("data"), dict):
+        return []
+    request_id = receipt.get("requestId")
+    task_id = receipt.get("taskId", "misc")
+    uuid = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    if not isinstance(request_id, str) or not re.fullmatch(uuid, request_id):
+        return []
+    if not isinstance(task_id, str) or (task_id != "misc" and not re.fullmatch(uuid, task_id)):
+        return []
+    root = Path(os.environ.get("BROWSERPAW_HOME") or Path.home() / ".browserpaw")
+    directory = (root / "out" / task_id / request_id).absolute()
+    data = receipt["data"]
+    blocks = data.get("content", data.get("artifacts", []))
+    if not isinstance(blocks, list):
+        return []
+    media = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "artifact_ref":
+            continue
+        if block.get("originalType") != "image" or not isinstance(block.get("path"), str):
+            continue
+        if any(char in block["path"] for char in "\r\n\x00"):
+            continue
+        image = Path(block["path"])
+        if image.parent != directory or image.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        if not re.fullmatch(r"item-[1-9]\d*", image.stem):
+            continue
+        try:
+            if image.resolve(strict=True) == image and image.is_file():
+                media.append(str(image))
+        except OSError:
+            pass
+    return list(dict.fromkeys(media))
+
+
+def _validate_args(raw_args: Any) -> tuple[list[str] | None, str | None]:
+    if not isinstance(raw_args, list) or not raw_args:
+        return None, "Parameter 'args' must be a non-empty list of strings."
+    if len(raw_args) > MAX_ARGS:
+        return None, f"Too many CLI arguments (max {MAX_ARGS})."
+    cleaned: list[str] = []
+    for item in raw_args:
+        if not isinstance(item, str) or "\x00" in item:
+            return None, "Every CLI argument must be a string without NUL bytes."
+        cleaned.append(item)
+    return cleaned, None
+
+
+def _make_handler(ctx: Any):
+    checked: set[tuple[str, ...]] = set()
+    pending_warnings: dict[tuple[str, ...], str] = {}
+    version_lock = Lock()
+
+    def check_version(command: tuple[str, ...], installed: str | None, env: dict[str, str]) -> None:
+        warning = _cli_version_warning(installed or _probe_cli_version(command, env))
+        if warning:
+            with version_lock:
+                pending_warnings[command] = warning
+
+    def _handle(args: dict[str, Any], **kwargs: Any) -> str:
+        del kwargs
+        argv, err = _validate_args((args or {}).get("args"))
+        if err or argv is None:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        argv, cmd, policy_err = _validate_and_sanitize_argv(argv)
+        if policy_err or argv is None:
+            return json.dumps({"ok": False, "error": policy_err}, ensure_ascii=False)
+
+        screenshot = cmd == "screenshot"
+        if screenshot and argv[0] != "--json" and "--json" not in argv[:argv.index("--") if "--" in argv else len(argv)]:
+            argv.insert(0, "--json")
+
+        configured_cli, default_timeout = _read_config(ctx)
+        exe = _resolve_cli(configured_cli)
+        if not exe:
+            detail = (
+                f"Configured browserpaw cli_path not found: {configured_cli}"
+                if configured_cli
+                else (
+                    "browserpaw CLI not found on PATH. Install with "
+                    f"`npm install -g {_cli_package_spec()}`, run `browserpaw setup --no-skill`, "
+                    "and load the Chrome extension."
+                )
+            )
+            return json.dumps({"ok": False, "error": detail}, ensure_ascii=False)
+        selected_cli = _cli_command(exe)
+        if selected_cli is None:
+            return json.dumps({
+                "ok": False,
+                "error": "Cannot run this BrowserPaw launcher directly. Configure cli_path to the "
+                         "BrowserPaw executable or its installed JavaScript entry point.",
+            }, ensure_ascii=False)
+        command, installed_version = selected_cli
+
+        timeout = (
+            _clamp_timeout(args.get("timeout"), default_timeout)
+            if isinstance(args, dict) and args.get("timeout") is not None
+            else default_timeout
+        )
+        timeout = _effective_subprocess_timeout(timeout, argv)
+
+        env = dict(os.environ)
+        env["BROWSERPAW_NO_AUTO_UPDATE"] = "1"
+        env["BROWSERPAW_NO_UPDATE_CHECK"] = "1"
+        with version_lock:
+            first_use = command not in checked
+            checked.add(command)
+        if first_use and installed_version:
+            check_version(command, installed_version, env)
+        elif first_use and cmd not in ("--version", "-V") and Path(command[-1]).is_file():
+            try:
+                Thread(target=check_version, args=(command, None, env), daemon=True).start()
+            except RuntimeError:
+                pass
+        try:
+            completed = subprocess.run(
+                [*command, *argv],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                shell=False,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "outcome": "unknown",
+                    "timedOut": True,
+                    "unknownOutcome": True,
+                    "command": cmd,
+                    "timeoutSeconds": round(timeout, 3),
+                    "exitCode": None,
+                    "error": (
+                        f"browserpaw command timed out after {timeout:.0f}s. The request may "
+                        "already have been dispatched; run 'browserpaw task status' or a fresh "
+                        "observation before retrying non-idempotent work."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        except OSError as exc:
+            return json.dumps(
+                {"ok": False, "error": f"Failed to execute browserpaw CLI: {exc}"},
+                ensure_ascii=False,
+            )
+
+        payload: dict[str, Any] = {
+            "ok": completed.returncode == 0,
+            "exitCode": completed.returncode,
+            "stdout": completed.stdout.strip(),
+        }
+        if first_use and not installed_version and cmd in ("--version", "-V") and completed.returncode == 0:
+            warning = _cli_version_warning(completed.stdout.strip())
+        else:
+            with version_lock:
+                warning = pending_warnings.pop(command, None)
+        if warning:
+            payload["versionWarning"] = warning
+        if completed.stderr.strip():
+            payload["stderr"] = completed.stderr.strip()
+
+        media_paths = (
+            _extract_media_paths(completed.stdout) if screenshot and completed.returncode == 0 else []
+        )
+        if media_paths:
+            payload["media"] = media_paths
+        output = json.dumps(payload, ensure_ascii=False)
+        if media_paths:
+            output += "\n" + "\n".join(f"MEDIA:{item}" for item in media_paths)
+        return output
+
+    return _handle
 
 
 def register(ctx: Any) -> None:
-    _register_bundled_skill(ctx)
+    """Register the read-only BrowserPaw Agent Skill and unified CLI tool."""
+    register_skill = getattr(ctx, "register_skill", None)
+    if callable(register_skill) and SKILL_FILE.is_file():
+        register_skill("browserpaw", SKILL_FILE)
 
-    for tool_name, meta in TOOL_DEFINITIONS.items():
-        spec = BROWSERPAW_SPECS.get(tool_name, {})
-        emoji = spec.get("emoji", "🌐")
-        schema = {
-            'name': tool_name,
-            'description': meta['description'],
-            'parameters': meta['inputSchema'],
-        }
-        handler = _make_handler(ctx, tool_name)
-        if hasattr(ctx, 'register_tool'):
-            ctx.register_tool(
-                name=tool_name,
-                toolset='browserpaw',
-                schema=schema,
-                handler=handler,
-                description=meta['description'],
-                emoji=emoji,
-            )
+    ctx.register_tool(
+        name="browserpaw",
+        toolset="browserpaw",
+        schema=BROWSERPAW_TOOL_SCHEMA,
+        handler=_make_handler(ctx),
+        emoji="🐾",
+    )

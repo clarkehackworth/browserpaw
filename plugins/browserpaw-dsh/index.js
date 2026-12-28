@@ -1,171 +1,130 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import manifest from './package.json' with { type: 'json' };
+import {
+  buildLearnedWorkflowHints,
+  cliVersionNotice,
+  DISCOVERY,
+  findBrowserPawCli,
+  MAX_CONTEXT_BYTES,
+  readLearnedWorkflowState,
+  resolveBrowserPawHome,
+} from './learned-index.mjs';
 
-const SERVER_NAME = 'browserpaw';
+const SKILL_NAME = 'browserpaw';
+const DEFAULT_DESCRIPTION =
+  "Control the user's Chrome or Chromium through the BrowserPaw CLI and run learned site workflows stored in ~/.browserpaw.";
+const CHROME_WEB_STORE_URL =
+  'https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac';
+const EDGE_ADDONS_URL =
+  'https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo';
+const EXTENSION_INSTALL_NOTE = `Install the BrowserPaw extension from the Chrome Web Store (${CHROME_WEB_STORE_URL}) or Microsoft Edge Add-ons (${EDGE_ADDONS_URL}); for Chromium or offline setups, load the printed unpacked extension directory instead.`;
+export const name = 'browserpaw-skill';
+export const inject = ['skills'];
+export { readLearnedWorkflowState, resolveBrowserPawHome };
 
-// The MCP client ships inside the harness image, so it is never a dependency of this
-// package. `ctx.loader.import` is the resolver that mounts entry rows and reaches the
-// in-box copy from a linked plugin; resolving it at open() time rather than with a
-// top-level static import also keeps this module importable under plain Node, where the
-// repo contract test runs with no harness resolver.
-const MCP_CLIENT_SPECIFIER = '@deepseek-ai/dsh-mcp-client';
-
-// Kept in sync with packages/shared/src/constants.ts (this plugin is outside the workspace).
-const DEFAULT_SERVER_PORT = 12306;
-
-export const name = 'browserpaw-session';
-
-export const inject = ['skills', 'tools', 'loader'];
-
-// Mirrors bin/browserpaw.cjs: CHROME_MCP_PORT wins, then MCP_HTTP_PORT, else the shared default.
-function resolveServerPort() {
-  const raw = process.env.CHROME_MCP_PORT || process.env.MCP_HTTP_PORT;
-  const parsed = raw ? parseInt(raw, 10) : NaN;
-  return Number.isFinite(parsed) && parsed > 0 && parsed <= 65535 ? parsed : DEFAULT_SERVER_PORT;
-}
-
-function resolveBridgeToken() {
-  if (process.env.CHROME_MCP_TOKEN?.trim()) return process.env.CHROME_MCP_TOKEN.trim();
+export function resolveBundledCliBin(fromUrl = import.meta.url) {
   try {
-    const tokenPath = path.join(os.homedir(), '.chrome-mcp', 'bridge-token');
-    return fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf-8').trim() : undefined;
+    const req = createRequire(fromUrl);
+    const pkgPath = req.resolve('browserpaw/package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const relBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.browserpaw;
+    if (pkg.name !== 'browserpaw' || !['./dist/v5/cli.cjs', 'dist/v5/cli.cjs'].includes(relBin))
+      return null;
+    const resolved = path.resolve(path.dirname(pkgPath), relBin);
+    return fs.statSync(resolved).isFile() ? resolved : null;
   } catch {
-    return undefined;
+    return null;
   }
 }
 
-export async function apply(ctx) {
-  // Skill is always resident: tiny footprint (directory entry only), no tool schema cost
+export function readLearnedWorkflows(homeDir = resolveBrowserPawHome()) {
+  return readLearnedWorkflowState(homeDir).workflows;
+}
+
+function parseSkillDescription(markdown) {
+  const fm = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/)?.[1];
+  if (!fm) return DEFAULT_DESCRIPTION;
+  const line = fm.match(/^description:\s*(.+)$/m)?.[1]?.trim();
+  if (!line) return DEFAULT_DESCRIPTION;
+  if (
+    (line.startsWith('"') && line.endsWith('"')) ||
+    (line.startsWith("'") && line.endsWith("'"))
+  ) {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return line.slice(1, -1);
+    }
+  }
+  return line;
+}
+
+function stripFrontmatter(markdown) {
+  return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+}
+
+export function buildRuntimeNote({ bundledCliPath = null, env = process.env } = {}) {
+  const installedCli = bundledCliPath ?? findBrowserPawCli(env, process.platform);
+  const mismatch = cliVersionNotice(installedCli, manifest.version);
+  const install = `npm install -g browserpaw@${manifest.version}`;
+  if (bundledCliPath) {
+    const bin = /^[\p{L}\p{M}\p{N} ._+:/\\@()-]{1,1024}$/u.test(bundledCliPath)
+      ? `node "${bundledCliPath}"`
+      : 'dsh plugin --profile <name> exec browserpaw';
+    const usage = `Invoke the plugin-bundled CLI via \`${bin}\`. For first setup, run \`dsh plugin --profile <name> exec browserpaw setup --no-skill\`. ${EXTENSION_INSTALL_NOTE}`;
+    return mismatch
+      ? `${usage}\n${mismatch} Reinstall the plugin with its matching CLI dependency.`
+      : usage;
+  }
+  const setup = `\`${install}\` and \`browserpaw setup --no-skill\`. ${EXTENSION_INSTALL_NOTE}`;
+  return mismatch ? `${mismatch} Run ${setup}` : `If the CLI is missing, run ${setup}`;
+}
+
+export function buildLearnedWorkflowsSection(workflows = [], state = null) {
+  return buildLearnedWorkflowHints(workflows, state);
+}
+
+export function apply(ctx) {
   const pkgRoot = path.dirname(fileURLToPath(import.meta.url));
-  const skillDir = path.join(pkgRoot, 'skills', SERVER_NAME);
-  const skillContent = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf-8');
-  // The skill body documents the canonical MCP names (`chrome_*`, `performance_*`,
-  // `get_windows_and_tabs`), but DSH surfaces every injected tool as
-  // `mcp__<serverName>__<raw name>` and the in-box client has no rename capability, so the
-  // callable names differ from the ones the body uses. Prepending the mapping here keeps it
-  // out of the skill directory, which scripts/sync-skills.mjs regenerates, and interpolates
-  // the real server name instead of restating it.
-  //
-  // BrowserPaw now advertises tools.listChanged and forwards the notification. Clients that
-  // implement the standard refresh can update after chrome_tool_docs activates a category;
-  // clients that do not should start with a wider CHROME_MCP_TOOL_PROFILE.
-  const toolNamingNote =
-    `> **DSH tool names**: DSH exposes every BrowserPaw tool as \`mcp__${SERVER_NAME}__<raw name>\`, ` +
-    `and the MCP client passes each raw name through unchanged — so the \`chrome_*\`, ` +
-    `\`performance_*\` and \`get_windows_and_tabs\` names used below are callable as ` +
-    `\`mcp__${SERVER_NAME}__chrome_<name>\`, \`mcp__${SERVER_NAME}__performance_<name>\` and ` +
-    `\`mcp__${SERVER_NAME}__get_windows_and_tabs\`. Open the tool set first with ` +
-    `\`browserpaw_session\` (\`action: "open"\`). The active tool profile announces only a ` +
-    `subset of these names. On clients that handle the standard list-changed notification, ` +
-    `call \`mcp__${SERVER_NAME}__chrome_tool_docs\` with \`activateForSession: true\` to ` +
-    `widen the visible set; otherwise restart with \`CHROME_MCP_TOOL_PROFILE=full\`.`;
+  const skillDir = path.join(pkgRoot, 'skills', SKILL_NAME);
+  const bundledCliPath = resolveBundledCliBin();
+  const runtimeNote = buildRuntimeNote({ bundledCliPath });
+  const fallback = `The bundled BrowserPaw skill could not be read. Reinstall the plugin, or run \`browserpaw help\` and \`browserpaw doctor\` to continue. ${DISCOVERY}`;
+  const state = readLearnedWorkflowState();
+  let description = DEFAULT_DESCRIPTION;
+  let skillBody = fallback;
+  try {
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    if (fs.statSync(skillFile).size <= MAX_CONTEXT_BYTES) {
+      const markdown = fs.readFileSync(skillFile, 'utf8');
+      const body = stripFrontmatter(markdown).trim();
+      if (body && body !== markdown.trim() && !markdown.includes('\uFFFD')) {
+        const parsedDescription = parseSkillDescription(markdown);
+        if (Buffer.byteLength(parsedDescription) <= 512) description = parsedDescription;
+        skillBody = body;
+      }
+    }
+  } catch {}
+  const contentLimit = MAX_CONTEXT_BYTES - Buffer.byteLength(description);
+  const base = [
+    [runtimeNote, skillBody].join('\n\n'),
+    [runtimeNote, fallback].join('\n\n'),
+    fallback,
+  ].find((value) => Buffer.byteLength(value) <= contentLimit);
+  const workflowsSection = buildLearnedWorkflowHints(
+    state.workflows,
+    state,
+    contentLimit - Buffer.byteLength(base) - 2,
+  );
+
   ctx.skills.register({
-    name: SERVER_NAME,
+    name: SKILL_NAME,
+    description,
+    content: [base, workflowsSection].filter(Boolean).join('\n\n'),
     source: 'runtime',
-    description:
-      'BrowserPaw 浏览器自动化操作技能：执行阶梯、工具选择表、状态机与失败恢复。使用前先调用 browserpaw_session 开启工具集。',
-    content: `${toolNamingNote}\n\n${skillContent}`,
     resourceBase: { kind: 'directory', path: skillDir },
   });
-
-  let session = null;
-
-  // Open and close transitions are serialized. `ctx.plugin` cannot be cancelled once it has
-  // started, so a concurrent open would fork a second transport that nothing tracks, and a
-  // close (or plugin unload) landing while an open is still awaiting would see no session,
-  // return as a no-op, and let the connection reappear afterwards. Serializing makes each
-  // transition observe the settled result of the previous one, so close can dispose the
-  // fork created by an in-flight open.
-  let transitions = Promise.resolve();
-
-  function serialize(transition) {
-    const run = transitions.then(transition);
-    transitions = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
-  }
-
-  async function open() {
-    return serialize(async () => {
-      if (session) return;
-      const token = resolveBridgeToken();
-      if (!token) {
-        throw new Error(
-          'BrowserPaw bridge token not found. Start the native host or set CHROME_MCP_TOKEN.',
-        );
-      }
-      // Cordis rejects a bare specifier here: it needs a function or an object carrying
-      // `apply`, which is exactly what the loader resolves the specifier to.
-      const client = await ctx.loader.import(MCP_CLIENT_SPECIFIER);
-      // `failOnStartupError` defaults to false, which makes the client swallow a failed first
-      // connection and retry in the background. open() would then report success while no tool
-      // exists, so a caller that trusts the result calls a name that was never registered. Turn
-      // the failure into a rejection: the bridge either answers now or open() fails loudly.
-      const fork = await ctx.plugin(client, {
-        serverName: SERVER_NAME,
-        transport: 'streamable-http',
-        url: `http://127.0.0.1:${resolveServerPort()}/mcp`,
-        headers: { 'x-mcp-token': token },
-        failOnStartupError: true,
-      });
-      session = {
-        fork,
-        startedAt: Date.now(),
-      };
-    });
-  }
-
-  async function close() {
-    return serialize(async () => {
-      if (!session) return;
-      // Retain the session until disposal succeeds so status stays honest and a
-      // failed close can be retried without allowing a second transport to open.
-      await session.fork.dispose();
-      session = null;
-    });
-  }
-
-  ctx.tools.register({
-    name: 'browserpaw_session',
-    description:
-      '开启/关闭/查看 BrowserPaw 浏览器自动化工具集。action: open | close | status。open 后工具以 mcp__browserpaw__ 前缀出现；用完后务必 close 释放上下文。',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['open', 'close', 'status'], description: '操作类型' },
-      },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-    },
-    async execute(args) {
-      const action = args?.action ?? 'status';
-      if (action === 'open') {
-        await open();
-        return { ok: true, action, note: 'browserpaw 工具已注入，调用后请 close' };
-      }
-      if (action === 'close') {
-        await close();
-        return { ok: true, action, note: 'browserpaw 工具已卸载' };
-      }
-      return {
-        ok: true,
-        action,
-        active: session !== null,
-      };
-    },
-  });
-
-  ctx.effect(
-    () => () =>
-      // Route unload through close() so it queues behind any in-flight open instead of
-      // observing an empty session and leaving that fork connected after the plugin is gone.
-      close().catch(() => {}),
-    'browserpaw-session.dispose',
-  );
 }

@@ -8,9 +8,21 @@ export const GITHUB_REPO_OWNER = 'GoldenLoaf24h';
 export const GITHUB_REPO_NAME = 'browserpaw';
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
 export const GITHUB_API_LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
-export const CURRENT_VERSION = '4.1.2';
+export const GITHUB_RELEASES_PER_PAGE = 30;
+export const GITHUB_API_RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases?per_page=${GITHUB_RELEASES_PER_PAGE}`;
+export const EXTENSION_RELEASE_ASSET = 'browserpaw-extension.zip';
+export const CHROME_WEB_STORE_EXTENSION_ID = 'kdghgnagnmhiajodpddfjelnfcdmdkac';
+export const EDGE_ADDONS_EXTENSION_ID = 'kicdjjpdheljnbcoepjpaaecjlinobfo';
+export const CURRENT_VERSION = '5.2.0';
+export const LATEST_EXTENSION_VERSION = '5.2.0';
+export const MIN_COMPATIBLE_EXTENSION_VERSION = '5.0.0';
 export const DEFAULT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour sliding TTL
 export const DEFAULT_MAX_SLIDING_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours maximum sliding window
+
+export function extensionReleaseAssetUrl(version: string = LATEST_EXTENSION_VERSION): string {
+  const clean = version.trim().replace(/^[vV]/, '');
+  return `${GITHUB_REPO_URL}/releases/download/v${clean}/${EXTENSION_RELEASE_ASSET}`;
+}
 
 export interface SemVerParsed {
   major: number;
@@ -46,6 +58,12 @@ export function parseSemver(versionStr: string | null | undefined): SemVerParsed
   const dashIdx = withoutBuild.indexOf('-');
   const corePart = dashIdx !== -1 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
   const prereleasePart = dashIdx !== -1 ? withoutBuild.slice(dashIdx + 1) : undefined;
+  // A trailing hyphen (for example "v5.0.2-") is not a valid prerelease.
+  if (prereleasePart !== undefined) {
+    const trimmedPrerelease = prereleasePart.trim();
+    if (!trimmedPrerelease) return null;
+    if (!/^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/.test(trimmedPrerelease)) return null;
+  }
 
   // Split core into numeric parts (supports 1 to 4 segments, e.g. 2.9.3 or 2.9.3.1)
   const segments = corePart.split('.');
@@ -135,7 +153,10 @@ export function compareSemver(aStr: string, bStr: string): number {
     if (aNum === null && bNum !== null) {
       return 1;
     }
-    return aP.localeCompare(bP);
+    // SemVer 2.0.0 compares alphanumeric identifiers by ASCII code-point order.
+    // String relational comparison in JavaScript is code-unit order, which is
+    // identical to ASCII code-point order for these characters.
+    return aP < bP ? -1 : 1;
   }
 
   return 0;
@@ -155,12 +176,26 @@ export function isNewerVersion(remoteVersion: string, currentVersion: string): b
   return compareSemver(remote.raw, current.raw) > 0;
 }
 
+export function isCompatibleExtensionVersion(
+  extensionVersion: string | null | undefined,
+  cliVersion: string = CURRENT_VERSION,
+  minVersion: string = MIN_COMPATIBLE_EXTENSION_VERSION,
+): boolean {
+  const extension = parseSemver(extensionVersion);
+  const cli = parseSemver(cliVersion);
+  const floor = parseSemver(minVersion);
+  if (!extension || !cli || !floor) return false;
+  if (extension.major !== cli.major) return false;
+  return compareSemver(extension.raw, floor.raw) >= 0;
+}
+
 export interface VersionCacheEntry {
   latestVersion: string;
   releaseUrl: string;
   etag?: string;
   lastChecked: number;
   expiresAt: number;
+  requiredAssetName?: string;
 }
 
 export interface VersionCacheStorage {
@@ -200,6 +235,79 @@ export interface CheckVersionUpdateOptions {
   fallbackReleaseUrl?: string;
   fetchFn?: typeof fetch;
   forceRefresh?: boolean;
+  requiredAssetName?: string;
+}
+
+interface GitHubReleaseAssetLike {
+  name?: unknown;
+}
+
+interface GitHubReleaseLike {
+  tag_name?: unknown;
+  name?: unknown;
+  html_url?: unknown;
+  draft?: unknown;
+  prerelease?: unknown;
+  assets?: unknown;
+}
+
+function releaseHasAsset(release: GitHubReleaseLike, assetName: string): boolean {
+  if (!Array.isArray(release.assets)) return false;
+  return release.assets.some(
+    (asset) =>
+      asset !== null &&
+      typeof asset === 'object' &&
+      typeof (asset as GitHubReleaseAssetLike).name === 'string' &&
+      (asset as GitHubReleaseAssetLike).name === assetName,
+  );
+}
+
+function findFirstMatchingRelease(
+  data: unknown[],
+  requiredAssetName?: string,
+): GitHubReleaseLike | null {
+  for (const item of data) {
+    if (!item || typeof item !== 'object') continue;
+    const release = item as GitHubReleaseLike;
+    if (release.draft === true || release.prerelease === true) continue;
+    if (requiredAssetName && !releaseHasAsset(release, requiredAssetName)) continue;
+    const rawTag = String(release.tag_name || release.name || '').trim();
+    const parsed = parseSemver(rawTag);
+    if (!parsed || parsed.prerelease) continue;
+    // GitHub returns releases newest-first. The first published release that
+    // carries the exact requested asset is the extension release to advertise.
+    return release;
+  }
+  return null;
+}
+
+function selectMatchingRelease(
+  data: unknown,
+  requiredAssetName?: string,
+): GitHubReleaseLike | null {
+  if (Array.isArray(data)) {
+    return findFirstMatchingRelease(data, requiredAssetName);
+  }
+
+  if (!data || typeof data !== 'object') return null;
+  const release = data as GitHubReleaseLike;
+  if (requiredAssetName) {
+    if (release.draft === true || release.prerelease === true) return null;
+    if (!releaseHasAsset(release, requiredAssetName)) return null;
+    const rawTag = String(release.tag_name || release.name || '').trim();
+    if (parseSemver(rawTag)?.prerelease) return null;
+  }
+  return release;
+}
+
+function nextReleasePage(header: string | null | undefined, current: string): string | undefined {
+  const next = header?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
+  if (!next) return undefined;
+  const resolved = new URL(next, current);
+  if (resolved.origin !== new URL(current).origin || resolved.username || resolved.password) {
+    throw new Error('Unexpected origin for the next release page');
+  }
+  return resolved.href;
 }
 
 /**
@@ -214,8 +322,13 @@ export async function checkVersionUpdate(
   const ttlMs = options?.ttlMs ?? DEFAULT_CACHE_TTL_MS;
   const maxSlidingWindowMs = options?.maxSlidingWindowMs ?? DEFAULT_MAX_SLIDING_WINDOW_MS;
   const timeoutMs = options?.timeoutMs ?? 3000;
-  const apiUrl = options?.apiUrl || GITHUB_API_LATEST_RELEASE_URL;
-  const fallbackReleaseUrl = options?.fallbackReleaseUrl || `${GITHUB_REPO_URL}/releases/latest`;
+  const requiredAssetName = options?.requiredAssetName?.trim() || undefined;
+  const apiUrl =
+    options?.apiUrl ||
+    (requiredAssetName ? GITHUB_API_RELEASES_URL : GITHUB_API_LATEST_RELEASE_URL);
+  const fallbackReleaseUrl =
+    options?.fallbackReleaseUrl ||
+    (requiredAssetName ? `${GITHUB_REPO_URL}/releases` : `${GITHUB_REPO_URL}/releases/latest`);
   const customFetch = options?.fetchFn || (typeof fetch !== 'undefined' ? fetch : null);
   const forceRefresh = options?.forceRefresh ?? false;
 
@@ -225,6 +338,9 @@ export async function checkVersionUpdate(
   try {
     cached = await storage.get();
   } catch {
+    cached = null;
+  }
+  if (cached && (cached.requiredAssetName || undefined) !== requiredAssetName) {
     cached = null;
   }
 
@@ -272,8 +388,10 @@ export async function checkVersionUpdate(
     };
   }
 
-  // 2. Fetch remote GitHub API with ETag and headers
-  let timeoutId: any = null;
+  // 2. Fetch remote GitHub API with ETag and headers. The abort timer stays
+  // armed through body parsing (await response.json()) so a slow body cannot
+  // outlive the caller's budget.
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
   try {
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github.v3+json',
@@ -282,48 +400,122 @@ export async function checkVersionUpdate(
     if (typeof window === 'undefined') {
       headers['User-Agent'] = 'BrowserPaw';
     }
-    if (cached?.etag) {
+    if (!requiredAssetName && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
     }
 
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    if (controller && timeoutMs > 0) {
-      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = performance.now() + (requiredAssetName ? timeoutMs * 2 : timeoutMs);
+    const fetchedPages = new Set<string>();
+    let requestUrl: string | undefined = apiUrl;
+    let matchedRelease: GitHubReleaseLike | null = null;
+    let etag: string | undefined;
+    let remoteFailed = false;
+
+    while (requestUrl) {
+      if (fetchedPages.has(requestUrl)) throw new Error('Repeated release page');
+      const firstPage = fetchedPages.size === 0;
+      fetchedPages.add(requestUrl);
+      const controller = new AbortController();
+      const remaining = deadline - performance.now();
+      if (timeoutMs > 0) {
+        if (remaining <= 0) throw new Error('Release check timed out');
+        timeoutId = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
+      }
+
+      const res = await customFetch(requestUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (!requiredAssetName && firstPage) etag = res.headers?.get?.('etag') || undefined;
+
+      // 3. Handle 304 Not Modified: Cache is still valid
+      if (firstPage && res.status === 304 && cached && !requiredAssetName) {
+        cached.lastChecked = now;
+        cached.expiresAt = now + ttlMs; // slide TTL
+        try {
+          await storage.set(cached);
+        } catch {}
+
+        const hasUpdate = isNewerVersion(cached.latestVersion, currentVersion);
+        return {
+          currentVersion,
+          latestVersion: cached.latestVersion,
+          hasUpdate,
+          releaseUrl: cached.releaseUrl || fallbackReleaseUrl,
+          checkedAt: cached.lastChecked,
+          isFromCache: true,
+          etag: cached.etag,
+        };
+      }
+
+      // 4. Handle 200 OK: Process new release info
+      if (res.status !== 200) {
+        remoteFailed = true;
+        break;
+      }
+
+      const data: unknown = await res.json();
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = null;
+      if (Array.isArray(data)) {
+        matchedRelease = findFirstMatchingRelease(data, requiredAssetName);
+        if (matchedRelease || !requiredAssetName) break;
+        requestUrl = nextReleasePage(res.headers?.get?.('link'), requestUrl);
+        continue;
+      }
+      matchedRelease = selectMatchingRelease(data, requiredAssetName);
+      break;
     }
 
-    const res = await customFetch(apiUrl, {
-      method: 'GET',
-      headers,
-      signal: controller?.signal,
-    });
-    if (timeoutId) clearTimeout(timeoutId);
+    // 5. Handle rate limit (403/429), network-level failures, or other errors:
+    // fall back to existing cache if available.
+    if (remoteFailed) {
+      if (cached) {
+        cached.expiresAt = now + Math.min(ttlMs, 5 * 60 * 1000);
+        try {
+          await storage.set(cached);
+        } catch {}
+        return {
+          currentVersion,
+          latestVersion: cached.latestVersion,
+          hasUpdate: isNewerVersion(cached.latestVersion, currentVersion),
+          releaseUrl: cached.releaseUrl || fallbackReleaseUrl,
+          checkedAt: cached.lastChecked,
+          isFromCache: true,
+          etag: cached.etag,
+        };
+      }
 
-    // 3. Handle 304 Not Modified: Cache is still valid
-    if (res.status === 304 && cached) {
-      cached.lastChecked = now;
-      cached.expiresAt = now + ttlMs; // slide TTL
+      // Safe fallback when no cache exists and remote failed: never report
+      // false-positive updates. Cache briefly to avoid hammering GitHub.
       try {
-        await storage.set(cached);
+        await storage.set({
+          latestVersion: currentVersion,
+          releaseUrl: fallbackReleaseUrl,
+          lastChecked: now,
+          expiresAt: now + Math.min(ttlMs, 5 * 60 * 1000),
+          ...(requiredAssetName ? { requiredAssetName } : {}),
+        });
       } catch {}
 
-      const hasUpdate = isNewerVersion(cached.latestVersion, currentVersion);
       return {
         currentVersion,
-        latestVersion: cached.latestVersion,
-        hasUpdate,
-        releaseUrl: cached.releaseUrl || fallbackReleaseUrl,
-        checkedAt: cached.lastChecked,
-        isFromCache: true,
-        etag: cached.etag,
+        latestVersion: currentVersion,
+        hasUpdate: false,
+        releaseUrl: fallbackReleaseUrl,
+        checkedAt: now,
+        isFromCache: false,
       };
     }
 
-    // 4. Handle 200 OK: Process new release info
-    if (res.status === 200) {
-      const data = await res.json();
-      const rawTag = (data?.tag_name || data?.name || '').trim();
-      const releaseUrl = (data?.html_url || fallbackReleaseUrl).trim();
-      const etag = res.headers?.get?.('etag') || undefined;
+    {
+      const rawTag = matchedRelease
+        ? String(matchedRelease.tag_name || matchedRelease.name || '').trim()
+        : '';
+      const releaseUrl = matchedRelease?.html_url
+        ? String(matchedRelease.html_url).trim()
+        : fallbackReleaseUrl;
 
       const remoteParsed = parseSemver(rawTag);
       // If tag is valid semver, compare; otherwise fallback to currentVersion (no update)
@@ -336,6 +528,7 @@ export async function checkVersionUpdate(
         etag,
         lastChecked: now,
         expiresAt: now + ttlMs,
+        ...(requiredAssetName ? { requiredAssetName } : {}),
       };
 
       try {
@@ -352,45 +545,7 @@ export async function checkVersionUpdate(
         etag,
       };
     }
-
-    // 5. Handle rate limit (403/429) or other errors: Fallback to existing cache if available
-    if (cached) {
-      cached.expiresAt = now + Math.min(ttlMs, 5 * 60 * 1000); // Back off temporarily during rate limit
-      try {
-        await storage.set(cached);
-      } catch {}
-      return {
-        currentVersion,
-        latestVersion: cached.latestVersion,
-        hasUpdate: isNewerVersion(cached.latestVersion, currentVersion),
-        releaseUrl: cached.releaseUrl || fallbackReleaseUrl,
-        checkedAt: cached.lastChecked,
-        isFromCache: true,
-        etag: cached.etag,
-      };
-    }
-
-    // Safe fallback when no cache exists and remote failed: never report false-positive
-    // Cache safe fallback temporarily to avoid hammering GitHub when rate limited
-    try {
-      await storage.set({
-        latestVersion: currentVersion,
-        releaseUrl: fallbackReleaseUrl,
-        lastChecked: now,
-        expiresAt: now + Math.min(ttlMs, 5 * 60 * 1000),
-      });
-    } catch {}
-
-    return {
-      currentVersion,
-      latestVersion: currentVersion,
-      hasUpdate: false,
-      releaseUrl: fallbackReleaseUrl,
-      checkedAt: now,
-      isFromCache: false,
-    };
   } catch {
-    if (timeoutId) clearTimeout(timeoutId);
     // Network error or unexpected exception: fallback safely
     if (cached) {
       cached.expiresAt = now + ttlMs;
@@ -413,6 +568,8 @@ export async function checkVersionUpdate(
       checkedAt: now,
       isFromCache: false,
     };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
@@ -426,50 +583,3 @@ export function formatAgentUpdateNotice(latestVersion: string, releaseUrl: strin
       : `v${latestVersion}`;
   return `[System Notice: A new version of BrowserPaw is available (${cleanVer}). It is recommended to update to the latest release for new features and improvements: ${releaseUrl}]`;
 }
-
-/**
- * AgentUpdateNotifier ensures the update prompt is strictly limited to the agent's FIRST MCP tool call.
- * Strictly forbidden from appearing multiple times. Zero false positives.
- */
-export class AgentUpdateNotifier {
-  private hasCheckedFirstCall = false;
-  private hasNotified = false;
-  private inFlightPromise: Promise<string | null> | null = null;
-
-  public async maybeGetFirstCallNotice(
-    options?: CheckVersionUpdateOptions,
-  ): Promise<string | null> {
-    // If the first call has already been checked/evaluated, STRICTLY return null.
-    if (this.hasCheckedFirstCall) {
-      return null;
-    }
-    this.hasCheckedFirstCall = true;
-
-    if (this.inFlightPromise) {
-      return this.inFlightPromise;
-    }
-
-    this.inFlightPromise = (async () => {
-      try {
-        const res = await checkVersionUpdate(options);
-        if (res.hasUpdate && !this.hasNotified) {
-          this.hasNotified = true;
-          return formatAgentUpdateNotice(res.latestVersion, res.releaseUrl);
-        }
-      } catch {
-        // Zero false-positives
-      }
-      return null;
-    })();
-
-    return this.inFlightPromise;
-  }
-
-  public resetForTesting(): void {
-    this.hasCheckedFirstCall = false;
-    this.hasNotified = false;
-    this.inFlightPromise = null;
-  }
-}
-
-export const agentUpdateNotifier = new AgentUpdateNotifier();

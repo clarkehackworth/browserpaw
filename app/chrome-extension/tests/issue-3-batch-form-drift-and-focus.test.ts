@@ -276,8 +276,13 @@ describe('GitHub Issue #3: Dynamic Index Drift, Active Element Focus Guard & Ant
 
       getIsolatedIndexMap().set(7, combo);
 
+      opt1.addEventListener('click', () => {
+        combo.setAttribute('aria-valuenow', 'Day 1');
+      });
+
       const res = await inPageSelectCustomCombobox(7, undefined, '1');
       expect(res.success).toBe(true);
+      expect(res.committed).toBe(true);
       expect(res.selectedText).toBe('Day 1');
     });
 
@@ -341,9 +346,11 @@ describe('GitHub Issue #3: Dynamic Index Drift, Active Element Focus Guard & Ant
       if (fs.existsSync(skillMdPath)) {
         const content = fs.readFileSync(skillMdPath, 'utf-8');
         const chromeMatches = content.match(/\bchrome_[a-z_]+/g) || [];
+        const retiredAliasMatches = content.match(/\bbrowserpaw_[a-z_]+/g) || [];
         expect(chromeMatches).toEqual([]);
-        expect(content).toContain('browserpaw_read_dom');
-        expect(content).toContain('browserpaw_fill_index');
+        expect(retiredAliasMatches).toEqual([]);
+        expect(content).toContain('browserpaw status');
+        expect(content).toContain('browserpaw observe');
       }
     });
   });

@@ -8,10 +8,16 @@ export async function describeFrameCoverage(
     (frame) => frame.result && !frame.result.isErrorPage && !frame.error,
   );
   const failed = results.filter((frame) => frame.error || frame.result?.isErrorPage);
+  const budgetLimitedFrameIds = successful
+    .filter(
+      ({ result }) => result.omittedCandidates > 0 || result.occlusionBudgetExhausted === true,
+    )
+    .map(({ frameId }) => frameId);
   const base = {
     attemptedFrames: 'all' as const,
     reportedFrames: results.length,
     successfulFrames: successful.length,
+    ...(budgetLimitedFrameIds.length > 0 ? { budgetLimitedFrameIds } : {}),
     ...(failed.length
       ? {
           failedFrames: failed.map((frame) => ({
@@ -26,7 +32,10 @@ export async function describeFrameCoverage(
       : {}),
   };
   try {
-    const expected = await chrome.webNavigation.getAllFrames({ tabId });
+    const rawExpected = await chrome.webNavigation.getAllFrames({ tabId });
+    const expected = rawExpected?.filter(
+      (frame) => !frame.documentLifecycle || frame.documentLifecycle === 'active',
+    );
     if (!expected?.length) throw new Error('No frame inventory');
     const observed = new Map(successful.map((frame) => [frame.frameId, frame]));
     const expectedIds = new Set(expected.map((frame) => frame.frameId));
@@ -43,14 +52,16 @@ export async function describeFrameCoverage(
         successful.filter((frame) => !expectedIds.has(frame.frameId)).map((frame) => frame.frameId),
       );
     const failedFrameCount = new Set([
-      ...results.filter((frame) => !successful.includes(frame)).map((frame) => frame.frameId),
+      ...results
+        .filter((frame) => frame.error || !frame.result || frame.result.isErrorPage)
+        .map((frame) => frame.frameId),
       ...missingFrameIds,
       ...changedFrameIds,
     ]).size;
     return {
       ...base,
       expectedFrames: expected.length,
-      status: failedFrameCount ? 'incomplete' : 'complete',
+      status: failedFrameCount || budgetLimitedFrameIds.length > 0 ? 'incomplete' : 'complete',
       ...(failedFrameCount ? { failedFrameCount, missingFrameIds, changedFrameIds } : {}),
     };
   } catch {

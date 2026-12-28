@@ -1,0 +1,17 @@
+/* BrowserPaw Options · style entry
+   Layered flat design system: hierarchy from a three-step surface ladder,
+   hairline borders and spacing — no bevels, gradients or skeuomorphic shadows.
+
+   `../styles/motion.css` is intentionally NOT imported here: the popup owns
+   that file and its token meanings. Options uses the transitions.dev scale
+   in ./styles/motion-tokens.css instead.
+
+   Welcome styles live in ./styles/welcome.css and are imported by
+   WelcomeModal.vue, because the welcome screen is a self-contained overlay. */
+@import './styles/tokens.css';
+@import './styles/motion-tokens.css';
+@import './styles/base.css';
+@import './styles/shell.css';
+@import './styles/controls.css';
+@import './styles/pages.css';
+@import './styles/charts.css';

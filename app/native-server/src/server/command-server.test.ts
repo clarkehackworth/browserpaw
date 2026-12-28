@@ -1,0 +1,1036 @@
+import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import * as http from 'node:http';
+import * as net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { commandHelp, parseCommand } from 'chrome-mcp-shared';
+
+const directory = mkdtempSync(join(tmpdir(), 'browserpaw-command-test-'));
+jest.mock('node:os', () => ({
+  ...jest.requireActual<typeof import('node:os')>('node:os'),
+  homedir: () => directory,
+}));
+
+import { Server, getBridgeToken } from './index';
+import { TOKEN_DIR } from './token';
+import type { NativeMessagingHost } from '../native-messaging-host';
+import { dispatchCommand } from '../command-dispatch';
+import { BrowserTaskManager, type BrowserCall } from '../browser-tasks';
+import { runCommands } from '../command-client';
+import { writeFileSync } from 'node:fs';
+
+jest.mock('../command-dispatch', () => ({
+  ...jest.requireActual<typeof import('../command-dispatch')>('../command-dispatch'),
+  dispatchCommand: jest.fn(),
+}));
+
+const dispatch = jest.mocked(dispatchCommand);
+
+describe('CLI host transport', () => {
+  const server = new Server();
+  const host = { isConnected: true } as NativeMessagingHost;
+  const extensionCall = jest.fn(async (..._args: unknown[]): Promise<unknown> => undefined);
+  (
+    host as unknown as { sendRequestToExtensionAndWait: typeof extensionCall }
+  ).sendRequestToExtensionAndWait = extensionCall;
+  const post = (argv: string[], requestId = randomUUID()) =>
+    fetch(`http://127.0.0.1:${server.port}/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-browserpaw-token': getBridgeToken() },
+      body: JSON.stringify({ requestId, argv }),
+    });
+
+  beforeAll(async () => server.start(0, host));
+  afterAll(async () => {
+    await server.stop();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  afterEach(() => extensionCall.mockReset());
+
+  it('requires the local token and exposes no MCP transport', async () => {
+    const base = `http://127.0.0.1:${server.port}`;
+    const ping = await fetch(base + '/ping');
+    expect(ping.status).toBe(200);
+    expect(await ping.json()).toMatchObject({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      protocol: 1,
+      pid: process.pid,
+      instanceId: expect.any(String),
+    });
+    expect((await fetch(base + '/v1/status')).status).toBe(401);
+    for (const route of ['/mcp', '/sse', '/messages', '/eval', '/call-tool']) {
+      expect(
+        (await fetch(base + route, { headers: { 'x-browserpaw-token': getBridgeToken() } })).status,
+      ).toBe(404);
+    }
+    expect((await post(['chrome_navigate'])).status).toBe(400);
+  });
+
+  it('shares extension status probes and invalidates cached builds after refresh or disconnect', async () => {
+    const status = (query = '') =>
+      fetch(`http://127.0.0.1:${server.port}/v1/status${query}`, {
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      }).then((response) => response.json());
+    const payload = (buildId: string) => ({ manifestVersion: '5.1.0', buildId });
+    let buildId = 'paw-first';
+    extensionCall.mockImplementation(async () => extensionPayload(payload(buildId)));
+    try {
+      const initial = await Promise.all([status(), status()]);
+      expect(initial).toEqual(
+        Array.from({ length: 2 }, () =>
+          expect.objectContaining({
+            connected: true,
+            extension: payload('paw-first'),
+          }),
+        ),
+      );
+      expect(extensionCall).toHaveBeenCalledTimes(1);
+
+      buildId = 'paw-reloaded';
+      expect(await status()).toMatchObject({ extension: { buildId: 'paw-first' } });
+      expect(await status('?fresh=1')).toMatchObject({ extension: { buildId: 'paw-reloaded' } });
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3000);
+      try {
+        buildId = 'paw-expired';
+        expect(await status()).toMatchObject({ extension: { buildId: 'paw-expired' } });
+      } finally {
+        clock.mockRestore();
+      }
+
+      host.isConnected = false;
+      const disconnected = await status();
+      expect(disconnected).toMatchObject({ connected: false });
+      expect(disconnected).not.toHaveProperty('extension');
+      host.isConnected = true;
+      buildId = 'paw-reconnected';
+      expect(await status()).toMatchObject({ extension: { buildId: 'paw-reconnected' } });
+      expect(extensionCall).toHaveBeenCalledTimes(4);
+    } finally {
+      host.isConnected = true;
+      server.setNativeHost({ isConnected: false } as NativeMessagingHost);
+      server.setNativeHost(host);
+    }
+  });
+
+  it('preserves uncertain outcomes and rejects a concurrent command on the same page', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [], structuredContent: { status: 'unknown', retry: false }, isError: true };
+    });
+    const first = post(['click', '4', '--tab', '9']);
+    try {
+      await started;
+      expect((await post(['click', '4', '--tab', '9'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect(await (await first).json()).toMatchObject({
+      result: { isError: true, structuredContent: { status: 'unknown', retry: false } },
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('normalizes numeric tab locks so 01 and 1 serialize together', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [] };
+    });
+    const first = post(['click', '4', '--tab', '01']);
+    try {
+      await started;
+      expect((await post(['click', '4', '--tab', '1'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect((await first).status).toBe(200);
+  });
+
+  it('serializes a task command with a direct --tab command on the same active tab', async () => {
+    const taskId = randomUUID();
+    mkdirSync(join(directory, '.browserpaw'), { recursive: true });
+    writeFileSync(
+      join(directory, '.browserpaw', 'tasks.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: {
+          [taskId]: {
+            id: taskId,
+            name: 'Lock task',
+            status: 'active',
+            maxPages: 8,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            pages: [
+              {
+                tabId: 9,
+                url: 'https://lock.example/',
+                documentId: 'doc-lock',
+                browserInstanceId: 'browser-1',
+                ownership: 'owned',
+                state: 'active',
+                openedAt: Date.now(),
+                lastVerifiedAt: Date.now(),
+              },
+            ],
+            pendingCreations: [],
+          },
+        },
+      }),
+    );
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [] };
+    });
+    const first = post(['click', '4', '--task', taskId]);
+    try {
+      await started;
+      expect((await post(['click', '4', '--tab', '9'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect((await first).status).toBe(200);
+  });
+
+  function writeActiveTask(taskId: string, tabId: number, browserInstanceId = 'browser-1'): void {
+    mkdirSync(join(directory, '.browserpaw'), { recursive: true });
+    writeFileSync(
+      join(directory, '.browserpaw', 'tasks.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: {
+          [taskId]: {
+            id: taskId,
+            name: 'Leased task',
+            status: 'active',
+            maxPages: 8,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            pages: [
+              {
+                tabId,
+                url: 'https://locked.example/',
+                documentId: `doc-${tabId}`,
+                browserInstanceId,
+                ownership: 'owned',
+                state: 'active',
+                openedAt: Date.now(),
+                lastVerifiedAt: Date.now(),
+              },
+            ],
+            pendingCreations: [],
+          },
+        },
+      }),
+    );
+  }
+
+  function extensionPayload(payload: unknown) {
+    return {
+      status: 'success',
+      data: {
+        isError: false,
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      },
+    };
+  }
+
+  it('refuses to close a window containing an active task page', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-1',
+        windows: [{ windowId: 5, tabs: [{ tabId: 8 }, { tabId: 9 }] }],
+      }),
+    );
+    dispatch.mockClear();
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses to close a group containing an active task page', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall
+      .mockResolvedValueOnce(extensionPayload({ browserInstanceId: 'browser-1', windows: [] }))
+      .mockResolvedValueOnce(extensionPayload({ success: true, groups: [{ id: 7, tabIds: [9] }] }));
+    dispatch.mockClear();
+    const response = await post(['group', 'close', '7']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses to ungroup an active task page from explicit tab operands', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({ browserInstanceId: 'browser-1', windows: [] }),
+    );
+    dispatch.mockClear();
+    const response = await post(['group', 'ungroup', '9', '10']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('serializes window close with a concurrent command on a member tab', async () => {
+    writeActiveTask(randomUUID(), 99);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-1',
+        windows: [{ windowId: 5, tabs: [{ tabId: 9 }] }],
+      }),
+    );
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [] };
+    });
+    const first = post(['click', '4', '--tab', '9']);
+    try {
+      await started;
+      expect((await post(['window', 'close', '5'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect((await first).status).toBe(200);
+  });
+
+  it('allows a group close that contains no busy or active-task tabs', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall
+      .mockResolvedValueOnce(extensionPayload({ browserInstanceId: 'browser-1', windows: [] }))
+      .mockResolvedValueOnce(
+        extensionPayload({ success: true, groups: [{ id: 7, tabIds: [20] }] }),
+      );
+    dispatch.mockClear();
+    dispatch.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { success: true },
+    });
+    const response = await post(['group', 'close', '7']);
+    expect(response.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'group close', operands: ['7'] }),
+      expect.any(AbortSignal),
+      undefined,
+      undefined,
+    );
+  });
+
+  it('allows a window close whose tabId belongs to an active task in another browser instance', async () => {
+    writeActiveTask(randomUUID(), 9, 'browser-1');
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-2',
+        windows: [{ windowId: 5, tabs: [{ tabId: 9 }] }],
+      }),
+    );
+    dispatch.mockClear();
+    dispatch.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { success: true },
+    });
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when a group/window member list cannot be resolved', async () => {
+    extensionCall.mockResolvedValueOnce({
+      status: 'error',
+      error: 'extension unavailable',
+    });
+    dispatch.mockClear();
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'tab_scope_unresolved' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('dispatches task cancellation without releasing the running task lock', async () => {
+    const task = randomUUID();
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch
+      .mockImplementationOnce(async () => {
+        entered();
+        await pending;
+        return { content: [] };
+      })
+      .mockResolvedValueOnce({ content: [] });
+    const first = post(['wait', '--text', 'fixture', '--task', task]);
+    try {
+      await started;
+      expect((await post(['task', 'cancel', '--task', task])).status).toBe(200);
+      expect((await post(['observe', '--task', task])).status).toBe(409);
+    } finally {
+      release();
+      await first;
+    }
+  });
+
+  it.each([
+    ['--out=fixture', resolve('fixture')],
+    ['--out', resolve('fixture')],
+  ])('sends the parsed absolute download destination for %s', async (option, destination) => {
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      BROWSERPAW_HOME: join(directory, '.browserpaw'),
+      BROWSERPAW_PORT: String(server.port),
+      BROWSERPAW_NO_UPDATE_CHECK: '1',
+    });
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      dispatch.mockResolvedValueOnce({ content: [] });
+      expect(
+        await runCommands([
+          'download',
+          '--url',
+          'https://example.test/file',
+          '--tab',
+          '10',
+          option,
+          ...(option === '--out' ? ['fixture'] : []),
+          '--json',
+        ]),
+      ).toBe(0);
+      expect(dispatch.mock.lastCall?.[0]).toMatchObject({
+        name: 'download',
+        options: { out: destination },
+      });
+    } finally {
+      log.mockRestore();
+      env.restore();
+    }
+  });
+
+  it('parses inline option values and keeps unknown or boolean flags rejected', () => {
+    const parsed = parseCommand([
+      'fetch',
+      'https://example.com',
+      '--method=POST',
+      '--body=--literal',
+      '--tab=01',
+    ]);
+    expect(parsed.options).toMatchObject({
+      method: 'POST',
+      body: '--literal',
+      tab: '01',
+    });
+    expect(parseCommand(['console', '--level', 'error']).options.level).toBe('error');
+    expect(() => parseCommand(['click', '4', '--json=true'])).toThrow('does not take a value');
+    expect(() => parseCommand(['click', '4', '--unknown=value'])).toThrow('Unknown option');
+  });
+
+  it('documents command-specific filter semantics', () => {
+    expect(commandHelp('console')).toContain('--level error');
+    expect(commandHelp('open')).toContain('--foreground applies only to non-task opens');
+    expect(commandHelp('network start')).toContain('--filter matches captured request URLs');
+  });
+
+  it('stops the host server after reload_extension and retries transient EADDRINUSE on startup', async () => {
+    const holder = new Server();
+    const sendRequestToExtensionAndWait = jest.fn(async () => ({ status: 'success' }));
+    const holderHost = {
+      isConnected: true,
+      sendRequestToExtensionAndWait,
+    } as unknown as NativeMessagingHost;
+    await holder.start(0, holderHost);
+    const port = holder.port!;
+
+    const replacement = new Server();
+    const replacementStart = replacement.start(port, host);
+    const restartResponse = await fetch(`http://127.0.0.1:${port}/v1/restart`, {
+      method: 'POST',
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(restartResponse.status).toBe(202);
+
+    await replacementStart;
+    try {
+      expect(sendRequestToExtensionAndWait).toHaveBeenCalledWith({}, 'reload_extension', 2000);
+      expect(holder.isRunning).toBe(false);
+      expect(replacement.isRunning).toBe(true);
+      expect(replacement.port).toBe(port);
+    } finally {
+      await replacement.stop();
+      await holder.stop();
+    }
+  });
+
+  it('latches restarting state and rejects run and restart requests while draining', async () => {
+    const holder = new Server();
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    const sendRequestToExtensionAndWait = jest.fn(async () => {
+      await reloadGate;
+      return { status: 'success' };
+    });
+    const holderHost = {
+      isConnected: true,
+      sendRequestToExtensionAndWait,
+    } as unknown as NativeMessagingHost;
+    await holder.start(0, holderHost);
+    const base = `http://127.0.0.1:${holder.port}`;
+    try {
+      const first = await fetch(`${base}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(first.status).toBe(202);
+
+      const second = await fetch(`${base}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(second.status).toBe(409);
+      expect(await second.json()).toMatchObject({
+        code: 'restarting',
+        message: 'Native host is already restarting.',
+      });
+
+      const run = await fetch(`${base}/v1/run`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-browserpaw-token': getBridgeToken(),
+        },
+        body: JSON.stringify({ requestId: randomUUID(), argv: ['tabs'] }),
+      });
+      expect(run.status).toBe(503);
+      expect(await run.json()).toMatchObject({
+        code: 'restarting',
+        message: 'Native host is restarting.',
+      });
+      expect(sendRequestToExtensionAndWait).toHaveBeenCalledWith({}, 'reload_extension', 2000);
+    } finally {
+      releaseReload();
+      await holder.stop();
+    }
+  });
+
+  it('rejects browser-originated ping requests while allowing CLI and extension probes', async () => {
+    const ping = (secFetchSite?: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path: '/ping',
+            method: 'GET',
+            headers: {
+              host: `127.0.0.1:${server.port}`,
+              ...(secFetchSite ? { 'sec-fetch-site': secFetchSite } : {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    expect((await ping()).status).toBe(200);
+    expect((await ping('none')).status).toBe(200);
+    for (const value of ['cross-site', 'same-site', 'same-origin']) {
+      const response = await ping(value);
+      expect(response.status).toBe(403);
+      expect(JSON.parse(response.body)).toMatchObject({
+        code: 'forbidden',
+        message: 'Use the local BrowserPaw CLI.',
+      });
+    }
+  });
+
+  it('does not delete a host.json that a newer instance has replaced', async () => {
+    const holder = new Server();
+    await holder.start(0, host);
+    const discoveryPath = join(TOKEN_DIR, 'host.json');
+    expect(JSON.parse(readFileSync(discoveryPath, 'utf8'))).toMatchObject({
+      instanceId: holder.instanceId,
+    });
+
+    const newerInstanceId = randomUUID();
+    writeFileSync(
+      discoveryPath,
+      JSON.stringify({
+        port: 54321,
+        pid: process.pid,
+        version: '5.1.0',
+        protocol: 1,
+        service: 'browserpaw-native-host',
+        instanceId: newerInstanceId,
+      }),
+      { encoding: 'utf8' },
+    );
+
+    await holder.stop();
+
+    const remaining = JSON.parse(readFileSync(discoveryPath, 'utf8'));
+    expect(remaining.instanceId).toBe(newerInstanceId);
+  });
+
+  it('reports in-flight request stages and removes completed request state', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [], structuredContent: { ok: true } };
+    });
+    const requestId = randomUUID();
+    const request = post(['wait', '--text', 'fixture', '--tab', '9'], requestId);
+    try {
+      await started;
+      const statusResponse = await fetch(
+        `http://127.0.0.1:${server.port}/v1/requests/${requestId}`,
+        { headers: { 'x-browserpaw-token': getBridgeToken() } },
+      );
+      expect(statusResponse.status).toBe(200);
+      expect(await statusResponse.json()).toMatchObject({
+        requestId,
+        command: 'wait',
+        stage: 'dispatching',
+        elapsedMs: expect.any(Number),
+        stages: [{ stage: 'dispatching', at: expect.any(Number) }],
+      });
+      const missing = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${randomUUID()}`, {
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(missing.status).toBe(404);
+    } finally {
+      release();
+    }
+    expect((await request).status).toBe(200);
+    const completed = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${requestId}`, {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(completed.status).toBe(404);
+  });
+
+  it('prints a stage heartbeat for explicit progress and suppresses it with --quiet', async () => {
+    const previousHome = process.env.BROWSERPAW_HOME;
+    const previousPort = process.env.BROWSERPAW_PORT;
+    const previousNoUpdate = process.env.BROWSERPAW_NO_UPDATE_CHECK;
+    const previousNoAutoUpdate = process.env.BROWSERPAW_NO_AUTO_UPDATE;
+    process.env.BROWSERPAW_HOME = join(directory, '.browserpaw');
+    process.env.BROWSERPAW_PORT = String(server.port);
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '1';
+    process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr: string[] = [];
+    const stderrSpy = jest.spyOn(console, 'error').mockImplementation((...args) => {
+      stderr.push(args.map(String).join(' '));
+    });
+    const slowDispatch = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return { content: [], structuredContent: { ok: true } };
+    };
+    dispatch.mockClear();
+    dispatch.mockImplementation(slowDispatch);
+    try {
+      expect(
+        await runCommands(['wait', '--text', 'fixture', '--tab', '9', '--progress', '--json']),
+      ).toBe(0);
+      expect(stderr.join('\n')).toMatch(/still running \(\d+\.\ds, dispatching\)/);
+      stderr.length = 0;
+      expect(
+        await runCommands([
+          'wait',
+          '--text',
+          'fixture',
+          '--tab',
+          '9',
+          '--progress',
+          '--quiet',
+          '--json',
+        ]),
+      ).toBe(0);
+      expect(stderr).toEqual([]);
+    } finally {
+      stdout.mockRestore();
+      stderrSpy.mockRestore();
+      if (previousHome === undefined) delete process.env.BROWSERPAW_HOME;
+      else process.env.BROWSERPAW_HOME = previousHome;
+      if (previousPort === undefined) delete process.env.BROWSERPAW_PORT;
+      else process.env.BROWSERPAW_PORT = previousPort;
+      if (previousNoUpdate === undefined) delete process.env.BROWSERPAW_NO_UPDATE_CHECK;
+      else process.env.BROWSERPAW_NO_UPDATE_CHECK = previousNoUpdate;
+      if (previousNoAutoUpdate === undefined) delete process.env.BROWSERPAW_NO_AUTO_UPDATE;
+      else process.env.BROWSERPAW_NO_AUTO_UPDATE = previousNoAutoUpdate;
+    }
+  }, 10000);
+
+  it('keeps CLI task list compact inline without leaking page or download URLs', async () => {
+    const storageDir = mkdtempSync(join(tmpdir(), 'browserpaw-cli-task-list-'));
+    const tasks: Record<string, Record<string, unknown>> = {};
+    for (let i = 1; i <= 35; i++) {
+      tasks[`task-${i}`] = {
+        id: `task-${i}`,
+        name: `Task ${i}`,
+        status: i === 1 ? 'active' : 'finished',
+        maxPages: 8,
+        currentTabId: 100 + i,
+        createdAt: i * 10,
+        updatedAt: i * 10,
+        ...(i === 1 ? {} : { finishedAt: i * 10 }),
+        pages: [
+          {
+            tabId: 100 + i,
+            url: `https://oauth.example.test/cb?access_token=secret-${i}-${'x'.repeat(200)}`,
+            documentId: `doc-${i}`,
+            browserInstanceId: 'browser-1',
+            ownership: 'owned',
+            state: i === 1 ? 'active' : 'closed',
+            openedAt: i * 10,
+            lastVerifiedAt: i * 10,
+          },
+        ],
+        pendingCreations: [],
+        downloads: [
+          {
+            downloadId: i,
+            url: `https://dl.example.test/file-${i}.zip?token=dl-secret-${i}`,
+            filename: `file-${i}.zip`,
+            state: 'complete',
+            browserInstanceId: 'browser-1',
+          },
+        ],
+      };
+    }
+    writeFileSync(join(storageDir, 'tasks.json'), JSON.stringify({ version: 1, tasks }, null, 2));
+
+    const manager = new BrowserTaskManager({ call: jest.fn<BrowserCall>(), storageDir });
+    dispatch.mockImplementationOnce(async () => {
+      const listed = await manager.execute({ action: 'list' });
+      return { content: [{ type: 'text', text: JSON.stringify(listed) }], isError: !listed.ok };
+    });
+
+    const prevHome = process.env.BROWSERPAW_HOME;
+    const prevPort = process.env.BROWSERPAW_PORT;
+    const prevNoUpdate = process.env.BROWSERPAW_NO_UPDATE_CHECK;
+    process.env.BROWSERPAW_HOME = join(directory, '.browserpaw');
+    process.env.BROWSERPAW_PORT = String(server.port);
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '1';
+    const stdout: string[] = [];
+    const logSpy = jest.spyOn(console, 'log').mockImplementation((...args) => {
+      stdout.push(args.map(String).join(' '));
+    });
+    try {
+      const code = await runCommands(['task', 'list', '--json']);
+      expect(code).toBe(0);
+      expect(stdout).toHaveLength(1);
+      const raw = stdout[0]!;
+      expect(raw.length).toBeLessThan(8000);
+      expect(raw).not.toContain('access_token=');
+      expect(raw).not.toContain('dl-secret-');
+      const receipt = JSON.parse(raw) as {
+        ok: boolean;
+        data: { tasks?: Array<Record<string, unknown>>; resultPath?: string };
+      };
+      expect(receipt.ok).toBe(true);
+      expect(receipt.data.resultPath).toBeUndefined();
+      expect(receipt.data.tasks).toHaveLength(31);
+      expect(receipt.data.tasks?.[0]).not.toHaveProperty('pages');
+      expect(receipt.data.tasks?.[0]).not.toHaveProperty('downloads');
+    } finally {
+      logSpy.mockRestore();
+      if (prevHome === undefined) delete process.env.BROWSERPAW_HOME;
+      else process.env.BROWSERPAW_HOME = prevHome;
+      if (prevPort === undefined) delete process.env.BROWSERPAW_PORT;
+      else process.env.BROWSERPAW_PORT = prevPort;
+      if (prevNoUpdate === undefined) delete process.env.BROWSERPAW_NO_UPDATE_CHECK;
+      else process.env.BROWSERPAW_NO_UPDATE_CHECK = prevNoUpdate;
+      rmSync(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects non-loopback Host headers, any Origin header, and bodies over 8 MiB', async () => {
+    const rawRequest = (
+      path: string,
+      options: { method?: string; headers?: Record<string, string>; body?: Buffer | string } = {},
+    ) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path,
+            method: options.method ?? 'GET',
+            headers: options.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        if (options.body !== undefined) req.write(options.body);
+        req.end();
+      });
+
+    const badHost = await rawRequest('/ping', {
+      headers: { host: `evil.example:${server.port}` },
+    });
+    expect(badHost.status).toBe(403);
+
+    const withOrigin = await rawRequest('/ping', {
+      headers: {
+        host: `127.0.0.1:${server.port}`,
+        origin: 'https://evil.example',
+      },
+    });
+    expect(withOrigin.status).toBe(403);
+
+    const port = server.port!;
+    const oversizedHeader = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        const socket = net.connect({ host: '127.0.0.1', port }, () => {
+          socket.write(
+            [
+              'POST /v1/run HTTP/1.1',
+              `Host: 127.0.0.1:${server.port}`,
+              `X-BrowserPaw-Token: ${getBridgeToken()}`,
+              'Content-Type: application/json',
+              `Content-Length: ${8 * 1024 * 1024 + 1}`,
+              'Connection: close',
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        });
+        const chunks: Buffer[] = [];
+        socket.on('data', (chunk) => {
+          chunks.push(Buffer.from(chunk));
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw.includes('too large')) {
+            socket.destroy();
+            const statusMatch = raw.match(/^HTTP\/1\.1 (\d+)/);
+            resolve({ status: Number(statusMatch?.[1] ?? 0), body: raw });
+          }
+        });
+        socket.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const statusMatch = raw.match(/^HTTP\/1\.1 (\d+)/);
+          resolve({ status: Number(statusMatch?.[1] ?? 0), body: raw });
+        });
+        socket.on('error', reject);
+      },
+    );
+    expect(oversizedHeader.status).toBe(400);
+    expect(oversizedHeader.body).toContain('too large');
+
+    const oversizedStream = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        let settled = false;
+        let gotResponse = false;
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path: '/v1/run',
+            method: 'POST',
+            headers: {
+              host: `127.0.0.1:${server.port}`,
+              'x-browserpaw-token': getBridgeToken(),
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+              connection: 'close',
+            },
+          },
+          (res) => {
+            gotResponse = true;
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              req.destroy();
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            };
+            res.once('end', finish);
+            res.once('close', finish);
+          },
+        );
+        req.on('error', (err) => {
+          if (!settled && !gotResponse) reject(err);
+        });
+        const chunk = Buffer.alloc(256 * 1024, 'a');
+        let written = 0;
+        const pump = () => {
+          while (!settled && !gotResponse && !req.destroyed && written < 32) {
+            written += 1;
+            if (!req.write(chunk)) {
+              req.once('drain', pump);
+              return;
+            }
+          }
+          if (!settled && !gotResponse && !req.destroyed) {
+            req.end(Buffer.alloc(16, 'a'));
+          }
+        };
+        pump();
+      },
+    );
+    expect(oversizedStream.status).toBe(400);
+    expect(oversizedStream.body).toContain('too large');
+  });
+
+  it('registers a request before lock resolution so cancel and restart observe it in flight', async () => {
+    const requestId = randomUUID();
+    let entered!: () => void;
+    let release!: (value: unknown) => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<unknown>((resolve) => {
+      release = resolve;
+    });
+    extensionCall.mockImplementationOnce(async () => {
+      entered();
+      return gate;
+    });
+    dispatch.mockClear();
+    const run = post(['window', 'close', '5'], requestId);
+    try {
+      await started;
+      const statusResponse = await fetch(
+        `http://127.0.0.1:${server.port}/v1/requests/${requestId}`,
+        { headers: { 'x-browserpaw-token': getBridgeToken() } },
+      );
+      expect(statusResponse.status).toBe(200);
+      expect(await statusResponse.json()).toMatchObject({ requestId, stage: 'dispatching' });
+
+      const restart = await fetch(`http://127.0.0.1:${server.port}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(restart.status).toBe(409);
+
+      const cancel = await fetch(`http://127.0.0.1:${server.port}/v1/cancel`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-browserpaw-token': getBridgeToken() },
+        body: JSON.stringify({ requestId }),
+      });
+      expect(cancel.status).toBe(200);
+      expect(await cancel.json()).toMatchObject({ cancelled: true });
+    } finally {
+      release(
+        extensionPayload({ browserInstanceId: 'browser-1', windows: [{ windowId: 5, tabs: [] }] }),
+      );
+    }
+    const runResponse = await run;
+    expect(runResponse.status).toBe(499);
+    expect(dispatch).not.toHaveBeenCalled();
+    const after = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${requestId}`, {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(after.status).toBe(404);
+  });
+
+  it('accepts a Host header without :80 when the server listens on port 80', async () => {
+    const realPort = server.port!;
+    const addressSpy = jest
+      .spyOn((server as unknown as { server: http.Server }).server, 'address')
+      .mockReturnValue({ address: '127.0.0.1', family: 'IPv4', port: 80 } as never);
+    const statusFor = (hostHeader: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: realPort,
+            path: '/ping',
+            method: 'GET',
+            headers: { host: hostHeader },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+    try {
+      expect(await statusFor('127.0.0.1')).toBe(200);
+      expect(await statusFor('127.0.0.1:80')).toBe(200);
+      expect(await statusFor('evil.example')).toBe(403);
+    } finally {
+      addressSpy.mockRestore();
+    }
+  });
+});

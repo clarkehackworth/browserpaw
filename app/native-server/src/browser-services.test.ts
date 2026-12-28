@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { CURRENT_VERSION, TOOL_NAMES, type CallToolResult } from 'chrome-mcp-shared';
 import { createBrowserServices } from './browser-services';
 import { BrowserSkillStore } from './browser-skills';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
@@ -19,6 +19,41 @@ describe('Native task and skill entry points', () => {
   });
   const data = (value: { content: Array<{ type: string; text?: string }> }) =>
     JSON.parse(value.content[0].text!);
+
+  it('accepts task domain flags through the Native service schema', async () => {
+    const call = jest.fn();
+    const service = createBrowserServices(call, root);
+    const result = await service.execute('chrome_task', {
+      action: 'start',
+      name: 'scoped-task',
+      allowDomains: ['example.test'],
+      denyDomains: ['admin.example.test'],
+    });
+    expect(data(result).task.policy).toEqual({
+      allowDomains: ['example.test'],
+      denyDomains: ['admin.example.test'],
+    });
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each(['run', 'validate'])(
+    'rejects existing tab selection for a skill %s before opening a page',
+    async (action) => {
+      const call = jest.fn();
+      const service = createBrowserServices(call, root);
+      const result = await service.execute('chrome_skill', {
+        action,
+        id: 'example-read',
+        tabId: 9,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        code: 'unsupported_skill_context',
+        requestDispatched: false,
+      });
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['open-with-id', 'open-without-id', 'step'])(
     'keeps unknown delivery and non-text content through skill validation (%s)',
@@ -126,6 +161,71 @@ describe('Native task and skill entry points', () => {
     }
   });
 
+  it('suspends bundled refresh during setup while preserving local records and resumes afterward', async () => {
+    const hostDirectory = path.join(root, 'host');
+    const bundle = path.join(hostDirectory, 'recipes');
+    const marker = path.join(hostDirectory, 'host-version.txt');
+    const pending = path.join(hostDirectory, 'host-sync-pending');
+    fs.mkdirSync(bundle, { recursive: true });
+    fs.writeFileSync(marker, CURRENT_VERSION);
+    const bundledDefinition = JSON.parse(
+      fs.readFileSync(
+        path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes/mdn-search.json'),
+        'utf8',
+      ),
+    );
+    fs.writeFileSync(path.join(bundle, 'mdn-search.json'), JSON.stringify(bundledDefinition));
+    const service = createBrowserServices(jest.fn(), root, bundle);
+    await service.skills.propose({
+      ...bundledDefinition,
+      id: 'local-mdn-search',
+      source: { ...bundledDefinition.source, type: 'agent' },
+      outputSchema: DOM_EXTRACTION_OUTPUT_SCHEMA,
+      steps: [
+        createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+      ],
+    });
+    await service.execute('chrome_skill', { action: 'list' });
+    expect(
+      data(await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' })),
+    ).toMatchObject({ status: 'candidate', definition: { id: 'mdn-search' } });
+
+    const invalidate = jest.spyOn(service.skills, 'invalidateBundledSkills');
+    fs.writeFileSync(pending, 'pending\n');
+    fs.writeFileSync(path.join(bundle, 'future.json'), 'invalid while updating');
+    expect(await service.execute('chrome_skill', { action: 'list' })).toMatchObject({
+      isError: false,
+      structuredContent: { skills: [], warnings: [{ code: 'bundled_skills_sync_pending' }] },
+    });
+    const local = await service.execute('chrome_skill', { action: 'get', id: 'local-mdn-search' });
+    expect(data(local)).toMatchObject({ id: 'local-mdn-search' });
+    expect(invalidate).toHaveBeenCalled();
+
+    fs.rmSync(pending);
+    fs.writeFileSync(marker, '5.0.0');
+    expect(
+      await service.execute('chrome_skill', {
+        action: 'find',
+        url: 'https://developer.mozilla.org',
+      }),
+    ).toMatchObject({
+      structuredContent: { warnings: [{ code: 'bundled_skills_version_mismatch' }] },
+    });
+    fs.rmSync(path.join(bundle, 'future.json'));
+    fs.writeFileSync(
+      path.join(bundle, 'mdn-search.json'),
+      JSON.stringify({
+        ...bundledDefinition,
+        description: 'Refreshed bundled definition',
+      }),
+    );
+    fs.writeFileSync(marker, CURRENT_VERSION);
+    await service.execute('chrome_skill', { action: 'list' });
+    expect(
+      data(await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' })),
+    ).toMatchObject({ definition: { description: 'Refreshed bundled definition' } });
+  });
+
   it('uses canonical recipes when source and dist recipe directories are absent', async () => {
     const exists = fs.existsSync;
     const unavailable = new Set([
@@ -138,7 +238,12 @@ describe('Native task and skill entry points', () => {
     try {
       const service = createBrowserServices(jest.fn(), root);
       const bundled = data(
-        await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' }),
+        await service.execute('chrome_skill', {
+          action: 'get',
+          id: 'mdn-search',
+          tabId: 5,
+          frameId: 0,
+        }),
       );
       expect(bundled.definition.id).toBe('mdn-search');
     } finally {
@@ -287,29 +392,23 @@ describe('Native task and skill entry points', () => {
     expect(opened.task.currentTabId).toBe(9);
     await expect(service.tasks.callTool(taskId, 'chrome_read_dom', { tabId: 8 })).rejects.toThrow();
     await service.tasks.callTool(taskId, 'chrome_read_dom', { tabId: 9 });
-    expect(call).toHaveBeenCalledWith(
-      'chrome_read_dom',
-      expect.objectContaining({ tabId: 9 }),
-      undefined,
-      expect.any(AbortSignal),
-    );
+    const readDom = call.mock.calls.find(([name]) => name === 'chrome_read_dom');
+    expect(readDom?.[1]).toMatchObject({ tabId: 9 });
+    expect((readDom as unknown as unknown[] | undefined)?.[2]).toBeUndefined();
+    expect((readDom as unknown as unknown[] | undefined)?.[3]).toBeInstanceOf(AbortSignal);
     const finished = await service.execute('chrome_task', { action: 'finish', taskId });
     expect(finished.isError).toBe(false);
-    expect(call).toHaveBeenCalledWith(
-      'chrome_close_tabs',
-      expect.objectContaining({
-        tabIds: [9],
-        expectedTabs: [
-          {
-            tabId: 9,
-            documentId: 'task-doc',
-            browserInstanceId: 'browser-1',
-          },
-        ],
-      }),
-      undefined,
-      undefined,
-    );
+    const closeTabs = call.mock.calls.find(([name]) => name === 'chrome_close_tabs');
+    expect(closeTabs?.[1]).toMatchObject({
+      tabIds: [9],
+      expectedTabs: [
+        {
+          tabId: 9,
+          documentId: 'task-doc',
+          browserInstanceId: 'browser-1',
+        },
+      ],
+    });
     expect(call.mock.calls.filter(([name]) => name === 'chrome_close_tabs')).toHaveLength(1);
   });
 
@@ -420,5 +519,27 @@ describe('Native task and skill entry points', () => {
     expect(parsed.version).toBe(1);
     expect(parsed.hash).toBe(hash);
     expect(parsed.definitionHash).toBeUndefined();
+  });
+
+  it('loads one bundled skill by id without scanning every recipe file', async () => {
+    const service = createBrowserServices(jest.fn(), root);
+    const readdir = jest.spyOn(fs, 'readdirSync');
+    try {
+      const bundled = data(
+        await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' }),
+      );
+      expect(bundled.definition.id).toBe('mdn-search');
+      expect(readdir).not.toHaveBeenCalled();
+    } finally {
+      readdir.mockRestore();
+    }
+  });
+
+  it('enforces exact TOOL_NAMES.NATIVE handler closure and rejects browser tool names', async () => {
+    const service = createBrowserServices(jest.fn(), root);
+    expect(new Set(service.supportedTools)).toEqual(new Set(Object.values(TOOL_NAMES.NATIVE)));
+    await expect(
+      service.execute(TOOL_NAMES.BROWSER.NAVIGATE, { url: 'https://example.com' }),
+    ).rejects.toThrow(`Unknown Native browser service: ${TOOL_NAMES.BROWSER.NAVIGATE}`);
   });
 });

@@ -45,76 +45,42 @@ describe('DoctorTool buildId and verbose reporting', () => {
     expect(payload.buildId).toBeUndefined();
   });
 
-  it('reports Native-authoritative Jev mode and confirms its extension mirror', async () => {
-    const state = { activeMode: 'remote', revision: 9, disabledReason: null, changedAt: 1234 };
-    vi.mocked(chrome.storage.local.get).mockResolvedValue({ jevModeState: state });
-    globalThis.fetch = vi.fn(
-      async (url) =>
-        ({
-          ok: true,
-          json: async () => (String(url).endsWith('/jev/mode-state') ? state : {}),
-        }) as Response,
-    );
+  it('reports when the popup pauses Agent Control', async () => {
+    vi.mocked(chrome.storage.session.get).mockResolvedValue({ agentControlEnabled: false });
+    const result = await doctorTool.execute({ verbose: true });
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text).agentControlEnabled).toBe(false);
+  });
 
-    const result = JSON.parse((await doctorTool.execute({ verbose: true })).content[0].text);
-    expect(result.jev).toMatchObject({
-      confirmed: true,
-      activeMode: 'remote',
-      backend: 'TypeSafe Jev',
-      revision: 9,
-      disabledReason: null,
-      mirrorMatches: true,
+  it('reports persistent pause even when the session permits tools', async () => {
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({ agentPausePersistent: true });
+    const result = await doctorTool.execute({});
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      agentControlEnabled: false,
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'Agent Automation Switch',
+          detail: expect.stringContaining('Paused across browser restarts'),
+        }),
+      ]),
     });
   });
 
-  it('preserves automatic-off reason without treating off as unhealthy', async () => {
-    const state = {
-      activeMode: 'off',
-      revision: 10,
-      disabledReason: 'invalid_response',
-      changedAt: 2345,
-    };
-    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => state }) as Response);
-    const result = JSON.parse((await doctorTool.execute({ verbose: true })).content[0].text);
-    expect(result.jev).toMatchObject({
-      confirmed: true,
-      activeMode: 'off',
-      disabledReason: 'invalid_response',
-      mirrorMatches: false,
-    });
-    expect(result.healthy).toBe(true);
-  });
-
-  it('detects a stale requested-mode mirror even when effective mode and revision match', async () => {
-    const state = {
-      activeMode: 'off',
-      requestedMode: 'remote',
-      retryAfter: 30000,
-      revision: 11,
-      disabledReason: 'timeout',
-      changedAt: 2345,
-    };
+  it('leaves diagnostics available when the stored policy is invalid', async () => {
     vi.mocked(chrome.storage.local.get).mockResolvedValue({
-      jevModeState: { ...state, requestedMode: 'off', retryAfter: null },
+      agentSitePolicy: { mode: 'allowlist', hosts: ['https://example.test'] },
     });
-    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => state }) as Response);
-    const result = JSON.parse((await doctorTool.execute({ verbose: true })).content[0].text);
-    expect(result.jev).toMatchObject({
-      requestedMode: 'remote',
-      retryAfter: 30000,
-      mirrorMatches: false,
+    const result = await doctorTool.execute({});
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      agentControlEnabled: false,
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'Agent Automation Switch',
+          detail: expect.stringContaining('Unavailable'),
+        }),
+      ]),
     });
-  });
-
-  it('does not report cached remote mode as confirmed when Native state cannot be read', async () => {
-    vi.mocked(chrome.storage.local.get).mockResolvedValue({
-      jevModeState: { activeMode: 'remote', revision: 9 },
-    });
-    globalThis.fetch = vi.fn(async (url) => {
-      if (String(url).endsWith('/jev/mode-state')) throw new Error('unavailable');
-      return { ok: true } as Response;
-    });
-    const result = JSON.parse((await doctorTool.execute({ verbose: true })).content[0].text);
-    expect(result.jev).toEqual({ confirmed: false });
   });
 });

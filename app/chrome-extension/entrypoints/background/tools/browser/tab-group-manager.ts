@@ -417,11 +417,26 @@ export class TabGroupManager {
 
         const createdTabId = tab.id;
         const tabUrl = tab.url || (tab as any).pendingUrl || '';
+        const isBrowserNewTabPage =
+          tab.title === 'New Tab' ||
+          tab.title === '新标签页' ||
+          /^(chrome|edge|chrome-search):\/\//i.test(tabUrl.trim());
         const isNewTab =
           isNewTabUrl(tabUrl) ||
           tab.title === 'New Tab' ||
           tab.title === '新标签页' ||
           (!tab.url && !(tab as any).pendingUrl);
+
+        // Inherit agent ownership synchronously when a confirmed agent tab opens a child
+        // popup (target="_blank" / window.open), even if its initial URL is empty or about:blank.
+        // Browser new-tab pages remain excluded so user Ctrl+T tabs are still ejected.
+        if (
+          typeof tab.openerTabId === 'number' &&
+          !isBrowserNewTabPage &&
+          this.agentTabIds.has(tab.openerTabId)
+        ) {
+          this.registerAgentTab(createdTabId);
+        }
 
         // When agent tab creation is in progress, skip immediate ungrouping to prevent premature ejection.
         // NEVER confer ownership here based on timing alone! Concurrent user tabs opened at this moment
@@ -436,7 +451,7 @@ export class TabGroupManager {
           const isAgentManaged = await this.isAgentGroup(rawGroupId);
           if (isAgentManaged) {
             const isAgent = this.agentTabIds.has(createdTabId);
-            if (!isAgent || isNewTab) {
+            if (!isAgent || isBrowserNewTabPage) {
               console.log(
                 `[TabGroupManager] User opened tab ${createdTabId} in window ${tab.windowId}. Ejecting from agent tab group ${rawGroupId}.`,
               );
@@ -744,6 +759,9 @@ export class TabGroupManager {
               for (const tid of residueIds) {
                 this.agentTabIds.delete(tid);
               }
+              if (chrome.tabs.ungroup && residueIds.length > 0) {
+                await chrome.tabs.ungroup(residueIds).catch(() => {});
+              }
               try {
                 await chrome.tabs.remove(residueIds);
               } catch {}
@@ -772,6 +790,34 @@ export class TabGroupManager {
     }
 
     return removedCount;
+  }
+
+  /**
+   * Ungroups closing agent-managed tabs before chrome.tabs.remove so Chrome
+   * dissolves the group instead of saving it as a closed Saved Tab Group.
+   */
+  public async detachManagedTabsBeforeClose(tabIds: number[]): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.tabs?.ungroup || tabIds.length === 0) return;
+    await this.ensureStorageLoaded();
+    const toUngroup: number[] = [];
+    for (const tid of tabIds) {
+      try {
+        const tab = await chrome.tabs.get(tid);
+        const gid = (tab as { groupId?: number })?.groupId;
+        if (
+          typeof gid === 'number' &&
+          gid > 0 &&
+          (this.agentTabIds.has(tid) || (await this.isAgentGroup(gid)))
+        ) {
+          toUngroup.push(tid);
+        }
+      } catch {
+        // Tab may already be closing.
+      }
+    }
+    if (toUngroup.length > 0) {
+      await chrome.tabs.ungroup(toUngroup).catch(() => {});
+    }
   }
 
   /**
@@ -806,6 +852,10 @@ export class TabGroupManager {
       if (tabsToClose.length > 0) {
         for (const tid of tabsToClose) {
           this.agentTabIds.delete(tid);
+        }
+        // Ungroup before closing so Chrome does not archive ephemeral agent groups into Saved Tab Groups.
+        if (chrome.tabs.ungroup) {
+          await chrome.tabs.ungroup(tabsToClose).catch(() => {});
         }
         await chrome.tabs.remove(tabsToClose);
       }

@@ -1,4 +1,12 @@
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import {
+  diagnosticJsonWithinBudget,
+  truncateDiagnosticText,
+  utf8Bytes,
+} from '@/utils/diagnostic-budget';
+import { isErrorLevel, matchesPattern } from './console-shared';
+import { sanitizeText, sanitizeValue } from '@/utils/output-sanitizer';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 /**
  * ConsoleBuffer - Persistent console log buffer manager
@@ -9,6 +17,25 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
 const DEFAULT_MAX_BUFFER_MESSAGES = 2000;
 const DEFAULT_MAX_BUFFER_EXCEPTIONS = 500;
+const MAX_MESSAGE_BYTES = 768 * 1024;
+const MAX_EXCEPTION_BYTES = 256 * 1024;
+const MAX_CONSOLE_TEXT_BYTES = 8 * 1024;
+const MAX_STACK_BYTES = 16 * 1024;
+const MAX_PREVIEW_ARGS = 16;
+const MAX_PREVIEW_FIELD_BYTES = 1024;
+const MAX_REDACTION_INPUT_CHARS = 16 * 1024;
+
+function redactConsoleText(text: string): string {
+  // Bound the input before running the sanitizer; entries are already clipped to
+  // MAX_CONSOLE_TEXT_BYTES, but streamed events may arrive longer.
+  const bounded =
+    text.length > MAX_REDACTION_INPUT_CHARS ? text.slice(0, MAX_REDACTION_INPUT_CHARS) : text;
+  return sanitizeText(bounded).text;
+}
+
+function redactConsoleValue(value: unknown): unknown {
+  return sanitizeValue(value).value;
+}
 
 export interface BufferedConsoleMessage {
   timestamp: number;
@@ -19,6 +46,7 @@ export interface BufferedConsoleMessage {
   url?: string;
   lineNumber?: number;
   stackTrace?: unknown;
+  truncated?: true;
 }
 
 export interface BufferedConsoleException {
@@ -28,23 +56,26 @@ export interface BufferedConsoleException {
   lineNumber?: number;
   columnNumber?: number;
   stackTrace?: unknown;
+  truncated?: true;
 }
 
 interface TabConsoleBufferState {
   tabId: number;
   tabUrl: string;
+  // Raw (un-scrubbed) URL of the last observed navigation. Only used to detect
+  // real URL changes for opaque origins; never emitted.
+  lastUrl: string;
   tabTitle: string;
-  hostname: string;
+  origin: string;
   captureStartTime: number;
-  messages: BufferedConsoleMessage[];
-  exceptions: BufferedConsoleException[];
-  droppedMessageCount: number;
-  droppedExceptionCount: number;
+  messages: ConsoleEntries<BufferedConsoleMessage>;
+  exceptions: ConsoleEntries<BufferedConsoleException>;
 }
 
 export interface ConsoleBufferReadOptions {
   pattern?: RegExp;
   onlyErrors?: boolean;
+  levels?: string[];
   limit?: number;
   includeExceptions?: boolean;
 }
@@ -67,23 +98,76 @@ export interface ConsoleBufferReadResult {
   droppedExceptionCount: number;
 }
 
-function extractHostname(url?: string): string {
+class ConsoleEntries<Entry extends { truncated?: true }> {
+  private readonly entries = new Map<number, { entry: Entry; bytes: number }>();
+  private sequence = 0;
+  private bytes = 0;
+  droppedCount = 0;
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes: number,
+  ) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  push(entry: Entry): void {
+    const bytes = utf8Bytes(JSON.stringify(entry));
+    if (bytes > this.maxBytes) {
+      this.droppedCount++;
+      return;
+    }
+    this.entries.set(this.sequence++, { entry, bytes });
+    this.bytes += bytes;
+    while (this.size > this.maxEntries || this.bytes > this.maxBytes) {
+      const oldest = this.entries.entries().next().value;
+      if (!oldest) break;
+      this.entries.delete(oldest[0]);
+      this.bytes -= oldest[1].bytes;
+      this.droppedCount++;
+    }
+  }
+
+  read(): Entry[] {
+    return Array.from(this.entries.values(), ({ entry }) => entry);
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.sequence = 0;
+    this.bytes = 0;
+    this.droppedCount = 0;
+  }
+}
+
+function extractOrigin(url?: string): string {
   if (!url) return '';
   try {
-    return new URL(url).hostname;
+    return new URL(url).origin;
   } catch {
     return '';
   }
 }
 
-function isErrorLevel(level?: string): boolean {
-  const normalized = (level || '').toLowerCase();
-  return normalized === 'error' || normalized === 'assert';
-}
-
-function matchesPattern(pattern: RegExp, text: string): boolean {
-  pattern.lastIndex = 0;
-  return pattern.test(text);
+/**
+ * Decide whether a tab update means the captured buffer belongs to a different
+ * document. Opaque origins (origin === 'null', e.g. data:/blob: pages) must be
+ * compared by their raw URL, not the scrubbed `tabUrl` output; otherwise a URL
+ * carrying `?token=` is scrubbed for output and appears "new" on every update,
+ * wiping the buffer on each event.
+ */
+export function shouldClearConsoleBufferOnNavigation(args: {
+  nextOrigin: string;
+  nextUrl: string;
+  currentOrigin: string;
+  lastUrl: string;
+}): boolean {
+  return (
+    args.nextOrigin !== args.currentOrigin ||
+    (args.nextOrigin === 'null' && args.nextUrl !== args.lastUrl)
+  );
 }
 
 function formatConsoleArgs(args: unknown[]): string {
@@ -91,14 +175,14 @@ function formatConsoleArgs(args: unknown[]): string {
 
   return args
     .map((arg: unknown) => {
-      const a = arg as Record<string, unknown>;
-      if (a.type === 'string') return (a.value as string) || '';
-      if (a.type === 'number') return String(a.value ?? '');
-      if (a.type === 'boolean') return String(a.value ?? '');
-      if (a.type === 'object') return (a.description as string) || '[Object]';
-      if (a.type === 'undefined') return 'undefined';
-      if (a.type === 'function') return (a.description as string) || '[Function]';
-      return (a.description as string) || (a.value as string) || String(arg);
+      const preview = arg as Record<string, unknown>;
+      if (preview.type === 'string') return safeString(preview.value);
+      if (preview.type === 'number' || preview.type === 'boolean')
+        return String(preview.value ?? '');
+      if (preview.type === 'object') return safeString(preview.description) || '[Object]';
+      if (preview.type === 'undefined') return 'undefined';
+      if (preview.type === 'function') return safeString(preview.description) || '[Function]';
+      return safeString(preview.description) || safeString(preview.value);
     })
     .join(' ');
 }
@@ -106,22 +190,51 @@ function formatConsoleArgs(args: unknown[]): string {
 /**
  * Extract safe preview data from CDP RemoteObject, discarding objectId to prevent memory leaks
  */
-function extractArgPreview(arg: unknown): unknown {
-  const a = arg as Record<string, unknown>;
-  if (!a || typeof a !== 'object') return arg;
+function extractArgPreviews(rawArgs: unknown[]): {
+  args: Record<string, unknown>[];
+  truncated: boolean;
+} {
+  let truncated = rawArgs.length > MAX_PREVIEW_ARGS;
+  const args = rawArgs.slice(0, MAX_PREVIEW_ARGS).map((argument) => {
+    const source = (argument ?? {}) as Record<string, unknown>;
+    const preview: Record<string, unknown> = {};
+    for (const field of [
+      'type',
+      'value',
+      'unserializableValue',
+      'description',
+      'subtype',
+      'className',
+    ]) {
+      const value = source[field];
+      if (typeof value === 'string') {
+        const clipped = truncateDiagnosticText(value, MAX_PREVIEW_FIELD_BYTES);
+        preview[field] = clipped;
+        truncated ||= clipped !== value;
+      } else if (value !== undefined) {
+        if (diagnosticJsonWithinBudget(value, MAX_PREVIEW_FIELD_BYTES)) preview[field] = value;
+        else truncated = true;
+      }
+    }
+    return preview;
+  });
+  return { args, truncated };
+}
 
-  // Retain only safe fields, discard objectId
-  const preview: Record<string, unknown> = {
-    type: a.type,
-  };
-
-  if ('value' in a) preview.value = a.value;
-  if ('unserializableValue' in a) preview.unserializableValue = a.unserializableValue;
-  if ('description' in a) preview.description = a.description;
-  if ('subtype' in a) preview.subtype = a.subtype;
-  if ('className' in a) preview.className = a.className;
-
-  return preview;
+function boundEntry<Entry extends BufferedConsoleMessage | BufferedConsoleException>(
+  entry: Entry,
+): Entry {
+  const text = truncateDiagnosticText(entry.text, MAX_CONSOLE_TEXT_BYTES);
+  const url =
+    entry.url === undefined ? undefined : truncateDiagnosticText(entry.url, MAX_CONSOLE_TEXT_BYTES);
+  if (text !== entry.text || url !== entry.url) entry.truncated = true;
+  entry.text = text;
+  entry.url = url;
+  if (entry.stackTrace && !diagnosticJsonWithinBudget(entry.stackTrace, MAX_STACK_BYTES)) {
+    delete entry.stackTrace;
+    entry.truncated = true;
+  }
+  return entry;
 }
 
 function safeTimestamp(value: unknown): number {
@@ -153,6 +266,9 @@ class ConsoleBuffer {
     chrome.debugger.onEvent.addListener(this.handleDebuggerEvent.bind(this));
     chrome.debugger.onDetach.addListener(this.handleDebuggerDetach.bind(this));
     chrome.tabs.onRemoved.addListener(this.handleTabRemoved.bind(this));
+    chrome.tabs.onReplaced?.addListener((_addedTabId, removedTabId) => {
+      this.handleTabRemoved(removedTabId);
+    });
     chrome.tabs.onUpdated.addListener(this.handleTabUpdated.bind(this));
   }
 
@@ -208,13 +324,11 @@ class ConsoleBuffer {
     const state = this.buffers.get(tabId);
     if (!state) return null;
 
-    const clearedMessages = state.messages.length;
-    const clearedExceptions = state.exceptions.length;
+    const clearedMessages = state.messages.size;
+    const clearedExceptions = state.exceptions.size;
 
-    state.messages.length = 0;
-    state.exceptions.length = 0;
-    state.droppedMessageCount = 0;
-    state.droppedExceptionCount = 0;
+    state.messages.clear();
+    state.exceptions.clear();
     state.captureStartTime = Date.now();
 
     console.log(
@@ -232,22 +346,30 @@ class ConsoleBuffer {
     const state = this.buffers.get(tabId);
     if (!state) return null;
 
-    const { pattern, onlyErrors = false, limit, includeExceptions = true } = options;
+    const { pattern, onlyErrors = false, levels, limit, includeExceptions = true } = options;
 
-    const totalBufferedMessages = state.messages.length;
-    const totalBufferedExceptions = state.exceptions.length;
+    const totalBufferedMessages = state.messages.size;
+    const totalBufferedExceptions = state.exceptions.size;
 
     // Filter messages
-    let messages = state.messages;
+    let messages = state.messages.read();
     if (onlyErrors) {
       messages = messages.filter((m) => isErrorLevel(m.level));
+    }
+    if (levels?.length) {
+      messages = messages.filter((m) => {
+        const level = (m.level || '').toLowerCase();
+        return levels.some((candidate) =>
+          candidate === 'warn' ? level === 'warning' || level === 'warn' : candidate === level,
+        );
+      });
     }
     if (pattern) {
       messages = messages.filter((m) => matchesPattern(pattern, m.text || ''));
     }
 
     // Sort by timestamp
-    messages = [...messages].sort((a, b) => a.timestamp - b.timestamp);
+    messages.sort((a, b) => a.timestamp - b.timestamp);
 
     // Apply limit
     let messageLimitReached = false;
@@ -262,11 +384,11 @@ class ConsoleBuffer {
     // Filter exceptions
     let exceptions: BufferedConsoleException[] = [];
     if (includeExceptions) {
-      exceptions = state.exceptions;
+      exceptions = state.exceptions.read();
       if (pattern) {
         exceptions = exceptions.filter((e) => matchesPattern(pattern, e.text || ''));
       }
-      exceptions = [...exceptions].sort((a, b) => a.timestamp - b.timestamp);
+      exceptions.sort((a, b) => a.timestamp - b.timestamp);
     }
 
     const now = Date.now();
@@ -285,8 +407,8 @@ class ConsoleBuffer {
       messageCount: messages.length,
       exceptionCount: exceptions.length,
       messageLimitReached,
-      droppedMessageCount: state.droppedMessageCount,
-      droppedExceptionCount: state.droppedExceptionCount,
+      droppedMessageCount: state.messages.droppedCount,
+      droppedExceptionCount: state.exceptions.droppedCount,
     };
   }
 
@@ -294,18 +416,16 @@ class ConsoleBuffer {
     const tab = await chrome.tabs.get(tabId);
     const url = tab.url || '';
     const title = tab.title || '';
-    const hostname = extractHostname(url);
 
     const state: TabConsoleBufferState = {
       tabId,
-      tabUrl: url,
-      tabTitle: title,
-      hostname,
+      tabUrl: truncateDiagnosticText(scrubUrl(url), MAX_CONSOLE_TEXT_BYTES),
+      lastUrl: url,
+      tabTitle: truncateDiagnosticText(title, MAX_CONSOLE_TEXT_BYTES),
+      origin: extractOrigin(url),
       captureStartTime: Date.now(),
-      messages: [],
-      exceptions: [],
-      droppedMessageCount: 0,
-      droppedExceptionCount: 0,
+      messages: new ConsoleEntries(DEFAULT_MAX_BUFFER_MESSAGES, MAX_MESSAGE_BYTES),
+      exceptions: new ConsoleEntries(DEFAULT_MAX_BUFFER_EXCEPTIONS, MAX_EXCEPTION_BYTES),
     };
 
     this.buffers.set(tabId, state);
@@ -331,6 +451,15 @@ class ConsoleBuffer {
   }
 
   private handleTabRemoved(tabId: number): void {
+    const pendingStart = this.starting.get(tabId);
+    if (pendingStart) {
+      void pendingStart
+        .catch(() => {})
+        .finally(() => {
+          void this.stopCapture(tabId, 'tab_closed');
+        });
+      return;
+    }
     if (!this.buffers.has(tabId)) return;
     void this.stopCapture(tabId, 'tab_closed');
   }
@@ -347,17 +476,25 @@ class ConsoleBuffer {
     const nextTitle = tab.title;
 
     if (typeof nextUrl === 'string') {
-      const nextHost = extractHostname(nextUrl);
-      // Clear buffer when origin changes
-      if (nextHost !== state.hostname) {
-        this.clear(tabId, 'domain_changed');
-        state.hostname = nextHost;
+      const nextOrigin = extractOrigin(nextUrl);
+      // Clear buffer when the origin (or, for opaque origins, the raw URL) changes.
+      if (
+        shouldClearConsoleBufferOnNavigation({
+          nextOrigin,
+          nextUrl,
+          currentOrigin: state.origin,
+          lastUrl: state.lastUrl,
+        })
+      ) {
+        this.clear(tabId, 'origin_changed');
+        state.origin = nextOrigin;
       }
-      state.tabUrl = nextUrl;
+      state.lastUrl = nextUrl;
+      state.tabUrl = truncateDiagnosticText(scrubUrl(nextUrl), MAX_CONSOLE_TEXT_BYTES);
     }
 
     if (typeof nextTitle === 'string') {
-      state.tabTitle = nextTitle;
+      state.tabTitle = truncateDiagnosticText(nextTitle, MAX_CONSOLE_TEXT_BYTES);
     }
   }
 
@@ -389,69 +526,60 @@ class ConsoleBuffer {
 
     if (method === 'Log.entryAdded' && p?.entry) {
       const entry = p.entry as Record<string, unknown>;
-      state.messages.push({
-        timestamp: safeTimestamp(entry.timestamp),
-        level: safeString(entry.level) || 'log',
-        text: safeString(entry.text),
-        source: safeString(entry.source),
-        url: safeString(entry.url),
-        lineNumber: safeNumber(entry.lineNumber),
-        stackTrace: entry.stackTrace,
-      });
-      this.trimMessages(state);
+      state.messages.push(
+        boundEntry({
+          timestamp: safeTimestamp(entry.timestamp),
+          level: safeString(entry.level) || 'log',
+          text: redactConsoleText(safeString(entry.text)),
+          source: safeString(entry.source),
+          url: scrubUrl(safeString(entry.url)),
+          lineNumber: safeNumber(entry.lineNumber),
+          stackTrace: redactConsoleValue(entry.stackTrace),
+        }),
+      );
       return;
     }
 
     if (method === 'Runtime.consoleAPICalled' && p) {
       const stackTrace = p.stackTrace as Record<string, unknown[]> | undefined;
       const callFrame = stackTrace?.callFrames?.[0] as Record<string, unknown> | undefined;
-      const rawArgs = (p.args as unknown[]) || [];
+      const { args, truncated } = extractArgPreviews(Array.isArray(p.args) ? p.args : []);
 
-      state.messages.push({
-        timestamp: safeTimestamp(p.timestamp),
-        level: safeString(p.type) || 'log',
-        text: formatConsoleArgs(rawArgs),
-        source: 'console-api',
-        url: safeString(callFrame?.url),
-        lineNumber: safeNumber(callFrame?.lineNumber),
-        stackTrace: stackTrace,
-        // Store only safe preview data to prevent memory leaks
-        args: rawArgs.map(extractArgPreview),
-      });
-      this.trimMessages(state);
+      state.messages.push(
+        boundEntry({
+          timestamp: safeTimestamp(p.timestamp),
+          level: safeString(p.type) || 'log',
+          text: redactConsoleText(formatConsoleArgs(args)),
+          source: 'console-api',
+          url: scrubUrl(safeString(callFrame?.url)),
+          lineNumber: safeNumber(callFrame?.lineNumber),
+          stackTrace: redactConsoleValue(stackTrace),
+          // Store only safe preview data to prevent memory leaks
+          args: redactConsoleValue(args) as Record<string, unknown>[],
+          ...(truncated ? { truncated: true as const } : {}),
+        }),
+      );
       return;
     }
 
     if (method === 'Runtime.exceptionThrown' && p?.exceptionDetails) {
       const exceptionDetails = p.exceptionDetails as Record<string, unknown>;
       const exception = exceptionDetails.exception as Record<string, unknown> | undefined;
-      state.exceptions.push({
-        timestamp: Date.now(),
-        text:
-          safeString(exceptionDetails.text) ||
-          safeString(exception?.description) ||
-          'Unknown exception',
-        url: safeString(exceptionDetails.url),
-        lineNumber: safeNumber(exceptionDetails.lineNumber),
-        columnNumber: safeNumber(exceptionDetails.columnNumber),
-        stackTrace: exceptionDetails.stackTrace,
-      });
-      this.trimExceptions(state);
+      state.exceptions.push(
+        boundEntry({
+          timestamp: Date.now(),
+          text: redactConsoleText(
+            safeString(exceptionDetails.text) ||
+              safeString(exception?.description) ||
+              'Unknown exception',
+          ),
+          url: scrubUrl(safeString(exceptionDetails.url)),
+          lineNumber: safeNumber(exceptionDetails.lineNumber),
+          columnNumber: safeNumber(exceptionDetails.columnNumber),
+          stackTrace: redactConsoleValue(exceptionDetails.stackTrace),
+        }),
+      );
     }
-  }
-
-  private trimMessages(state: TabConsoleBufferState): void {
-    const overflow = state.messages.length - DEFAULT_MAX_BUFFER_MESSAGES;
-    if (overflow <= 0) return;
-    state.messages.splice(0, overflow);
-    state.droppedMessageCount += overflow;
-  }
-
-  private trimExceptions(state: TabConsoleBufferState): void {
-    const overflow = state.exceptions.length - DEFAULT_MAX_BUFFER_EXCEPTIONS;
-    if (overflow <= 0) return;
-    state.exceptions.splice(0, overflow);
-    state.droppedExceptionCount += overflow;
   }
 
   private async stopCapture(tabId: number, reason: string): Promise<void> {

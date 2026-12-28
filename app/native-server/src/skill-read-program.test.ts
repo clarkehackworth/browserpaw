@@ -18,11 +18,29 @@ type JsonObject = Record<string, any>;
 
 const recipeRoot = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
 const publishedIds = [
+  'arxiv-paper-search',
+  'bilibili-popular-videos',
+  'bilibili-video-detail',
+  'douban-subject-search',
+  'github-issue-thread',
   'github-releases',
+  'github-repo-readme',
+  'github-repo-search',
+  'hackernews-top-stories',
   'mdn-search',
   'npm-compare',
+  'reddit-post-read',
+  'reddit-subreddit-posts',
+  'v2ex-node-topics',
+  'v2ex-topic-read',
+  'x-profile-posts',
+  'x-post-detail',
+  'xiaohongshu-visible-search',
   'x-search-thread',
   'x-visible-thread',
+  'youtube-search-videos',
+  'youtube-video-read',
+  'zhihu-public-search',
 ];
 
 const toolResult = (value: unknown) => ({
@@ -127,6 +145,7 @@ const pageFor = (url: string) => {
 
 const executePageCode = async (code: string, page: ReturnType<typeof pageFor>) => {
   const document = {
+    querySelector: (selector: string) => (page.elements[selector] || [])[0] || null,
     querySelectorAll: (selector: string) => page.elements[selector] || [],
   };
   const fn = new Function('location', 'document', `return (async () => {${code}})();`) as (
@@ -321,6 +340,66 @@ describe('reviewed read-only programs', () => {
     expect(await store.find('https://new.example/search?q=alpha', 'extract')).toEqual([]);
   });
 
+  it('shares deep selectors across fields, recovers structural changes and reports skipped frames', () => {
+    const config = assertReadOnlyDomConfig({
+      deep: true,
+      fields: [
+        {
+          name: 'titles',
+          selector: '.old',
+          fallbackSelectors: ['h2'],
+          value: 'text',
+          multiple: true,
+        },
+        { name: 'id', selector: 'h2', value: 'attribute', attribute: 'id' },
+      ],
+    });
+    const query = jest.fn((selector: string) =>
+      selector === 'h2' ? [{ textContent: 'Heading', getAttribute: () => 'heading' }] : [],
+    );
+    const shadowRoot = { querySelectorAll: query };
+    const contentDocument = {
+      querySelectorAll: (selector: string) => (selector === '*' ? [{ shadowRoot }] : []),
+    };
+    const document = {
+      querySelectorAll: (selector: string) =>
+        selector === '*'
+          ? [
+              { localName: 'iframe', contentDocument },
+              { localName: 'iframe', contentDocument: null },
+            ]
+          : [],
+    };
+    const extract = new Function('input', 'document', 'location', DOM_EXTRACTION_PROGRAM);
+    const result = extract({ config }, document, { href: 'https://example.com/' });
+    expect(result.fields).toEqual({ titles: ['Heading'], id: 'heading' });
+    expect(result.sources.skippedFrames).toBe(1);
+    expect(query.mock.calls.filter(([selector]) => selector === 'h2')).toHaveLength(1);
+    expect(() => assertReadOnlyDomConfig({ ...config, deep: 'true' })).toThrow();
+    expect(() =>
+      assertReadOnlyDomConfig({ fields: [{ ...config.fields[0], fallbackSelectors: [null] }] }),
+    ).toThrow();
+  });
+
+  it('reads a single value without scanning past the first of many matches', async () => {
+    const page = {
+      location: { href: 'https://new.example/search?q=alpha' },
+      text: '',
+      elements: {
+        li: Array.from({ length: DOM_EXTRACTION_MAX_MATCHES + 1 }, (_, index) => ({
+          textContent: `item-${index}`,
+        })),
+      },
+    };
+    const config = { fields: [{ name: 'first', selector: 'li', value: 'text' }] };
+    const output = await executePageCode(
+      `const input = ${JSON.stringify({ config })};\n${DOM_EXTRACTION_PROGRAM}`,
+      page,
+    );
+
+    expect(output).toMatchObject({ success: true, fields: { first: 'item-0' } });
+  });
+
   it.each([
     ['prototype call', 'HTMLFormElement.prototype.requestSubmit.call(document.forms[0]);'],
     ['apply', "Reflect.apply(fetch, globalThis, ['https://new.example/write', {method:'POST'}]);"],
@@ -357,7 +436,7 @@ describe('reviewed read-only programs', () => {
     expect(browser.call).not.toHaveBeenCalled();
   });
 
-  it('loads all five reviewed programs from their actual bundle contents', async () => {
+  it('loads all reviewed programs from their actual bundle contents', async () => {
     const bundle = path.join(root, 'bundle');
     fs.mkdirSync(bundle);
     for (const id of publishedIds) {

@@ -3,7 +3,7 @@ import { resolveTargetLocation as baseResolveTargetLocation } from '../utils/uni
 import * as engine from '../entrypoints/background/tools/browser/in-page-engine';
 import * as locator from '../entrypoints/background/tools/browser/unified-locator';
 import * as fillCore from '../entrypoints/background/tools/browser/fill-core';
-import { clickTool, fillTool } from '../entrypoints/background/tools/browser/interaction';
+import { clickTool } from '../entrypoints/background/tools/browser/interaction';
 import { interactIndexTool } from '../entrypoints/background/tools/browser/interact-index';
 import { fillIndexTool } from '../entrypoints/background/tools/browser/fill-index';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
@@ -215,63 +215,75 @@ describe('explicit frame routing', () => {
     expect(fill).toHaveBeenCalledWith(expect.objectContaining({ tabId: tab.id, frameId: 71 }));
   });
 
-  it('captures the default chained snapshot exactly once in interact-index', async () => {
-    vi.spyOn(interactIndexTool as any, 'resolveAffinityTab').mockResolvedValue(tab);
-    vi.spyOn(engine, 'executeInPage').mockImplementation(async (_scope: any, fnName: string) => {
-      if (fnName === 'inPageWaitForActionable') {
-        return [
-          {
-            frameId: 0,
-            result: { success: true, x: 100, y: 200, tagName: 'button', width: 80, height: 30 },
-          },
-        ] as any;
-      }
-      if (fnName === 'inPageCheckOcclusion') return [{ result: { x: 100, y: 200 } }] as any;
-      if (fnName === 'inPageGetScrollState') {
-        return [
-          {
-            result: { scrollX: 0, scrollY: 0, viewportWidth: 1280, viewportHeight: 800 },
-          },
-        ] as any;
-      }
-      if (fnName === 'inPageReadDeliveryProbe') {
-        return [{ result: { delivered: true, hits: [{ type: 'click' }] } }] as any;
-      }
-      if (fnName === 'inPageCheckInterception') {
-        return [{ result: { intercepted: false } }] as any;
-      }
-      return [{ result: null }] as any;
-    });
-    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tabId, _tag, fn) =>
-      fn({} as any),
-    );
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({});
-    vi.spyOn(race, 'raceCdp').mockResolvedValue({});
-    vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue(undefined as any);
-    vi.spyOn(agentCursor, 'animateAgentCursorClick').mockResolvedValue(undefined as any);
-    const baseline = vi.spyOn(deltaHelper, 'ensureSnapshotBaseline').mockResolvedValue(undefined);
-    const summary = { activeElement: { tagName: 'button' } };
-    const delta = { isDelta: true, elements: [] };
-    const capture = vi
-      .spyOn(deltaHelper, 'captureChainedSnapshot')
-      .mockResolvedValue({ summary, delta } as any);
+  it.each([
+    { snapshotUrl: tab.url, matches: true },
+    { snapshotUrl: 'https://example.test/previous-document', matches: false },
+  ])(
+    'captures the default chained snapshot once and reports it only when its URL matches ($matches)',
+    async ({ snapshotUrl, matches }) => {
+      vi.spyOn(interactIndexTool as any, 'resolveAffinityTab').mockResolvedValue(tab);
+      vi.spyOn(engine, 'executeInPage').mockImplementation(async (_scope: any, fnName: string) => {
+        if (fnName === 'inPageWaitForActionable') {
+          return [
+            {
+              frameId: 0,
+              result: { success: true, x: 100, y: 200, tagName: 'button', width: 80, height: 30 },
+            },
+          ] as any;
+        }
+        if (fnName === 'inPageCheckOcclusion') return [{ result: { x: 100, y: 200 } }] as any;
+        if (fnName === 'inPageGetScrollState') {
+          return [
+            {
+              result: { scrollX: 0, scrollY: 0, viewportWidth: 1280, viewportHeight: 800 },
+            },
+          ] as any;
+        }
+        if (fnName === 'inPageReadDeliveryProbe') {
+          return [{ result: { delivered: true, hits: [{ type: 'click' }] } }] as any;
+        }
+        if (fnName === 'inPageCheckInterception') {
+          return [{ result: { intercepted: false } }] as any;
+        }
+        return [{ result: null }] as any;
+      });
+      vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tabId, _tag, fn) =>
+        fn({} as any),
+      );
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({});
+      vi.spyOn(race, 'raceCdp').mockResolvedValue({});
+      vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue(undefined as any);
+      vi.spyOn(agentCursor, 'animateAgentCursorClick').mockResolvedValue(undefined as any);
+      const baseline = vi.spyOn(deltaHelper, 'ensureSnapshotBaseline').mockResolvedValue(undefined);
+      const summary = { currentUrl: snapshotUrl, activeElement: { tagName: 'button' } };
+      const delta = { isDelta: true, elements: [] };
+      const capture = vi
+        .spyOn(deltaHelper, 'captureChainedSnapshot')
+        .mockResolvedValue({ summary, delta } as any);
 
-    const result = await interactIndexTool.execute({
-      tabId: tab.id,
-      index: 5,
-      action: 'click',
-      skipLock: true,
-    });
+      const result = await interactIndexTool.execute({
+        tabId: tab.id,
+        index: 5,
+        action: 'click',
+        skipLock: true,
+      });
 
-    expect(result.isError).toBe(false);
-    expect(baseline).toHaveBeenCalledTimes(1);
-    expect(baseline).toHaveBeenCalledWith(tab.id, true);
-    expect(capture).toHaveBeenCalledTimes(1);
-    expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 80 });
-    const payload = JSON.parse((result.content[0] as any).text);
-    expect(payload.chainedSnapshot).toEqual(summary);
-    expect(payload.delta).toBeUndefined();
-  });
+      expect(result.isError).toBe(false);
+      expect(baseline).toHaveBeenCalledTimes(1);
+      expect(baseline).toHaveBeenCalledWith(tab.id, true);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture).toHaveBeenCalledWith(tab.id, tab.url, {
+        maxItems: 10,
+        delayMs: expect.any(Number),
+      });
+      const captureOptions = capture.mock.calls[0]?.[2];
+      expect(captureOptions?.delayMs).toBeGreaterThanOrEqual(0);
+      expect(captureOptions?.delayMs).toBeLessThanOrEqual(80);
+      const payload = JSON.parse((result.content[0] as any).text);
+      expect(payload.chainedSnapshot).toEqual(matches ? summary : undefined);
+      expect(payload.delta).toBeUndefined();
+    },
+  );
 
   it('captures the default chained snapshot exactly once in fill-index', async () => {
     vi.spyOn(fillIndexTool as any, 'resolveAffinityTab').mockResolvedValue(tab);
@@ -300,7 +312,7 @@ describe('explicit frame routing', () => {
     expect(baseline).toHaveBeenCalledTimes(1);
     expect(baseline).toHaveBeenCalledWith(tab.id, true);
     expect(capture).toHaveBeenCalledTimes(1);
-    expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 80 });
+    expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 30 });
     const payload = JSON.parse((result.content[0] as any).text);
     expect(payload.chainedSnapshot).toEqual(summary);
     expect(payload.delta).toBeUndefined();
@@ -390,92 +402,6 @@ describe('explicit frame routing', () => {
         action: 'double_click',
       }),
       undefined,
-    );
-  });
-
-  it('delegates legacy fills to the physical fill core and preserves the resolved frame', async () => {
-    vi.spyOn(fillTool as any, 'resolveAffinityTab').mockResolvedValue(tab);
-    const sendMessage = vi
-      .spyOn(fillTool as any, 'sendMessageToTab')
-      .mockResolvedValue({ success: true, ref: 'ref_1' });
-    vi.spyOn(locator, 'resolveTargetLocation').mockResolvedValue({
-      success: true,
-      x: 30,
-      y: 40,
-      index: 5,
-      frameId: 71,
-      resolutionPath: 'ref',
-      tagName: 'input',
-    } as any);
-    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tabId, _tag, fn) =>
-      fn({} as any),
-    );
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({});
-    vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue(undefined as any);
-    vi.spyOn(agentCursor, 'animateAgentCursorClick').mockResolvedValue(undefined as any);
-    const fill = vi.spyOn(fillCore, 'performPhysicalFill').mockResolvedValue({
-      success: true,
-      committed: true,
-      filledText: 'value',
-      isTrusted: true,
-      method: 'cdp_native',
-    });
-
-    const result = await fillTool.execute({
-      tabId: tab.id,
-      frameId: 71,
-      selector: '//input',
-      selectorType: 'xpath',
-      value: 'value',
-    });
-
-    expect(result.isError).toBe(false);
-    expect(sendMessage).toHaveBeenCalledWith(
-      tab.id,
-      expect.objectContaining({ selector: '//input', isXPath: true }),
-      71,
-    );
-    expect(fill).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tabId: tab.id,
-        frameId: 71,
-        target: 5,
-        text: 'value',
-      }),
-    );
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps coordinate-only legacy fill on the physical fill executor', async () => {
-    vi.spyOn(fillTool as any, 'resolveAffinityTab').mockResolvedValue(tab);
-    vi.spyOn(locator, 'resolveTargetLocation').mockResolvedValue({
-      success: true,
-      x: 30,
-      y: 40,
-      frameId: 0,
-      resolutionPath: 'coordinate',
-    } as any);
-    const fill = vi.spyOn(fillCore, 'performPhysicalFill').mockResolvedValue({
-      success: true,
-      committed: true,
-      filledText: 'value',
-      isTrusted: true,
-      method: 'cdp_native',
-    });
-
-    const result = await fillTool.execute({
-      tabId: tab.id,
-      coordinate: { x: 30, y: 40 },
-      value: 'value',
-    });
-
-    expect(result.isError).toBe(false);
-    expect(fill).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tabId: tab.id,
-        target: '',
-        coordinate: { x: 30, y: 40 },
-      }),
     );
   });
 

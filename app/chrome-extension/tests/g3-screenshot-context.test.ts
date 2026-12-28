@@ -415,6 +415,21 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         const capture = vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
           data: VALID_PNG_1.split(',')[1],
         });
+        const debugCapture = vi
+          .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+          .mockImplementation(async (_id: number, method: string) => {
+            if (method === 'Page.getLayoutMetrics') {
+              return {
+                cssVisualViewport: {
+                  clientWidth: 1000,
+                  clientHeight: 900,
+                  pageX: 30,
+                  pageY: 60,
+                },
+              } as any;
+            }
+            return { data: VALID_PNG_1.split(',')[1] } as any;
+          });
 
         const res = await screenshotTool.execute({
           tabId,
@@ -431,10 +446,18 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
           expect(capture).not.toHaveBeenCalled();
         } else {
           expect(chrome.tabs.captureVisibleTab).not.toHaveBeenCalled();
-          expect(capture).toHaveBeenCalledWith(tabId, 'Page.captureScreenshot', {
-            format: 'png',
-            fromSurface: true,
-          });
+          expect(debugCapture).toHaveBeenCalledWith(
+            tabId,
+            'Page.captureScreenshot',
+            expect.objectContaining({
+              format: 'png',
+              fromSurface: true,
+              captureBeyondViewport: false,
+              clip: { x: 30, y: 60, width: 1000, height: 900, scale: 1 },
+            }),
+            1500,
+          );
+          expect(capture).not.toHaveBeenCalled();
         }
         const metadata = JSON.parse((res.content[0] as any).text);
         expect(metadata).toMatchObject({
@@ -495,76 +518,6 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
   });
 
   describe('3. Accepted ROI lossless contracts', () => {
-    it.each([false, true])(
-      'bounds the Jev first capture and rejects document drift=%s',
-      async (drift) => {
-        vi.useFakeTimers();
-        try {
-          const url = 'https://example.com/vision';
-          const scroll = { scrollX: 0, scrollY: 0, viewportWidth: 1000, viewportHeight: 1000 };
-          let scrollProbes = 0;
-          vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(async (_target, name) => {
-            if (name === 'inPageGetScrollState') scrollProbes++;
-            return [
-              {
-                documentId: drift && scrollProbes > 1 ? 'replaced-document' : 'vision-document',
-                result:
-                  name === 'inPageGetScrollState'
-                    ? scroll
-                    : { url, title: 'Vision', activeInputs: [], alerts: [] },
-              },
-            ] as any;
-          });
-          vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
-            fn(),
-          );
-          vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async (_id, method) => {
-            if (method === 'Page.getLayoutMetrics') {
-              return { cssVisualViewport: { clientWidth: 1000, clientHeight: 1000 } };
-            }
-            return new Promise(() => {});
-          });
-          (chrome as any).debugger = { sendCommand: vi.fn(() => new Promise(() => {})) };
-          vi.spyOn(screenshotTool as any, 'injectScreenshotHelper').mockResolvedValue(undefined);
-          vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockImplementation(
-            async (_id: number, msg: any) =>
-              msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS
-                ? {
-                    ...scroll,
-                    totalWidth: 1000,
-                    totalHeight: 1000,
-                    devicePixelRatio: 1,
-                    currentScrollX: 0,
-                    currentScrollY: 0,
-                  }
-                : { success: true },
-          );
-          let settled = false;
-          const pending = screenshotTool
-            .execute({ tabId, format: 'png', _jevVision: true } as any)
-            .then((value) => {
-              settled = true;
-              return value;
-            });
-          await vi.advanceTimersByTimeAsync(2500);
-          expect(settled).toBe(true);
-          const result = await pending;
-          expect(screenshotTool.captureTabPngWithRetry).toHaveBeenCalledTimes(1);
-          if (drift) {
-            expect(result.isError).toBe(true);
-            expect(JSON.stringify(result)).toContain('Document changed during screenshot capture');
-            return;
-          }
-          expect(result.isError, JSON.stringify(result)).toBeFalsy();
-          const metadata = JSON.parse((result.content[0] as any).text);
-          expect(metadata.cdpCaptureWarning).toContain('1500ms');
-          expect(screenshotContextManager.getVisionFrame(metadata.visionFrame.id)).toBeDefined();
-        } finally {
-          vi.useRealTimers();
-        }
-      },
-    );
-
     it.each([
       { active: false, stalledRetry: false },
       { active: true, stalledRetry: false },
@@ -649,6 +602,9 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
       const capture = vi
         .spyOn(cdpSessionManager, 'sendDebuggerCommand')
         .mockImplementation(async (_id, method, _params, timeoutMs) => {
+          if (method === 'Page.startScreencast' || method === 'Page.stopScreencast') {
+            return {};
+          }
           if (method !== 'Page.captureScreenshot') {
             throw new Error(`Unexpected method: ${method}`);
           }
@@ -665,7 +621,12 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
 
       expect(response.isError).toBeFalsy();
       expect(captures).toBe(2);
-      expect(capture.mock.calls[1][3]).toBe(5000);
+      const screenshotCalls = capture.mock.calls.filter(
+        ([, method]) => method === 'Page.captureScreenshot',
+      );
+      expect(screenshotCalls).toHaveLength(2);
+      expect(screenshotCalls[0][3]).toBe(1500);
+      expect(screenshotCalls[1][3]).toBe(5000);
       expect(metadata.cdpCaptureWarmupRetry).toBe(true);
       expect(metadata.cdpCaptureWarning).toBeUndefined();
     });
@@ -691,13 +652,6 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         accepted: true,
         width: 300,
         height: 128,
-      },
-      {
-        label: 'rejected ROI fallback',
-        args: { region: { x0: 100, y0: 50, x1: NaN, y1: 650 } },
-        accepted: false,
-        width: 1429,
-        height: 804,
       },
     ])('uses accepted results.roi for $label', async ({ args, accepted, width, height }) => {
       vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
@@ -737,8 +691,33 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
       }
     });
 
+    it('rejects a non-finite ROI cleanly instead of silently falling back to a full viewport', async () => {
+      vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
+        fn(),
+      );
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(
+        async (_id, method, _params: any) => {
+          if (method === 'Page.getLayoutMetrics') {
+            return {
+              cssVisualViewport: { clientWidth: 1600, clientHeight: 900, pageX: 0, pageY: 0 },
+            };
+          }
+          return {} as any;
+        },
+      );
+
+      const res = await screenshotTool.execute({
+        tabId,
+        format: 'png',
+        region: { x0: 100, y0: 50, x1: NaN, y1: 650 },
+      });
+
+      expect(res.isError).toBe(true);
+      expect(String((res.content[0] as any).text)).toMatch(/finite|region/i);
+    });
+
     it.each([false, true])(
-      'disables soft budget downsampling for accepted ROI with fullPage=%s',
+      'preserves the PNG and its coordinates for accepted ROI with fullPage=%s',
       async (fullPage) => {
         lastCanvasWidth = 1400;
         lastCanvasHeight = 600;
@@ -754,15 +733,7 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
           }
           return { data: largePngBase64, mimeType: 'image/png' };
         });
-        const transport = vi.spyOn(imageUtils, 'smartCompressForTransport').mockResolvedValue({
-          dataUrl: VALID_PNG_1,
-          mimeType: 'image/png',
-          width: 1400,
-          height: 600,
-          scaleRatio: 1,
-          wasDownscaled: false,
-          byteLength: 100,
-        });
+        const transport = vi.spyOn(imageUtils, 'smartCompressForTransport');
 
         const res = await screenshotTool.execute({
           tabId,
@@ -775,10 +746,10 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
 
         expect(res.isError).toBeFalsy();
         expect(largePngBase64.length).toBeGreaterThan(450 * 1024);
-        expect(transport).toHaveBeenCalledTimes(1);
-        expect(transport.mock.calls[0][1]).toMatchObject({
-          allowDimensionScaling: false,
-          quality: 0.92,
+        expect(transport).not.toHaveBeenCalled();
+        expect(res.content.find((part) => part.type === 'image')).toMatchObject({
+          mimeType: 'image/png',
+          data: largePngBase64,
         });
         const metadata = JSON.parse((res.content[0] as any).text);
         expect(metadata.roi.width).toBe(1400);
@@ -793,71 +764,6 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         expect(mappedCenter.isDocumentSpace).toBeFalsy();
       },
     );
-  });
-
-  describe('D-21: Jev helper fallback never prepares the page', () => {
-    it('skips preparePageForCapture so the bitmap matches the layout the caller clicks', async () => {
-      vi.useFakeTimers();
-      try {
-        const url = 'https://example.com/jev-fallback';
-        const scroll = { scrollX: 0, scrollY: 0, viewportWidth: 1000, viewportHeight: 1000 };
-        const probeOrder: string[] = [];
-
-        vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(async (_target, name) => {
-          probeOrder.push(name);
-          return [
-            {
-              documentId: 'vision-document',
-              result:
-                name === 'inPageGetScrollState'
-                  ? scroll
-                  : { url, title: 'Vision', activeInputs: [], alerts: [] },
-            },
-          ] as any;
-        });
-        // Force the CDP viewport path to fail so Jev falls back to the helper capture.
-        vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
-          new Error('CDP viewport capture unavailable'),
-        );
-        vi.spyOn(screenshotTool as any, 'injectScreenshotHelper').mockResolvedValue(undefined);
-        const helperActions: string[] = [];
-        vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockImplementation(
-          async (_id: number, msg: any) => {
-            helperActions.push(msg.action);
-            return msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS
-              ? {
-                  ...scroll,
-                  totalWidth: 1000,
-                  totalHeight: 1000,
-                  devicePixelRatio: 1,
-                  currentScrollX: 0,
-                  currentScrollY: 0,
-                }
-              : { success: true };
-          },
-        );
-
-        let settled = false;
-        const pending = screenshotTool
-          .execute({ tabId, format: 'png', _jevVision: true } as any)
-          .then((value) => {
-            settled = true;
-            return value;
-          });
-        await vi.advanceTimersByTimeAsync(2500);
-        expect(settled).toBe(true);
-        const result = await pending;
-        expect(result.isError, JSON.stringify(result)).toBeFalsy();
-
-        // The viewport bitmap and the registered frame must both describe the unrestored
-        // page the caller will click, so preparation never runs and no reset is needed.
-        expect(helperActions).not.toContain(TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE);
-        expect(helperActions).not.toContain(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
-        expect(probeOrder.filter((name) => name === 'inPageGetScrollState')).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
   });
 
   describe('4. P2 maxWidth Default Clamping and Parameter Contracts', () => {

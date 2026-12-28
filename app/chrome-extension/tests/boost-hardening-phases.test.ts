@@ -120,13 +120,12 @@ describe('Phase 1: Contract & Assertion Engine Hardening', () => {
           } as any,
         ];
       }
-      if (fnName === 'inPageCheckInterception') {
+      if (fnName === 'inPageCheckOcclusion') {
         return [
           {
             result: {
-              intercepted: true,
-              description: 'div.ant-modal-mask',
-              canPierce: false,
+              reason: 'occluded',
+              occludedBy: 'div.ant-modal-mask',
             },
           } as any,
         ];
@@ -148,7 +147,8 @@ describe('Phase 1: Contract & Assertion Engine Hardening', () => {
     // Must halt and report error
     expect(res.isError).toBe(true);
     const text = (res.content[0] as any).text;
-    expect(text).toContain('intercepted by div.ant-modal-mask');
+    expect(text).toContain('occluded');
+    expect(text).toContain('div.ant-modal-mask');
   });
 
   it('supports expanded assert conditions: enabled, disabled, valid, invalid, checked, unchecked, matches', async () => {
@@ -337,6 +337,7 @@ describe('Phase 2: Modal Isolation & Selector Hardening', () => {
   it('accepts scope as an alias for selector in chrome_read_dom', async () => {
     const mockExecuteInPage = vi.spyOn(engine, 'executeInPage').mockResolvedValue([
       {
+        frameId: 0,
         result: {
           elementCount: 1,
           selectorMatched: true,
@@ -475,6 +476,7 @@ describe('Phase 2: Modal Isolation & Selector Hardening', () => {
   it('preserves scope, modalIsolated, and isConfirmationTrap in chrome_read_dom response payload', async () => {
     vi.spyOn(engine, 'executeInPage').mockResolvedValue([
       {
+        frameId: 0,
         result: {
           elementCount: 2,
           interactiveCount: 2,
@@ -643,8 +645,8 @@ describe('Phase 3: Inline Network Capture & CDP Hardening', () => {
           } as any,
         ];
       }
-      if (fnName === 'inPageCheckInterception') {
-        return [{ result: { intercepted: false } } as any];
+      if (fnName === 'inPageCheckOcclusion') {
+        return [{ result: { x: 120, y: 60 } } as any];
       }
       return [];
     });

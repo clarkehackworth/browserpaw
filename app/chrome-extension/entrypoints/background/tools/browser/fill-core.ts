@@ -1,11 +1,11 @@
-import { actionHistoryManager } from '@/utils/action-history-manager';
 import { executeInPage } from './in-page-engine';
+import type { inPageFillIndex } from './dom-indexer/inpage-interactions';
+import type { inPageVerifyInputCommitment } from './dom-indexer/input-commitment';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
   raceCdp,
   DialogOpenedError,
   StalePageError,
-  createMousePressGuard,
   isCdpOutcomeUncertainError,
 } from '@/utils/race-cdp';
 import {
@@ -14,18 +14,20 @@ import {
   formatAgentCursorAction,
 } from './agent-cursor';
 import { projectFramePoint } from '@/utils/frame-coordinates';
-import { withActionReceipt, type ActionReceipt } from '@/utils/action-receipt';
+import type { ActionReceipt } from '@/utils/action-receipt';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
+import { isTabActiveForMotion, recordMousePosition } from './interact-mouse';
 import { resolveTargetLocation } from './unified-locator';
 import { sessionTabAffinity, type TabHandoverInfo } from '@/utils/session-tab-affinity';
-import { resolveToolName } from 'chrome-mcp-shared';
+import { formatErrorForAgent } from 'chrome-mcp-shared';
 import { dispatchNativeSelectAll } from './keyboard';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
 import { throwIfAborted, TaskCancelledError } from '@/utils/action-abort';
 import { assertObservedTarget } from '@/utils/observed-target-guard';
 import { inferFillInteraction } from '@/utils/interaction-outcome';
-import type { InteractionOutcome } from 'chrome-mcp-shared';
-export { getNativeValueSetter, getNativeCheckedSetter } from './fast-snapshot';
+import type { InteractionOutcome, RecordedLocator } from 'chrome-mcp-shared';
+import { captureRecordedLocator, dispatchActionPress, runBrowserAction } from './action-pipeline';
+export { getNativeValueSetter } from './fast-snapshot';
 
 export class FocusVerificationError extends Error {
   constructor(message: string) {
@@ -40,6 +42,7 @@ export interface PhysicalFillOptions {
   /** Numeric index from read_dom, or string ref, or CSS selector */
   target: number | string;
   text: string;
+  selectValues?: string[];
   selector?: string;
   ref?: string | number;
   coordinate?: { x: number; y: number };
@@ -63,10 +66,12 @@ export interface PhysicalFillOptions {
   frameId?: number;
   deadlineAt?: number;
   signal?: AbortSignal;
+  recordLocator?: boolean;
 }
 
 export interface PhysicalFillResult {
   interaction?: InteractionOutcome;
+  recordedLocator?: RecordedLocator;
   success: boolean;
   committed: boolean;
   index?: number;
@@ -104,6 +109,10 @@ export interface PhysicalFillResult {
 }
 
 type DeadlineOutcome = 'not_started' | 'unknown' | 'committed';
+type IndexedFillReceipt = ReturnType<typeof inPageFillIndex> & {
+  status?: 'unknown';
+  retry?: false;
+};
 
 class FillDeadlineExceededError extends Error {
   readonly deadlineExceeded = true;
@@ -156,7 +165,7 @@ function rethrowIfDeadlineOrUncertain(
   phase: string,
 ): void {
   if (error instanceof FillDeadlineExceededError) throw error;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = formatErrorForAgent(error, { maxFrames: 0 });
   const deadlineExpired =
     typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && Date.now() >= deadlineAt;
   if (
@@ -275,8 +284,10 @@ export async function performPhysicalFill(
       : null;
 
   try {
-    const result = await withActionReceipt(options.tabId, () =>
-      runPhysicalFill(options, handoverTracker),
+    const result = await runBrowserAction(
+      options.tabId,
+      (receipt) => runPhysicalFill(options, handoverTracker, receipt),
+      true,
     );
     return { ...result, interaction: inferFillInteraction(result) };
   } catch (error) {
@@ -307,15 +318,21 @@ export async function performPhysicalFill(
 async function runPhysicalFill(
   options: PhysicalFillOptions,
   handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null,
+  receipt?: import('@/utils/action-receipt').ActionReceiptHandle,
 ): Promise<PhysicalFillResult> {
   const { tabId, target, preferComposer } = options;
-  const textToFill = String(options.text ?? '');
+  const textToFill = String(options.selectValues?.[0] ?? options.text ?? '');
   const clear = options.clear;
   const pressEnter = options.pressEnter === true;
   const submit = options.submit === true;
   const sessionId = options.sessionId || options.sessionContext;
   const deadlineAt = options.deadlineAt;
   const signal = options.signal;
+  const dispatchState = {
+    textAttempted: false,
+    textDispatched: false,
+    enterDispatchAttempted: false,
+  };
   throwIfAborted(signal, 'before physical fill');
   const executeWithBudget = <R = any>(
     target: chrome.scripting.InjectionTarget,
@@ -327,9 +344,84 @@ async function runPhysicalFill(
       ? executeInPage<R>(target, fnName, args)
       : executeInPage<R>(target, fnName, args, timeout);
   };
+  const fillIndexedControl = async (
+    index: number,
+    frameId: number,
+    enter: boolean,
+    selectValues?: string[],
+  ): Promise<IndexedFillReceipt> => {
+    await assertObservedTarget(tabId, index, frameId, options.expectedGuard);
+    throwIfAborted(signal, 'before indexed fill');
+    assertBudget(deadlineAt, 'before indexed fill');
+    const scope =
+      frameId || options.frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId };
+    const unknown = (error: string): IndexedFillReceipt => ({
+      success: false,
+      committed: false,
+      status: 'unknown',
+      retry: false,
+      index,
+      error,
+    });
+    try {
+      const [mutation] = await executeWithBudget<IndexedFillReceipt>(scope, 'inPageFillIndex', [
+        index,
+        textToFill,
+        clear !== false,
+        ...(enter || selectValues ? [enter, ...(selectValues ? [selectValues] : [])] : []),
+      ]);
+      if (recordedLocator && mutation?.documentId !== recordingDocumentId) {
+        recordedLocator = undefined;
+      }
+      const outcome = mutation?.result;
+      if (typeof outcome?.success !== 'boolean') {
+        return unknown('No indexed fill result was returned. Inspect the field before retrying.');
+      }
+      if (!outcome.success && !outcome.readback) return outcome;
+
+      // Read from the document that received the write. A frame ID can survive navigation.
+      const verificationScope = mutation.documentId
+        ? { tabId, documentIds: [mutation.documentId] }
+        : scope;
+      const [read] = await executeWithBudget<ReturnType<typeof inPageVerifyInputCommitment>>(
+        verificationScope,
+        'inPageVerifyInputCommitment',
+        [
+          index,
+          outcome.readback?.text ?? textToFill,
+          ...(outcome.readback?.selectedValues ? [outcome.readback.selectedValues] : []),
+        ],
+      );
+      if (read?.result?.committed !== true) {
+        return {
+          ...unknown(
+            'The requested value could not be verified after fill. Inspect the field before retrying.',
+          ),
+          pressEnterDispatched: outcome.pressEnterDispatched,
+        };
+      }
+      return {
+        ...outcome,
+        success: true,
+        committed: true,
+        diagnostics: undefined,
+        submitButtonState: read.result.submitButtonState,
+      };
+    } catch (error) {
+      if (error instanceof TaskCancelledError) throw error;
+      rethrowIfDeadlineOrUncertain(error, deadlineAt, 'during indexed fill or verification');
+      return unknown(
+        `Indexed fill could not be confirmed: ${formatErrorForAgent(error, { maxFrames: 0 })}`,
+      );
+    }
+  };
   const raceInput = <T = any>(_targetTabId: number, method: string, params: object) => {
     throwIfAborted(signal, `before ${method}`);
-    assertBudget(deadlineAt, `before ${method}`);
+    assertBudget(
+      deadlineAt,
+      `before ${method}`,
+      dispatchState.textAttempted ? 'unknown' : 'not_started',
+    );
     return raceCdp<T>(tabId, method, params, nestedTimeout(deadlineAt));
   };
   throwIfAborted(signal, 'before fill resolution');
@@ -342,11 +434,26 @@ async function runPhysicalFill(
       ? target
       : parseInt(target, 10)
     : undefined;
-  const explicitSelector = options.selector;
+  const explicitSelector = options.selector?.trim() || undefined;
   const isExplicitRef = typeof target === 'string' && /^(?:ref_|e)\d+$/i.test(target);
   const effectiveSelector =
     explicitSelector || (!isNumericIndex && !isExplicitRef ? String(target) : undefined);
   const selectorOrRef = !isNumericIndex ? String(target) : effectiveSelector;
+  const blockedFill = (message: string, path?: string): PhysicalFillResult => ({
+    success: false,
+    committed: false,
+    index: numericIndex,
+    ref: options.target,
+    selector: selectorOrRef,
+    filledText: '',
+    isTrusted: false,
+    method: 'cdp_native',
+    status: 'blocked',
+    retry: false,
+    error: message,
+    diagnostics: message,
+    resolutionPath: path,
+  });
 
   let targetX: number | undefined;
   let targetY: number | undefined;
@@ -355,6 +462,8 @@ async function runPhysicalFill(
   let resolutionPath: string | undefined;
   let resolutionError: string | undefined;
   let disambiguationWarning: string | undefined;
+  let recordedLocator: RecordedLocator | undefined;
+  let recordingDocumentId: string | undefined;
 
   if (numericIndex === undefined && !selectorOrRef && !effectiveSelector && options.coordinate) {
     const hitScope =
@@ -515,6 +624,57 @@ async function runPhysicalFill(
     }
   }
 
+  if (
+    numericIndex !== undefined &&
+    numericIndex > 0 &&
+    explicitSelector &&
+    coords?.success &&
+    resolutionPath !== 'selector_drift_recovery'
+  ) {
+    let selectorLoc: Awaited<ReturnType<typeof resolveTargetLocation>>;
+    try {
+      selectorLoc = await resolveTargetLocation(tabId, {
+        selector: explicitSelector,
+        preferComposer,
+        frameId: options.frameId,
+      });
+    } catch (error) {
+      rethrowIfDeadlineOrUncertain(error, deadlineAt, 'during index/selector agreement check');
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" could not be reconciled: ${formatErrorForAgent(error, { maxFrames: 0 })}`,
+        'index_selector_mismatch',
+      );
+    }
+    if (!selectorLoc.success) {
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" could not be reconciled: ${selectorLoc.error || 'selector did not resolve'}; no text was dispatched`,
+        'index_selector_mismatch',
+      );
+    }
+    const sameFrame =
+      selectorLoc.frameId === undefined ||
+      targetFrameId === undefined ||
+      selectorLoc.frameId === targetFrameId;
+    const selectorHasIndex = typeof selectorLoc.index === 'number' && selectorLoc.index > 0;
+    const sameIndex = selectorHasIndex && selectorLoc.index === numericIndex;
+    const samePoint =
+      typeof targetX === 'number' &&
+      typeof targetY === 'number' &&
+      Number.isFinite(selectorLoc.x) &&
+      Number.isFinite(selectorLoc.y) &&
+      Math.abs(selectorLoc.x - targetX) <= 2 &&
+      Math.abs(selectorLoc.y - targetY) <= 2;
+    // When the selector resolves to an index it must match the requested index
+    // exactly; matching only coordinates can sneak an overlay / label mismatch
+    // through. Coordinate agreement is the fallback only when no index exists.
+    if (!sameFrame || (selectorHasIndex ? !sameIndex : !samePoint)) {
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" resolve to different elements${selectorLoc.index !== undefined ? ` (selector index [${selectorLoc.index}])` : ''}; no text was dispatched`,
+        'index_selector_mismatch',
+      );
+    }
+  }
+
   if (!coords?.success) {
     return {
       success: false,
@@ -525,15 +685,27 @@ async function runPhysicalFill(
       error: resolutionError || coords?.error || 'Cannot resolve fill target',
     };
   }
+  if (numericIndex === undefined || numericIndex <= 0) {
+    return {
+      success: false,
+      committed: false,
+      filledText: '',
+      isTrusted: false,
+      method: 'cdp_native',
+      status: 'blocked',
+      error: 'No live index for the form control. Observe the page again to identify it.',
+    };
+  }
 
   if (coords?.success && typeof numericIndex === 'number') {
-    const ready = (
+    const readiness = (
       await executeWithBudget(
         targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
         'inPageWaitForActionable',
         [numericIndex, 'fill'],
       )
-    )?.[0]?.result;
+    )?.[0];
+    const ready = readiness?.result;
     if (!ready?.success) {
       return {
         success: false,
@@ -545,6 +717,16 @@ async function runPhysicalFill(
       };
     }
     coords = { ...coords, ...ready };
+    if (options.recordLocator && !options.coordinate && targetFrameId === 0) {
+      recordingDocumentId = readiness?.documentId;
+      recordedLocator = await captureRecordedLocator(
+        tabId,
+        numericIndex,
+        readiness?.frameId,
+        recordingDocumentId,
+        nestedTimeout(deadlineAt),
+      );
+    }
     targetX = coords.x;
     targetY = coords.y;
     if (targetFrameId !== 0) {
@@ -557,57 +739,85 @@ async function runPhysicalFill(
 
   // 2. Special widget handling (select, custom combobox/listbox, color, date, range, time, checkbox, radio, file)
   await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
-  const isInput = coords?.tagName?.toLowerCase() === 'input';
+  const tagName = coords?.tagName?.toLowerCase();
+  const isNativeSelect = tagName === 'select';
   const inputType = coords?.inputType || coords?.attributes?.type;
-  const isSearchInput =
-    isInput && (inputType === 'text' || inputType === 'search' || !inputType || coords?.isSearch);
+  const isEditable =
+    (tagName === 'input' &&
+      /^(text|search|email|url|tel|number|password)$/.test(inputType || 'text')) ||
+    tagName === 'textarea' ||
+    coords?.attributes?.contenteditable === 'true' ||
+    coords?.attributes?.contenteditable === '';
+  const selectValues = options.selectValues;
 
   const isCustomCombobox =
-    !isSearchInput &&
-    (coords?.role === 'combobox' ||
-      coords?.role === 'listbox' ||
-      coords?.attributes?.role === 'combobox' ||
-      coords?.attributes?.role === 'listbox' ||
-      coords?.attributes?.['aria-haspopup'] === 'listbox');
+    !isNativeSelect &&
+    (selectValues !== undefined ||
+      (!isEditable &&
+        (coords?.role === 'combobox' ||
+          coords?.role === 'listbox' ||
+          coords?.attributes?.role === 'combobox' ||
+          coords?.attributes?.role === 'listbox' ||
+          coords?.attributes?.['aria-haspopup'] === 'listbox')));
 
   const isSpecialWidget =
-    coords?.tagName === 'select' ||
+    isNativeSelect ||
     isCustomCombobox ||
-    coords?.inputType === 'color' ||
-    coords?.inputType === 'date' ||
-    coords?.inputType === 'range' ||
-    coords?.inputType === 'time' ||
-    coords?.inputType === 'datetime-local' ||
-    coords?.inputType === 'month' ||
-    coords?.inputType === 'week' ||
-    coords?.inputType === 'checkbox' ||
-    coords?.inputType === 'radio' ||
-    coords?.inputType === 'file';
+    [
+      'color',
+      'date',
+      'range',
+      'time',
+      'datetime-local',
+      'month',
+      'week',
+      'checkbox',
+      'radio',
+      'file',
+    ].includes(inputType);
 
+  if (selectValues && (!selectValues.length || (selectValues.length > 1 && !isNativeSelect))) {
+    return {
+      success: false,
+      committed: false,
+      error: selectValues.length
+        ? 'Multiple values require an observed native select.'
+        : 'Select requires at least one option value.',
+      filledText: '',
+      isTrusted: false,
+      method: 'widget_native',
+    };
+  }
   if (isSpecialWidget) {
     if (isCustomCombobox) {
       throwIfAborted(signal, 'before custom combobox mutation');
       assertBudget(deadlineAt, 'before custom combobox mutation');
-      let comboRes: any = null;
-      if (numericIndex !== undefined && numericIndex > 0) {
+      let comboRes: any;
+      try {
         const res = await executeWithBudget(
           targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
           'inPageSelectCustomCombobox',
-          [numericIndex, undefined, textToFill],
+          [numericIndex, undefined, textToFill, selectValues !== undefined],
         );
+        if (recordedLocator && res?.[0]?.documentId !== recordingDocumentId) {
+          recordedLocator = undefined;
+        }
         comboRes = res?.[0]?.result;
-      } else if (selectorOrRef) {
-        const res = await executeWithBudget(
-          targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-          'inPageSelectCustomCombobox',
-          [undefined, selectorOrRef, textToFill],
-        );
-        comboRes = res?.[0]?.result;
+      } catch (error) {
+        rethrowIfDeadlineOrUncertain(error, deadlineAt, 'during combobox selection');
+        comboRes = { status: 'unknown', error: formatErrorForAgent(error, { maxFrames: 0 }) };
       }
 
+      const comboCommitted = comboRes?.success === true && comboRes?.committed === true;
+      const comboError =
+        comboRes?.error ||
+        comboRes?.diagnostics ||
+        (comboRes
+          ? 'Custom combobox option was clicked, but the selection was not verified'
+          : 'Custom combobox selection produced no in-page result');
       const resObj: PhysicalFillResult = {
-        success: comboRes?.success !== false && comboRes?.committed !== false,
-        committed: comboRes?.committed ?? comboRes?.success !== false,
+        success: comboCommitted,
+        committed: comboCommitted,
         index: numericIndex,
         ref: options.target,
         selector: selectorOrRef,
@@ -617,11 +827,10 @@ async function runPhysicalFill(
         tagName: coords?.tagName || 'div',
         inputType: 'combobox',
         resolutionPath,
-        diagnostics: comboRes?.error || comboRes?.diagnostics,
-        error:
-          comboRes?.success === false
-            ? comboRes?.error || 'Custom combobox selection failed'
-            : undefined,
+        diagnostics: comboRes?.diagnostics,
+        error: comboCommitted ? undefined : comboError,
+        status: comboCommitted ? 'success' : comboRes && !comboRes.status ? 'blocked' : 'unknown',
+        ...(comboCommitted ? {} : { retry: false as const }),
       };
 
       if (submit && resObj.success) {
@@ -635,132 +844,33 @@ async function runPhysicalFill(
           options.taskId,
         );
       }
+      receipt?.markDispatched();
       if (handoverTracker) {
-        const handover = await handoverTracker.waitForHandover(
-          Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-        );
+        const handoverWindowMs = resObj.autoSubmitHandled
+          ? 0
+          : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+        const handover =
+          (await handoverTracker.waitForHandover(handoverWindowMs)) ??
+          resObj.submitResult?.tabHandover;
         if (handover) {
           resObj.tabHandover = handover;
         }
       }
+      if (recordedLocator && resObj.success && resObj.committed) {
+        resObj.recordedLocator = recordedLocator;
+      }
       return resObj;
     }
 
-    let outcome: any = null;
-    throwIfAborted(signal, 'before widget fill mutation');
-    assertBudget(deadlineAt, 'before widget fill mutation');
-    if (numericIndex !== undefined && numericIndex > 0) {
-      const res = await executeWithBudget(
-        targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-        'inPageFillIndex',
-        [numericIndex, textToFill, clear !== false],
-      );
-      outcome = res?.[0]?.result;
-
-      // Verification
-      let vRes: any = null;
-      try {
-        const verify = await executeWithBudget(
-          targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-          'inPageVerifyInputCommitment',
-          [numericIndex, textToFill],
-        );
-        vRes = verify?.[0]?.result;
-      } catch (verifyErr) {
-        rethrowIfDeadlineOrUncertain(
-          verifyErr,
-          deadlineAt,
-          'during widget commitment verification',
-        );
-      }
-
-      if (vRes?.submitButtonState) {
-        outcome = outcome || {};
-        outcome.submitButtonState = vRes.submitButtonState;
-      }
-    } else if (selectorOrRef) {
-      const selRes = await executeWithBudget(
-        targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-        'inPageFillSelectorWidget',
-        [selectorOrRef, textToFill, clear !== false],
-      ).catch(async (widgetErr) => {
-        if (widgetErr instanceof TaskCancelledError) throw widgetErr;
-        rethrowIfDeadlineOrUncertain(widgetErr, deadlineAt, 'during selector widget primary fill');
-        // Fallback for selector widget
-        throwIfAborted(signal, 'before selector widget fallback');
-        assertBudget(deadlineAt, 'before selector widget fallback');
-        return await withDeadline(
-          chrome.scripting.executeScript({
-            target: targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-            func: (sel: string, val: string, shouldClear: boolean) => {
-              const el = document.querySelector(sel);
-              if (!el) return { success: false, error: `Selector "${sel}" not found` };
-              if (typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus();
-
-              const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement?.prototype || {},
-                'value',
-              )?.set;
-              const nativeCheckboxSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement?.prototype || {},
-                'checked',
-              )?.set;
-              const nativeTextAreaValueSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLTextAreaElement?.prototype || {},
-                'value',
-              )?.set;
-
-              if (
-                el instanceof HTMLInputElement &&
-                (el.type === 'checkbox' || el.type === 'radio')
-              ) {
-                const isTruthy =
-                  val === 'true' ||
-                  val === '1' ||
-                  val === 'checked' ||
-                  val === 'on' ||
-                  (val !== 'false' && val !== '0' && val !== 'off' && Boolean(val));
-                if (nativeCheckboxSetter) nativeCheckboxSetter.call(el, isTruthy);
-                else el.checked = isTruthy;
-              } else if (el instanceof HTMLInputElement && nativeInputValueSetter) {
-                if (shouldClear) nativeInputValueSetter.call(el, '');
-                nativeInputValueSetter.call(el, val);
-              } else if (el instanceof HTMLTextAreaElement && nativeTextAreaValueSetter) {
-                if (shouldClear) nativeTextAreaValueSetter.call(el, '');
-                nativeTextAreaValueSetter.call(el, val);
-              } else if (el instanceof HTMLSelectElement) {
-                let matched = false;
-                for (const opt of Array.from(el.options)) {
-                  if (opt.value === val || opt.text === val || opt.text.trim() === val.trim()) {
-                    el.value = opt.value;
-                    matched = true;
-                    break;
-                  }
-                }
-                if (!matched) el.value = val;
-              } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-                if (shouldClear) (el as any).value = '';
-                (el as any).value = val;
-              } else {
-                (el as any).value = val;
-              }
-
-              el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-              return { success: true, filledText: val };
-            },
-            args: [selectorOrRef, textToFill, clear !== false],
-          }),
-          deadlineAt,
-          'during selector widget fallback',
-        );
-      });
-      outcome = selRes?.[0]?.result;
-    }
-
+    const outcome = await fillIndexedControl(
+      numericIndex,
+      targetFrameId,
+      false,
+      selectValues && selectValues.length > 1 ? selectValues : undefined,
+    );
     const resObj: PhysicalFillResult = {
-      success: outcome?.success !== false,
-      committed: outcome?.committed ?? outcome?.success !== false,
+      success: outcome.success && outcome.committed === true,
+      committed: outcome.committed === true,
       index: numericIndex,
       ref: options.target,
       selector: selectorOrRef,
@@ -769,9 +879,11 @@ async function runPhysicalFill(
       method: 'widget_native',
       tagName: coords?.tagName,
       inputType: coords?.inputType,
-      submitButtonState: outcome?.submitButtonState,
+      submitButtonState: outcome.submitButtonState,
       resolutionPath,
-      diagnostics: outcome?.diagnostics || outcome?.error,
+      diagnostics: outcome.diagnostics || outcome.error,
+      error: outcome.error,
+      ...(outcome.status === 'unknown' ? { status: 'unknown', retry: false } : {}),
     };
 
     if (submit && resObj.success) {
@@ -785,13 +897,20 @@ async function runPhysicalFill(
         options.taskId,
       );
     }
+    receipt?.markDispatched();
     if (handoverTracker) {
-      const handover = await handoverTracker.waitForHandover(
-        Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-      );
+      const handoverWindowMs = resObj.autoSubmitHandled
+        ? 0
+        : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+      const handover =
+        (await handoverTracker.waitForHandover(handoverWindowMs)) ??
+        resObj.submitResult?.tabHandover;
       if (handover) {
         resObj.tabHandover = handover;
       }
+    }
+    if (recordedLocator && resObj.success && resObj.committed) {
+      resObj.recordedLocator = recordedLocator;
     }
     return resObj;
   }
@@ -810,7 +929,7 @@ async function runPhysicalFill(
     /(http|#|@|tweet|post|reply|thread)/i.test(textToFill);
 
   if (isSearchTarget && isMultiLineOrPostText) {
-    const searchNotice = `[Input Disambiguation Notice] Targeted element [${target}] appears to be a search input (searchbox), but the filled text looks like a multi-line post or comment. If you intended to post or reply, verify with ${resolveToolName('read_dom')} to target the [composer] element instead.`;
+    const searchNotice = `[Input Disambiguation Notice] Targeted element [${target}] appears to be a search input (searchbox), but the filled text looks like a multi-line post or comment. If you intended to post or reply, verify with browserpaw observe to target the [composer] element instead.`;
     disambiguationWarning = disambiguationWarning
       ? `${disambiguationWarning}; ${searchNotice}`
       : searchNotice;
@@ -834,7 +953,7 @@ async function runPhysicalFill(
     throwIfAborted(signal, 'before CDP focus click');
     assertBudget(deadlineAt, 'before CDP focus click');
     const fillNote = formatAgentCursorAction('fill', coords);
-    await animateAgentCursor(tabId, targetX, targetY, {
+    let cursorArrival: Promise<void> | null = animateAgentCursor(tabId, targetX, targetY, {
       waitForArrival: true,
       timeoutMs: 350,
       actionNote: fillNote,
@@ -845,7 +964,6 @@ async function runPhysicalFill(
       (coords.value === undefined && (!coords.text || coords.text.trim() === ''));
 
     let verification: any = null;
-    let textWasDispatched = false;
 
     // Phase M1 Instantaneous Occlusion Circuit Breaker & Live Target Re-resolution
     if (numericIndex !== undefined && numericIndex > 0) {
@@ -871,6 +989,7 @@ async function runPhysicalFill(
               typeof freshLoc.x === 'number' &&
               typeof freshLoc.y === 'number'
             ) {
+              recordedLocator = undefined;
               targetX = freshLoc.x;
               targetY = freshLoc.y;
               if (typeof freshLoc.index === 'number') numericIndex = freshLoc.index;
@@ -893,12 +1012,18 @@ async function runPhysicalFill(
       }
       const occRes = occResult?.result;
       if (occRes && typeof occRes.x === 'number' && typeof occRes.y === 'number') {
-        const occX: number = occRes.x;
-        const occY: number = occRes.y;
+        let occX: number = occRes.x;
+        let occY: number = occRes.y;
+        if (targetFrameId !== 0) {
+          ({ x: occX, y: occY } = await projectFramePoint(tabId, targetFrameId, {
+            x: occX,
+            y: occY,
+          }));
+        }
         if (targetX !== occX || targetY !== occY) {
           targetX = occX;
           targetY = occY;
-          await animateAgentCursor(tabId, occX, occY, {
+          cursorArrival = animateAgentCursor(tabId, occX, occY, {
             waitForArrival: true,
             timeoutMs: 350,
             immediate: false,
@@ -917,7 +1042,7 @@ async function runPhysicalFill(
           if (targetX !== freshLoc.x || targetY !== freshLoc.y) {
             targetX = freshLoc.x;
             targetY = freshLoc.y;
-            await animateAgentCursor(tabId, targetX, targetY, {
+            cursorArrival = animateAgentCursor(tabId, targetX, targetY, {
               waitForArrival: true,
               timeoutMs: 350,
               immediate: false,
@@ -928,27 +1053,38 @@ async function runPhysicalFill(
       } catch {}
     }
 
+    if (cursorArrival) {
+      await cursorArrival;
+      cursorArrival = null;
+    }
     try {
       throwIfAborted(signal, 'before CDP fill mutation');
       assertBudget(deadlineAt, 'before CDP fill mutation');
       await cdpSessionManager.withSession(tabId, 'fill-core', async () => {
-        // Humanized micro-trajectory (bounded tightly within proximity window)
-        const startX = Math.max(0, targetX! - (15 + Math.floor(Math.random() * 15)));
-        const startY = Math.max(0, targetY! - (10 + Math.floor(Math.random() * 12)));
-        const points = computeHumanizedPoints(startX, startY, targetX!, targetY!, 3);
-        for (const pt of points) {
-          await raceInput(tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: pt.x,
-            y: pt.y,
-          });
-          await delayWithinBudget(10, deadlineAt);
+        // Humanized micro-trajectory (bounded tightly within proximity window).
+        // Background tabs throttle mouseMoved to ~1Hz, so collapse to a single
+        // direct point to avoid multi-second latency.
+        const tabActive = await isTabActiveForMotion(tabId);
+        if (!tabActive) {
+          recordMousePosition(tabId, { x: targetX!, y: targetY! });
+        } else {
+          const startX = Math.max(0, targetX! - (15 + Math.floor(Math.random() * 15)));
+          const startY = Math.max(0, targetY! - (10 + Math.floor(Math.random() * 12)));
+          const points = computeHumanizedPoints(startX, startY, targetX!, targetY!, 3);
+          for (const pt of points) {
+            await raceInput(tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseMoved',
+              x: pt.x,
+              y: pt.y,
+            });
+            await delayWithinBudget(10, deadlineAt);
+          }
         }
 
         // Mouse click to focus
         await animateAgentCursorClick(tabId, targetX, targetY, fillNote);
         let focusPressDispatched = false;
-        const focusGuard = createMousePressGuard(
+        await dispatchActionPress(
           async (eventParams) => {
             if (eventParams.type === 'mousePressed') {
               await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
@@ -959,40 +1095,31 @@ async function runPhysicalFill(
             return raceInput(tabId, 'Input.dispatchMouseEvent', eventParams);
           },
           {
-            type: 'mouseReleased',
-            x: targetX,
-            y: targetY,
-            button: 'left',
-            buttons: 0,
-            clickCount: 1,
-          },
-        );
-        try {
-          await focusGuard.press({
             type: 'mousePressed',
             x: targetX,
             y: targetY,
             button: 'left',
             buttons: 1,
             clickCount: 1,
-          });
-          await delayWithinBudget(35, deadlineAt);
-          await focusGuard.release();
-        } finally {
-          await focusGuard.compensate();
-        }
+          },
+          () => delayWithinBudget(35, deadlineAt),
+        );
 
         // Click settling pause for composers
         await delayWithinBudget(50, deadlineAt);
 
         // Active Element Focus Guard: strictly verify via in-page check that document.activeElement is target
-        const focusCheck = (
+        const focusEvidence = (
           await executeWithBudget(
             targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
             'inPageVerifyActiveElement',
             [numericIndex, effectiveSelector || selectorOrRef],
           )
-        )?.[0]?.result;
+        )?.[0];
+        const focusCheck = focusEvidence?.result;
+        if (recordedLocator && focusEvidence?.documentId !== recordingDocumentId) {
+          recordedLocator = undefined;
+        }
 
         if (focusCheck && focusCheck.isFocused === false) {
           throw new FocusVerificationError(
@@ -1024,13 +1151,14 @@ async function runPhysicalFill(
         if (clear === true || (clear !== false && !isKnownEmpty)) {
           await dispatchNativeSelectAll(tabId, nestedTimeout(deadlineAt));
           if (!textToFill) {
+            dispatchState.textAttempted = true;
             await raceInput(tabId, 'Input.dispatchKeyEvent', {
               type: 'rawKeyDown',
               windowsVirtualKeyCode: 8,
               key: 'Backspace',
               code: 'Backspace',
             });
-            textWasDispatched = true;
+            dispatchState.textDispatched = true;
             await raceInput(tabId, 'Input.dispatchKeyEvent', {
               type: 'keyUp',
               windowsVirtualKeyCode: 8,
@@ -1042,8 +1170,9 @@ async function runPhysicalFill(
 
         // Whole-text insertion preserves linebreaks without triggering Enter handlers.
         if (textToFill) {
+          dispatchState.textAttempted = true;
           await raceInput(tabId, 'Input.insertText', { text: String(textToFill) });
-          textWasDispatched = true;
+          dispatchState.textDispatched = true;
         }
 
         // Settle React/Vue microtasks
@@ -1058,6 +1187,9 @@ async function runPhysicalFill(
               [numericIndex, expectedCommitment],
             );
             verification = vRes?.[0]?.result;
+            if (recordedLocator && vRes?.[0]?.documentId !== recordingDocumentId) {
+              recordedLocator = undefined;
+            }
           } catch (verifyErr) {
             rethrowIfDeadlineOrUncertain(
               verifyErr,
@@ -1083,6 +1215,9 @@ async function runPhysicalFill(
               );
               if (retryRes?.[0]?.result) {
                 verification = retryRes[0].result;
+                if (recordedLocator && retryRes[0].documentId !== recordingDocumentId) {
+                  recordedLocator = undefined;
+                }
               }
             } catch (retryErr) {
               rethrowIfDeadlineOrUncertain(
@@ -1103,23 +1238,53 @@ async function runPhysicalFill(
 
         // pressEnter if requested
         if (pressEnter) {
-          assertBudget(deadlineAt, 'before pressEnter mutation');
-          await raceInput(tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyDown',
-            key: 'Enter',
-            code: 'Enter',
-            text: '\r',
-            unmodifiedText: '\r',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          });
-          await raceInput(tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyUp',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          });
+          assertBudget(
+            deadlineAt,
+            'before pressEnter mutation',
+            dispatchState.textAttempted ? 'unknown' : 'not_started',
+          );
+          dispatchState.enterDispatchAttempted = true;
+          let keyDownError: unknown;
+          let keyUpError: unknown;
+          try {
+            await raceInput(tabId, 'Input.dispatchKeyEvent', {
+              type: 'keyDown',
+              key: 'Enter',
+              code: 'Enter',
+              text: '\r',
+              unmodifiedText: '\r',
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13,
+            });
+          } catch (error) {
+            keyDownError = error;
+          } finally {
+            try {
+              // Cleanup must run even after an abort/deadline. Use a direct CDP
+              // race rather than raceInput so budget checks cannot skip keyUp.
+              await raceCdp(
+                tabId,
+                'Input.dispatchKeyEvent',
+                {
+                  type: 'keyUp',
+                  key: 'Enter',
+                  code: 'Enter',
+                  windowsVirtualKeyCode: 13,
+                  nativeVirtualKeyCode: 13,
+                },
+                1000,
+              );
+            } catch (error) {
+              keyUpError = error;
+            }
+          }
+          if (keyDownError) {
+            if (keyUpError) {
+              console.warn('Enter keyUp cleanup failed after keyDown error:', keyUpError);
+            }
+            throw keyDownError;
+          }
+          if (keyUpError) throw keyUpError;
         }
       });
 
@@ -1213,7 +1378,25 @@ async function runPhysicalFill(
         }
         throw cdpErr;
       }
-      if (textWasDispatched) {
+      if (dispatchState.textAttempted && !dispatchState.textDispatched) {
+        const diagnostics = formatErrorForAgent(cdpErr, { maxFrames: 0 });
+        return {
+          success: false,
+          committed: false,
+          index: numericIndex,
+          ref: options.target,
+          selector: selectorOrRef,
+          filledText: textToFill,
+          isTrusted: false,
+          method: 'cdp_native',
+          status: 'unknown',
+          retry: false,
+          error: `Input dispatch outcome is unknown: ${diagnostics}; inspect the field before retrying`,
+          diagnostics,
+          resolutionPath,
+        };
+      }
+      if (dispatchState.textDispatched) {
         const observedLength =
           typeof verification?.currentValue === 'string'
             ? verification.currentValue.length
@@ -1234,6 +1417,27 @@ async function runPhysicalFill(
           resolutionPath,
         };
       }
+      if (dispatchState.enterDispatchAttempted) {
+        // Enter was already dispatched (or its keyUp failed); a synthetic
+        // inPageFillIndex(..., pressEnter) retry would press Enter a second
+        // time. Fail closed instead of double-submitting.
+        const diagnostics = formatErrorForAgent(cdpErr, { maxFrames: 0 });
+        return {
+          success: false,
+          committed: false,
+          index: numericIndex,
+          ref: options.target,
+          selector: selectorOrRef,
+          filledText: textToFill,
+          isTrusted: false,
+          method: 'cdp_native',
+          status: 'unknown',
+          retry: false,
+          error: `Enter was dispatched but its outcome is unknown: ${diagnostics}; inspect the page before retrying`,
+          diagnostics,
+          resolutionPath,
+        };
+      }
       console.warn(
         `[performPhysicalFill] CDP native fill failed on target [${target}], falling back to inPageFillIndex:`,
         cdpErr,
@@ -1241,209 +1445,12 @@ async function runPhysicalFill(
     }
   }
 
-  // 5. Fallback to in-page synthetic fill
-  if (!filledViaCdp) {
-    throwIfAborted(signal, 'before synthetic fill fallback');
-    assertBudget(deadlineAt, 'before synthetic fill fallback');
-    if (numericIndex !== undefined && numericIndex > 0) {
-      const scopedTarget =
-        options.frameId !== undefined
-          ? { tabId, frameIds: [options.frameId] }
-          : targetFrameId
-            ? { tabId, frameIds: [targetFrameId] }
-            : { tabId };
-      const results = await executeWithBudget(scopedTarget, 'inPageFillIndex', [
-        numericIndex,
-        textToFill,
-        clear !== false,
-        pressEnter,
-      ]);
-      outcome = results?.[0]?.result;
-      if ((!outcome || !outcome.success) && options.frameId === undefined && targetFrameId === 0) {
-        const frameResults = await executeWithBudget(
-          { tabId, allFrames: true },
-          'inPageFillIndex',
-          [numericIndex, textToFill, clear !== false, pressEnter],
-        );
-        const match = frameResults.find((r) => r.result?.success);
-        if (match?.result) outcome = match.result;
-      }
-      if (outcome && typeof outcome === 'object') {
-        outcome.index = numericIndex;
-        outcome.ref = options.target;
-        outcome.filledText = textToFill;
-        outcome.method = 'synthetic_inpage';
-        outcome.isTrusted = false;
-        outcome.resolutionPath = resolutionPath;
-
-        let fallbackVerify: any = null;
-        try {
-          const vRes = await executeWithBudget(
-            targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-            'inPageVerifyInputCommitment',
-            [numericIndex, expectedCommitment],
-          );
-          fallbackVerify = vRes?.[0]?.result;
-        } catch (fallbackVerifyErr) {
-          rethrowIfDeadlineOrUncertain(
-            fallbackVerifyErr,
-            deadlineAt,
-            'during synthetic fallback verification',
-          );
-        }
-
-        if (textToFill && fallbackVerify && fallbackVerify.committed === false) {
-          outcome.committed = false;
-          outcome.diagnostics = fallbackVerify.diagnostics;
-          outcome.submitButtonState = fallbackVerify.submitButtonState;
-        } else {
-          outcome.committed = true;
-          if (fallbackVerify?.submitButtonState) {
-            outcome.submitButtonState = fallbackVerify.submitButtonState;
-          }
-        }
-      }
-    } else if (selectorOrRef) {
-      // In-page synthetic fallback for selector/ref targets
-      try {
-        const selRes = await withDeadline(
-          chrome.scripting.executeScript({
-            target: targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
-            func: (sel: string, val: string, shouldClear: boolean) => {
-              const el = document.querySelector(sel);
-              if (!el) return { success: false, error: `Selector "${sel}" not found` };
-              if (typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus();
-
-              const isContentEditable =
-                (el as HTMLElement).isContentEditable ||
-                el.getAttribute('contenteditable') === 'true' ||
-                el.getAttribute('contenteditable') === '';
-
-              if (isContentEditable) {
-                const editEl = el as HTMLElement;
-                editEl.focus();
-                if (shouldClear) {
-                  const doc = editEl.ownerDocument || document;
-                  const selObj = (doc.defaultView || window).getSelection();
-                  const range = doc.createRange();
-                  range.selectNodeContents(editEl);
-                  selObj?.removeAllRanges();
-                  selObj?.addRange(range);
-                  try {
-                    doc.execCommand('delete', false);
-                  } catch {}
-                  editEl.innerText = '';
-                }
-                if (!shouldClear) {
-                  const doc = editEl.ownerDocument || document;
-                  const selection = (doc.defaultView || window).getSelection();
-                  if (selection) {
-                    const range = doc.createRange();
-                    range.selectNodeContents(editEl);
-                    range.collapse(false);
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                  }
-                }
-                const beforeText = String(editEl.innerText ?? editEl.textContent ?? '');
-                let inserted = false;
-                try {
-                  inserted = document.execCommand('insertText', false, val);
-                } catch {}
-                if (!inserted) {
-                  const afterText = String(editEl.innerText ?? editEl.textContent ?? '');
-                  if (shouldClear) {
-                    editEl.innerText = val;
-                  } else if (afterText === beforeText) {
-                    editEl.appendChild(document.createTextNode(val));
-                  }
-                }
-                editEl.dispatchEvent(
-                  new InputEvent('input', {
-                    bubbles: true,
-                    composed: true,
-                    inputType: 'insertText',
-                    data: val,
-                  }),
-                );
-                editEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-                return { success: true, filledText: val };
-              }
-
-              const getNativeSetter = (element: any, prop: string) => {
-                let proto = Object.getPrototypeOf(element);
-                while (proto) {
-                  const desc = Object.getOwnPropertyDescriptor(proto, prop);
-                  if (desc?.set) return desc.set;
-                  proto = Object.getPrototypeOf(proto);
-                }
-                return null;
-              };
-
-              const nativeValSetter = getNativeSetter(el, 'value');
-              const nativeChkSetter = getNativeSetter(el, 'checked');
-
-              if (
-                el instanceof HTMLInputElement &&
-                (el.type === 'checkbox' || el.type === 'radio')
-              ) {
-                const isTruthy =
-                  val === 'true' ||
-                  val === '1' ||
-                  val === 'checked' ||
-                  val === 'on' ||
-                  (val !== 'false' && val !== '0' && val !== 'off' && Boolean(val));
-                if (nativeChkSetter) nativeChkSetter.call(el, isTruthy);
-                else el.checked = isTruthy;
-              } else if (el instanceof HTMLSelectElement) {
-                let matched = false;
-                for (const opt of Array.from(el.options)) {
-                  if (opt.value === val || opt.text === val || opt.text.trim() === val.trim()) {
-                    el.value = opt.value;
-                    matched = true;
-                    break;
-                  }
-                }
-                if (!matched) el.value = val;
-              } else if (nativeValSetter) {
-                const currentValue = String((el as any).value ?? '');
-                nativeValSetter.call(el, shouldClear ? val : `${currentValue}${val}`);
-              } else {
-                const currentValue = String((el as any).value ?? '');
-                (el as any).value = shouldClear ? val : `${currentValue}${val}`;
-              }
-
-              el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-              return { success: true, filledText: val };
-            },
-            args: [selectorOrRef, textToFill, clear !== false],
-          }),
-          deadlineAt,
-          'during synthetic selector fill',
-        );
-        const scriptResult = selRes?.[0]?.result;
-        if (scriptResult && typeof scriptResult === 'object') {
-          outcome = {
-            ...scriptResult,
-            ref: options.target,
-            selector: selectorOrRef,
-            filledText: textToFill,
-            method: 'synthetic_inpage',
-            isTrusted: false,
-            resolutionPath: resolutionPath || 'synthetic_selector',
-            committed: scriptResult.success === true,
-          };
-        }
-      } catch (selErr) {
-        if (selErr instanceof TaskCancelledError) throw selErr;
-        if (selErr instanceof FillDeadlineExceededError) throw selErr;
-        outcome = {
-          success: false,
-          error: `Selector fill error: ${selErr instanceof Error ? selErr.message : String(selErr)}`,
-        };
-      }
-    }
+  // Acknowledged and uncertain edits are both terminal. Only native preparation can fall back.
+  if (!filledViaCdp && numericIndex !== undefined && !dispatchState.enterDispatchAttempted) {
+    outcome = {
+      ...(await fillIndexedControl(numericIndex, targetFrameId, pressEnter)),
+      method: 'synthetic_inpage',
+    };
   }
 
   if (!outcome || !outcome.success || outcome.committed === false) {
@@ -1462,6 +1469,8 @@ async function runPhysicalFill(
         `Failed to commit text into element target [${target}]`,
       diagnostics: outcome?.diagnostics,
       resolutionPath,
+      ...(outcome?.status === 'unknown' ? { status: 'unknown', retry: false } : {}),
+      ...(outcome?.pressEnterDispatched ? { pressEnterDispatched: true } : {}),
     };
   }
 
@@ -1488,18 +1497,6 @@ async function runPhysicalFill(
     resolutionPath,
   };
 
-  // Record successful mutating action in history for undo capability
-  if (resObj.success && typeof coords?.value === 'string' && numericIndex !== undefined) {
-    actionHistoryManager.pushAction(tabId, {
-      type: 'fill',
-      frameId: targetFrameId,
-      index: numericIndex,
-      selector: typeof options.target === 'string' && !isNumericIndex ? options.target : undefined,
-      prevValue: coords.value,
-      timestamp: Date.now(),
-    });
-  }
-
   // 6. Handle auto-submit if requested (and not already submitted via pressEnter)
   if (submit && resObj.success && !resObj.submitted) {
     await handleAutoSubmit(
@@ -1513,15 +1510,21 @@ async function runPhysicalFill(
     );
   }
 
+  receipt?.markDispatched();
   if (handoverTracker) {
-    const handover = await handoverTracker.waitForHandover(
-      Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-    );
+    const handoverWindowMs = resObj.autoSubmitHandled
+      ? 0
+      : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+    const handover =
+      (await handoverTracker.waitForHandover(handoverWindowMs)) ?? resObj.submitResult?.tabHandover;
     if (handover) {
       resObj.tabHandover = handover;
     }
   }
 
+  if (recordedLocator && resObj.success && resObj.committed) {
+    resObj.recordedLocator = recordedLocator;
+  }
   return resObj;
 }
 

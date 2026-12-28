@@ -19,6 +19,7 @@ import { cdpSessionManager } from '../utils/cdp-session-manager';
 import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 import * as raceCdpModule from '../utils/race-cdp';
 import * as agentCursor from '../entrypoints/background/tools/browser/agent-cursor';
+import { sessionTabAffinity } from '../utils/session-tab-affinity';
 
 function dispatchTrusted(type: string) {
   // jsdom defines isTrusted as a non-configurable own getter; clone through a
@@ -299,8 +300,7 @@ describe('interact-index click delivery safety (D1)', () => {
     expect(dispatchedEvents.filter((e) => e.type === 'mousePressed')).toHaveLength(1);
     // Must NOT replay synthetic click despite maskPierced
     expect(syntheticClicks).toBe(0);
-    expect(parsed.piercedOverlay).toBeDefined();
-    expect(parsed.piercedOverlay.description).toBe('promo-toast-banner');
+    expect(parsed.piercedOverlay).toBeUndefined();
     expect(parsed.isTrusted).toBe(true);
     expect(parsed.deliveryVerified).toBe(true);
   });
@@ -345,5 +345,27 @@ describe('interact-index click delivery safety (D1)', () => {
       250,
       expect.objectContaining({ actionNote: 'Clicking button "Submit Form"' }),
     );
+  });
+
+  it('captures a child tab that appears just after the handover race with a zero-wait probe', async () => {
+    const handover = { tabId: 99, windowId: 1, url: 'https://example.com/child' };
+    const waitForHandover = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(handover);
+    vi.spyOn(sessionTabAffinity, 'startHandoverTracking').mockReturnValue({
+      waitForHandover,
+      cancel: vi.fn(),
+    } as any);
+
+    const res = await interactIndexTool.execute({
+      tabId: targetTabId,
+      index: 1,
+      action: 'click',
+      skipLock: true,
+      includeDelta: false,
+    });
+
+    expect(res.isError).toBe(false);
+    const parsed = JSON.parse((res.content[0] as any).text);
+    expect(parsed.tabHandover).toEqual(handover);
+    expect(waitForHandover).toHaveBeenCalledWith(0);
   });
 });

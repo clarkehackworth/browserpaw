@@ -1,0 +1,339 @@
+{
+  "id": "x-search-thread",
+  "name": "X search results reader",
+  "description": "Read visible X search results and return source-linked posts; this recipe does not read a full conversation thread. It waits briefly for the authenticated search timeline, returns an explicit empty result only for recognized no-results text, and reports loading_timeout instead of treating transient login text as authentication failure.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://x.com/search?q=fetch&src=typed_query&f=live",
+      "https://help.x.com/en/using-x/x-search"
+    ]
+  },
+  "domains": [
+    "x.com",
+    "twitter.com"
+  ],
+  "keywords": [
+    "x",
+    "twitter",
+    "search",
+    "posts",
+    "推特",
+    "推文",
+    "推特搜索",
+    "搜索推文",
+    "X搜索"
+  ],
+  "startUrl": "https://x.com/search?q={{query}}&src=typed_query&f=live",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Scope one question with X operators, e.g. from:OpenAI release since:2026-01-01 until:2026-02-01. Return dated source links, not a claim of exhaustive coverage.",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 8,
+        "description": "Maximum number of results to return."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "coverage": {
+            "const": "visible_only"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "author": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://(?:x|twitter)\\.com/.+/status/\\d+"
+                },
+                "publishedAt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "author",
+                "url",
+                "publishedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:x|twitter)\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "posts",
+          "sources",
+          "coverage",
+          "limit",
+          "returnedCount"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "empty"
+          },
+          "coverage": {
+            "const": "visible_only"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:x|twitter)\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "returnedCount": {
+            "const": 0
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "posts",
+          "sources",
+          "coverage",
+          "limit",
+          "returnedCount"
+        ],
+        "additionalProperties": false
+      }
+    ]
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst limit = input.limit;\nconst fallbackSource = new URL('/search', 'https://x.com');\nfallbackSource.searchParams.set('q', query);\nfallbackSource.searchParams.set('src', 'typed_query');\nfallbackSource.searchParams.set('f', 'live');\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:mobile\\.)?(?:x|twitter)\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return {\n    success: false,\n    status: 'page_not_ready',\n    requiresLogin: false,\n    message: 'X search page origin is not ready',\n    query,\n    limit,\n    source: fallbackSource.href\n  };\n}\nconst canonicalOrigin = origin.replace(/^https:\\/\\/mobile\\./i, 'https://');\nconst source = new URL('/search', canonicalOrigin);\nsource.searchParams.set('q', query);\nsource.searchParams.set('src', 'typed_query');\nsource.searchParams.set('f', 'live');\nconst isLoginPage = () => /^\\/(?:i\\/flow\\/login|login)(?:\\/|$)/.test(String(location.pathname || ''));\nconst matchesSearch = () => {\n  try {\n    const current = new URL(location.href);\n    return current.pathname === '/search' && current.searchParams.get('q')?.trim() === query;\n  } catch {\n    return false;\n  }\n};\nconst isVisible = element => {\n  if (!element || !element.getBoundingClientRect) return false;\n  if (element.hidden === true) return false;\n  if (typeof element.getAttribute === 'function') {\n    if (element.getAttribute('aria-hidden') === 'true') return false;\n    const hiddenAttr = element.getAttribute('hidden');\n    if (hiddenAttr !== null && hiddenAttr !== undefined) return false;\n  }\n  if (element.style && (element.style.display === 'none' || element.style.visibility === 'hidden')) return false;\n  const rect = element.getBoundingClientRect();\n  const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : null;\n  return Boolean(rect) && rect.width > 0 && rect.height > 0 && (!style || (style.display !== 'none' && style.visibility !== 'hidden'));\n};\nconst isArticleVisible = element => {\n  if (!element) return false;\n  if (element.hidden === true) return false;\n  if (typeof element.getAttribute === 'function') {\n    if (element.getAttribute('aria-hidden') === 'true') return false;\n    const hiddenAttr = element.getAttribute('hidden');\n    if (hiddenAttr !== null && hiddenAttr !== undefined) return false;\n  }\n  if (element.style && (element.style.display === 'none' || element.style.visibility === 'hidden')) return false;\n  const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : null;\n  if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;\n  if (typeof element.getBoundingClientRect === 'function') {\n    const rect = element.getBoundingClientRect();\n    if (!rect || rect.width <= 0 || rect.height <= 0) return false;\n  }\n  return true;\n};\nconst hasVisibleLoginForm = () => {\n  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return false;\n  return Array.from(document.querySelectorAll('form')).some(form =>\n    isVisible(form) && Array.from(form.querySelectorAll('input[autocomplete=\"username\"], input[name=\"text\"], input[type=\"password\"]')).some(isVisible)\n  );\n};\nconst hasExplicitEmptyState = () => {\n  if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return false;\n  const element = document.querySelector('main [data-testid=\"emptyState\"]') || document.querySelector('[data-testid=\"emptyState\"]');\n  if (!isVisible(element)) return false;\n  const normalizeQuotes = value => value.replace(/[“”]/g, '\"').replace(/[‘’]/g, \"'\");\n  const text = normalizeQuotes(String(element.innerText || element.textContent || '')).replace(/\\s+/g, ' ').trim().toLowerCase();\n  const normalizedQuery = normalizeQuotes(query).replace(/\\s+/g, ' ').trim().toLowerCase();\n  if (!normalizedQuery) return false;\n  const escaped = normalizedQuery.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  const boundaryRe = new RegExp('no results for (?:[\"' + \"'\" + ']' + escaped + '[\"' + \"'\" + ']|' + escaped + '(?=$|[^a-z0-9_]))');\n  return (\n    boundaryRe.test(text) ||\n    text.includes('没有关于\"' + normalizedQuery + '\"的结果') ||\n    text.includes(\"没有关于'\" + normalizedQuery + \"'的结果\") ||\n    text.includes('沒有關於\"' + normalizedQuery + '\"的結果') ||\n    text.includes(\"沒有關於'\" + normalizedQuery + \"'的結果\")\n  );\n};\nconst queryArticles = () => {\n  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return [];\n  const primary = Array.from(document.querySelectorAll('article[data-testid=\"tweet\"]'));\n  return primary.length ? primary : Array.from(document.querySelectorAll('article'));\n};\nconst isInsideQuote = (article, el) => {\n  if (!el || typeof el.closest !== 'function') return false;\n  const quoteWrap = el.closest('div[role=\"link\"], [data-testid=\"quoteTweet\"], [data-testid=\"card.wrapper\"]');\n  if (quoteWrap && quoteWrap !== article && (typeof article.contains !== 'function' || article.contains(quoteWrap))) return true;\n  const nestedArticle = el.closest('article');\n  return Boolean(nestedArticle && nestedArticle !== article);\n};\nconst isPromoted = article => {\n  if (!article) return false;\n  if (typeof article.closest === 'function' && article.closest('[data-testid=\"placementTracking\"]')) return true;\n  if (typeof article.querySelector === 'function') {\n    if (article.querySelector('[data-testid=\"placementTracking\"]')) return true;\n    const social = article.querySelector('[data-testid=\"socialContext\"], [data-testid=\"SocialContext\"]');\n    if (social && !isInsideQuote(article, social)) {\n      const sText = String(social.innerText || social.textContent || '').trim();\n      if (/\\b(?:promoted|sponsored|ad)\\b|推广|广告/i.test(sText)) return true;\n    }\n  }\n  if (typeof article.querySelectorAll === 'function') {\n    const spans = Array.from(article.querySelectorAll('span'));\n    if (spans.some(sp => {\n      if (typeof sp.closest === 'function' && sp.closest('[data-testid=\"tweetText\"], [data-testid=\"User-Name\"]')) return false;\n      if (isInsideQuote(article, sp)) return false;\n      const t = String(sp.innerText || sp.textContent || '').trim();\n      return /^(?:Ad|Promoted|Sponsored|广告|推广)$/i.test(t);\n    })) return true;\n  }\n  return false;\n};\nconst hasRenderedTweetContent = article => {\n  if (!article) return false;\n  if (typeof article.querySelector === 'function') {\n    const textEl = article.querySelector('[data-testid=\"tweetText\"]');\n    if (textEl && String(textEl.innerText || textEl.textContent || '').trim()) return true;\n    const time = article.querySelector('time[datetime]');\n    if (time && String(time.getAttribute('datetime') || '').trim()) return true;\n  }\n  if (typeof article.querySelectorAll === 'function') {\n    return Array.from(article.querySelectorAll('a:has(time)')).some(link => {\n      const href = link && typeof link.getAttribute === 'function' ? link.getAttribute('href') || '' : '';\n      try {\n        return /^\\/[^/]+\\/status\\/\\d+$/.test(new URL(href, canonicalOrigin).pathname);\n      } catch {\n        return false;\n      }\n    });\n  }\n  return false;\n};\nconst sleep = ms => new Promise(resolve => setTimeout(resolve, ms));\nlet articles = [];\nlet requiresLogin = false;\nlet emptyState = false;\nlet searchReady = false;\nfor (let attempt = 0; attempt < 40; attempt += 1) {\n  requiresLogin = isLoginPage();\n  if (requiresLogin) break;\n  searchReady = matchesSearch();\n  if (searchReady) {\n    articles = queryArticles().filter(article => isArticleVisible(article) && !isPromoted(article) && hasRenderedTweetContent(article));\n    if (articles.length) break;\n  }\n  requiresLogin = hasVisibleLoginForm();\n  if (requiresLogin) break;\n  emptyState = searchReady && hasExplicitEmptyState();\n  if (emptyState) break;\n  if (attempt < 39) await sleep(250);\n}\nif (requiresLogin) {\n  return {\n    success: false,\n    status: 'requires_auth',\n    requiresLogin: true,\n    message: 'X requires authentication to read this search timeline',\n    query,\n    limit,\n    source: source.href\n  };\n}\nif (!searchReady) {\n  return { success: false, status: 'page_not_ready', requiresLogin: false, message: 'X search did not reach the requested query', query, limit, source: source.href };\n}\nif (emptyState) {\n  return { success: true, status: 'empty', coverage: 'visible_only', query, limit, returnedCount: 0, posts: [], sources: { page: source.href } };\n}\nif (!articles.length) {\n  return { success: false, status: 'loading_timeout', requiresLogin: false, message: 'X search articles did not become visible within 10 seconds', query, limit, source: source.href };\n}\nconst mainStatusLink = article => {\n  const links = typeof article.querySelectorAll === 'function' ? Array.from(article.querySelectorAll('a:has(time)')) : [];\n  const candidates = links.filter(link => !isInsideQuote(article, link));\n  const pool = candidates.length ? candidates : links;\n  return pool.find(link => {\n    const href = link.getAttribute('href') || '';\n    try {\n      return /^\\/[^/]+\\/status\\/\\d+$/.test(new URL(href, canonicalOrigin).pathname);\n    } catch {\n      return false;\n    }\n  });\n};\nconst firstPrimaryEl = (article, selector) => {\n  const list = typeof article.querySelectorAll === 'function' ? Array.from(article.querySelectorAll(selector)) : [];\n  if (list.length) return list.find(el => !isInsideQuote(article, el)) || null;\n  const single = typeof article.querySelector === 'function' ? article.querySelector(selector) : null;\n  return single && !isInsideQuote(article, single) ? single : null;\n};\nconst posts = articles.map(article => {\n  const textEl = firstPrimaryEl(article, '[data-testid=\"tweetText\"]');\n  const text = String((textEl && (textEl.innerText || textEl.textContent)) || '').trim();\n  const userEl = firstPrimaryEl(article, '[data-testid=\"User-Name\"]');\n  const nameBlock = String((userEl && (userEl.innerText || userEl.textContent)) || '').trim();\n  const statusLink = mainStatusLink(article);\n  const href = statusLink ? statusLink.getAttribute('href') || '' : '';\n  const statusUrl = href ? new URL(href, canonicalOrigin).href : '';\n  const statusAuthorMatch = statusUrl ? new URL(statusUrl).pathname.match(/^\\/([^/]+)\\/status\\/\\d+$/) : null;\n  const handlePart = nameBlock.split('\\n').map(part => part.trim()).find(part => /^@[A-Za-z0-9_]{1,15}$/.test(part));\n  const handleInline = !handlePart ? (nameBlock.match(/@[A-Za-z0-9_]{1,15}/) || [])[0] : '';\n  const author = handlePart || handleInline || (statusAuthorMatch ? '@' + statusAuthorMatch[1] : '') || nameBlock.split('\\n').map(part => part.trim()).find(Boolean) || '';\n  const time = statusLink && typeof statusLink.querySelector === 'function' ? statusLink.querySelector('time') : null;\n  return {\n    text,\n    author,\n    url: statusUrl,\n    publishedAt: time ? String(time.getAttribute('datetime') || '') : ''\n  };\n}).filter(post => post.text && post.url).slice(0, limit);\nif (!posts.length) {\n  return { success: false, status: 'unreadable', requiresLogin: false, message: 'Visible X articles did not expose readable text and main status links', query, limit, source: source.href };\n}\nreturn { success: true, status: 'ok', coverage: 'visible_only', query, limit, returnedCount: posts.length, posts, sources: { page: source.href } };",
+        "timeoutMs": 20000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 240
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "browser automation",
+        "limit": 5
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "const": "browser automation"
+          },
+          "status": {
+            "const": "ok"
+          },
+          "success": {
+            "const": true
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://(?:x|twitter)\\.com/.+/status/\\d+"
+                }
+              },
+              "required": [
+                "text",
+                "url"
+              ]
+            }
+          },
+          "limit": {
+            "const": 5
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "posts",
+          "limit",
+          "returnedCount"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "minLength": 100,
+        "pattern": "(?:Post|post|Search|search|status|Log in|Sign in)"
+      }
+    },
+    {
+      "inputs": {
+        "query": "typescript",
+        "limit": 3
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "const": "typescript"
+          },
+          "status": {
+            "const": "ok"
+          },
+          "success": {
+            "const": true
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://(?:x|twitter)\\.com/.+/status/\\d+"
+                }
+              },
+              "required": [
+                "text",
+                "url"
+              ]
+            }
+          },
+          "limit": {
+            "const": 3
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "posts",
+          "limit",
+          "returnedCount"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "minLength": 100,
+        "pattern": "(?:Post|post|Search|search|status|Log in|Sign in)"
+      }
+    }
+  ]
+}

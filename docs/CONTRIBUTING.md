@@ -4,6 +4,8 @@ Thank you for your interest in contributing to BrowserPaw! This document provide
 
 The authoritative acceptance contract is [QUALITY.md](./QUALITY.md). Run `pnpm verify` before delivery; individual test commands below are development checks. Extension delivery additionally requires `pnpm build:deploy`, `pnpm verify:delivery`, and runtime identity confirmation after manual reload.
 
+Document ownership and repository layout are defined in [DOCUMENTATION](./DOCUMENTATION.md). Version numbers follow [VERSIONING](./VERSIONING.md). Release preparation follows [RELEASING](./releases/RELEASING.md).
+
 Before editing, read [development boundaries and current release work](./development/DEVELOPMENT.md). Use focused checks while iterating and the complete gate before release. Preserve existing worktree changes; do not clean runtime data or deploy during a documentation-only task.
 
 ## 🎯 How to Contribute
@@ -22,6 +24,7 @@ We welcome contributions in many forms:
 ### Prerequisites
 
 - **Node.js 22.6+** and **pnpm** (use the version pinned in `package.json`)
+- **Python 3.9+** with `pytest` for the Hermes plugin gate
 - **Chrome/Chromium** browser for testing
 - **Git** for version control
 - **TypeScript** knowledge
@@ -50,60 +53,56 @@ pnpm dev
 4. **Load the extension in Chrome**
    - Open `chrome://extensions/`
    - Enable "Developer mode"
-   - Click "Load unpacked" and select `app/chrome-extension/.output/chrome-mv3` (generated after running `pnpm build` or `pnpm --filter chrome-mcp-server dev`).
+   - Click "Load unpacked" and select `app/chrome-extension/.output/chrome-mv3` (from `pnpm build`) or `app/chrome-extension/.output/chrome-mv3-dev` (from `pnpm --filter chrome-mcp-server dev`).
 
 ## 🏗️ Project Structure
 
+BrowserPaw adheres to the canonical Repository Layout Specification defined in [`docs/DOCUMENTATION.md`](./DOCUMENTATION.md):
+
 ```
 browserpaw/
-├── app/
-│   ├── chrome-extension/     # Chrome extension MV3 (WXT + Vue 3)
-│   │   ├── entrypoints/      # Background SW, popup, and isolated inpage scripts
-│   │   ├── tests/            # Vitest contracts for extension tools and utilities
-│   │   └── utils/            # CDP session manager, storage managers, ring buffer
-│   └── native-server/        # Native messaging Fastify bridge & Stdio MCP host
-│       ├── src/mcp/          # MCP protocol implementation (HTTP, SSE, Stdio)
-│       └── src/server/       # Fastify server, auth token validator, native messaging pipe
-├── packages/
-│   └── shared/               # Universal schemas (TOOL_SCHEMAS), profiles (TOOL_CATEGORIES), types
-├── scripts/                  # Code & doc generation utilities (gen-tools-doc.mjs)
-└── docs/                     # Documentation vault (MAP, ARCHITECTURE, TOOLS, TROUBLESHOOTING)
+├── app/                      # Primary applications: Chrome MV3 extension & Native Messaging host
+│   ├── chrome-extension/     # Chrome extension MV3 (WXT + Vue 3 background SW & tools)
+│   └── native-server/        # v5 CLI and loopback Native Messaging host
+├── packages/                 # Shared libraries
+│   └── shared/               # CLI command registry, browser schemas and shared protocol types
+├── test/                     # Cross-package integration suites, E2E runners, and mock servers (kept in-place)
+├── scripts/                  # Repository lifecycle, verification, and code generation utilities
+├── .artifacts/               # Ephemeral verification outputs, test dumps, delivery reports (excluded from docs)
+├── docs/                     # Documentation vault (README hub, QUALITY, DOCUMENTATION)
+│   └── archive/              # Isolated historical records, handoffs, and frozen test notes
+└── research/                 # External investigations, spikes, and third-party references (isolated)
 ```
 
 ## 🛠️ Development Workflow
 
-### Adding New Tools
+### Adding New CLI Commands and Browser Executors
 
-1. **Define the tool schema in `packages/shared/src/tools.ts`**:
-   Specify parameters, descriptions, and required fields.
+1. **Define the command spec in `packages/shared/src/commands.ts`**:
+   Register command names, options, arguments, examples, and search keywords in `COMMANDS` (and group them in `COMMAND_TOPICS`).
 
-2. **Register the tool name in `packages/shared/src/types.ts`** under `TOOL_NAMES.BROWSER`.
+2. **Route the command in `app/native-server/src/command-dispatch.ts`** (and `commands-page.ts` / `commands-debug.ts` when applicable):
+   Map the parsed CLI command to a local handler or internal extension execution request, preserving task ownership and receipt contracts.
 
-3. **Map the tool to a category in `packages/shared/src/tool-profiles.ts`**:
-   Add the tool name to `TOOL_CATEGORIES` under one of the 8 canonical categories:
-   `navigate`, `perceive`, `act`, `observe`, `manage`, `diagnose`, `network`, or `crawl`.
-   If it belongs in the default profiles, include it in `CORE_TOOL_NAMES` or `CRAWL_TOOL_NAMES`.
+3. **Implement or reuse the browser executor in `app/chrome-extension/entrypoints/background/tools/browser/`**:
+   Extend `BaseBrowserToolExecutor`, implement `execute(args)`, and ensure it is registered in `app/chrome-extension/entrypoints/background/tools/index.ts` (and `packages/shared/src/tools.ts` if an internal extension schema is shared).
 
-4. **Implement the tool executor in `app/chrome-extension/entrypoints/background/tools/browser/`**:
-   Extend `BaseBrowserToolExecutor` and implement `execute(args)`.
-
-5. **Register the executor in `app/chrome-extension/entrypoints/background/tools/browser/index.ts`** in `toolsMap`.
-
-6. **Regenerate tool documentation**:
+4. **Regenerate command documentation and sync skill mirrors**:
 
    ```bash
    pnpm --filter chrome-mcp-shared build
-   node scripts/gen-tools-doc.mjs
+   pnpm docs:commands
+   node scripts/sync-skills.mjs
    ```
 
-7. **Add automated tests**:
-   Add a unit test in `app/chrome-extension/tests/` and verify with `pnpm --filter chrome-mcp-server test` and `pnpm test`.
+5. **Add automated tests**:
+   Add focused tests in `app/chrome-extension/tests/`, `app/native-server/src/`, or `scripts/browserpaw-commands.test.mjs`, and verify with `pnpm verify`.
 
 ### Core Architecture & Security Guidelines for Contributors
 
-- **Sender Authentication**: Any `chrome.runtime.onMessage` listener must strictly validate `_sender.id === chrome.runtime.id && !_sender.tab` to reject unauthorized messages from web page content scripts or external extensions.
+- **Sender Authentication**: Every `chrome.runtime.onMessage` listener must validate `_sender.id === chrome.runtime.id` and reject tab senders outside explicit allowlisted bridges (`options.html` management restricted to `frameId === 0`, and `agent-cursor`), enforced by `scripts/check-invariants.mjs`.
 - **DOM XSS Defense**: Never interpolate untrusted strings or user inputs into `innerHTML`. Construct elements using safe DOM APIs (`document.createElement`, `document.createTextNode`, or `textContent`).
-- **Cross-Frame Isolation**: Always scope inpage scripts to target frames (`frameIds: [targetFrameId]`) and reindex subframe element numbers to avoid polluting the main frame's WeakRef element map.
+- **Cross-Frame Isolation**: Scope in-page scripts to target frames (`frameIds: [targetFrameId]`), enforce `assertFrameInjectable` before subframe injection, and keep element refs isolated via persistent `documentId`-keyed namespaces.
 - **CDP Domain Lifecycle**: Use `CDPSessionManager.enableDomain` and `disableDomain` for reference-counted domain enablement. Never call raw CDP `*.disable` on core pinned domains (`Page`, `Network`).
 - **Debugger Anti-Hang**: Use `detach(tabId, 'timeout-guard')` or `detachDebugger(tabId)` to forcefully detach physical debuggers on unresponsive pages without refcount underflows.
 - **MV3 Storage Persistence**: Any background manager state (`affinityMap`, `managedGroups`, `favicons`) must synchronize with `chrome.storage.session` to survive 30-second MV3 service worker dormancy.
@@ -137,7 +136,10 @@ git checkout -b feature/your-feature-name
 3. **Test your changes**
    - Ensure all existing tests pass
    - Test the Chrome extension manually
-   - Verify MCP protocol compatibility
+   - Verify the CLI, Native loopback protocol and extension integration
+   - **Authentic Evidence Integrity**: Never hand-edit or fabricate `sourceFingerprint`, `buildId`, delivery hashes, or test `status` fields.
+   - **Documentation Edit Re-verification**: Documentation changes invalidate prior verification fingerprints; rerun the full gate before a release or delivery claim. Focused documentation checks are sufficient during iteration.
+   - **Browser Acceptance vs. Simulated Tests**: Mocked or simulated E2E runs are development checks and do **not** constitute browser acceptance. Real browser verification requires loading into Chrome, performing a manual extension reload in `chrome://extensions`, and confirming matching runtime `buildId` via `browserpaw doctor` (or `browserpaw status`).
 
 4. **Commit your changes**
 
@@ -169,7 +171,7 @@ When reporting bugs, please include:
 - **Expected behavior**: What should happen
 - **Actual behavior**: What actually happens
 - **Screenshots/logs**: If applicable
-- **MCP client**: Which MCP client you're using (Claude Desktop, etc.)
+- **Client integration**: The Agent host, plugin or shell integration in use
 
 ## 💡 Feature Requests
 
@@ -189,15 +191,15 @@ For feature requests, please provide:
 - Use `console.log` statements for debugging
 - Monitor the native messaging connection in the background script
 
-### Testing MCP Protocol
+### Testing the CLI and Native Protocol
 
-- Use MCP Inspector for protocol debugging
-- Test with different MCP clients (Claude Desktop, custom clients)
-- Verify tool schemas and responses match MCP specifications
+- Use `browserpaw help`, `browserpaw status` and `browserpaw doctor` for offline and live diagnostics
+- Test raw browser commands and JSON receipts from a shell
+- Verify Native loopback and extension responses through the existing test suites
 
 ## 📚 Resources
 
-- [Model Context Protocol Specification](https://modelcontextprotocol.io/)
+- [Chrome Native Messaging documentation](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 - [Chrome Extension Development](https://developer.chrome.com/docs/extensions/)
 - [WXT Framework Documentation](https://wxt.dev/)
 - [TypeScript Handbook](https://www.typescriptlang.org/docs/)

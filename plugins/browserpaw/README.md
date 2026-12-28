@@ -1,24 +1,36 @@
-# BrowserPaw Portable Plugin
+# BrowserPaw Portable Plugin (ChatGPT / Codex / Agent Plugins v1)
 
-This package follows Agent Plugins v1 for ChatGPT and Codex. Install it through the
-marketplace entry in `.agents/plugins/marketplace.json`; do not edit client plugin
-caches by hand.
+Portable Agent Plugins v1.0.0 package for **ChatGPT**, **Codex**, and Agent Plugins hosts that provide local shell execution alongside Chrome or Chromium.
 
-Official specification: <https://developers.openai.com/plugins/build/plugins>.
+## Packaging Capabilities & Boundaries
 
-Validated with Codex `0.166.0` in an isolated marketplace installation. The
-installed package contains the root `plugin.json`, `mcp.json`, and `skills/`
-layout and excludes developer-only `AGENTS.md`, `.codex-plugin`, and
-`mcp-skills` compatibility copies.
+- **Base Skill only (by OpenAI spec)**: OpenAI's universal ChatGPT and Codex Plugin Directory does not auto-install npm runtime dependencies (npm marketplace sources download without lifecycle scripts and without `bin/` `PATH` injection), and public directory listings cannot bundle lifecycle hooks. Keeping this package pure (`plugin.json` + `assets/` icons + canonical `skills/browserpaw/`) satisfies the Agent Plugins v1.0.0 schema and Codex interface requirements.
+- **Zero conflict with self-learned workflows**: The read-only base skill lives inside this plugin package, while evolving site skills and CLI recipes live under `~/.browserpaw` and are discovered via `browserpaw recipe find` / `browserpaw recipe run`.
 
-The stdio MCP server is `mcp-chrome-stdio`. It connects to the locally installed
-BrowserPaw Native Host and exposes the canonical `chrome_*` tools.
+## Installation
 
-The client-neutral skill is in `skills/browserpaw/`. Edit only
-`skills/browserpaw/` at the repository root, then run
-`node scripts/sync-skills.mjs`.
+> **Quick Start alternative:** The root [README](../../README.md) explains how to install the Chrome Web Store extension plus the global CLI and Skill (`npm install -g browserpaw@latest && browserpaw setup`).
 
-Verified self-learning skills stay in the Native store
-`$BROWSERPAW_HOME/skills` (default `~/.browserpaw/skills`). They are shared by
-every client connected to the same Native Host and are not copied into this
-plugin.
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, then install the CLI and register the Native Messaging host:
+
+   ```sh
+   npm install -g browserpaw@latest
+   browserpaw setup --no-skill
+   ```
+
+   For Chromium or offline setups without Chrome Web Store access, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
+
+2. Add this repository as a Codex plugin marketplace and install the plugin (or pass a local checkout path via `.agents/plugins/marketplace.json` for local development):
+
+   ```sh
+   codex plugin marketplace add GoldenLoaf24h/browserpaw
+   codex plugin add browserpaw@browserpaw
+   ```
+
+   To refresh an existing marketplace checkout later, run `codex plugin marketplace upgrade browserpaw`. Verify the live browser bridge with `browserpaw status`.
+
+## Upgrading from v4
+
+Remove any legacy `[mcp_servers.browserpaw]` or `[mcp_servers.chrome-mcp]` blocks from `~/.codex/config.toml`, install `browserpaw@latest`, run `browserpaw setup --no-skill`, and switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry). See [docs/MIGRATION.md](../../docs/MIGRATION.md).
+
+Open [the bundled skill](skills/browserpaw/SKILL.md) for the complete Agent workflow.

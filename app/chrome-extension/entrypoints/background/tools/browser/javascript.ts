@@ -13,10 +13,12 @@
  * - Detailed error classification
  */
 
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { assertTaskDomainUrl, TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { TaskCancelledError, throwIfAborted } from '@/utils/action-abort';
+import { watchActionNavigation } from '@/utils/action-navigation';
 import {
   assertTabInjectable,
   ExpectedPageRestrictionError,
@@ -24,17 +26,43 @@ import {
   restrictedUrlErrorMessage,
   logUnexpectedToolError,
 } from '@/utils/restricted-url';
+import { DEFAULT_MAX_OUTPUT_BYTES, sanitizeText } from '@/utils/output-sanitizer';
 import {
-  DEFAULT_MAX_OUTPUT_BYTES,
-  sanitizeAndLimitOutput,
-  sanitizeText,
-} from '@/utils/output-sanitizer';
+  DialogOpenedError,
+  createDialogInterruptResponse,
+  isCdpDispatchTimeoutError,
+  raceCdp,
+} from '@/utils/race-cdp';
+import { detectSingleExpression, prepareUserCodeBody } from './js-code-analyzer';
+import {
+  captureEvaluationBaseline,
+  evaluationNavigation,
+  observeEvaluationEffects,
+  readEvaluationFrame,
+} from './javascript-effects';
+
+import { MCP_INPAGE_HELPERS } from './javascript-page-helpers';
+import { encodeEvaluationValue, type EvaluationResultMeta } from './javascript-value';
+import {
+  buildJavaScriptErrorResponse,
+  buildJavaScriptSuccessResponse,
+  formatEvaluationResult,
+  markOutcomeUnknown,
+  type EvaluationEffects,
+  type ExecutionError,
+  type ExecutionFailure,
+  type ExecutionResult,
+  type RefBridgeDiagnostic,
+} from './javascript-result';
+
+export { detectSingleExpression, MCP_INPAGE_HELPERS };
 
 // ============================================================================
 // Constants
 // ============================================================================
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_OUTPUT_BYTES = 512 * 1024;
 const CDP_SESSION_KEY = 'javascript';
 // Upper bound on the elements one evaluation may stamp; fast snapshots cap at 250
 // actions and a standard index tree beyond a few hundred is not a ref target.
@@ -42,659 +70,9 @@ const REF_BRIDGE_MAX = 500;
 // Best-effort removal must not extend a call whose evaluation already finished.
 const CLEANUP_TIMEOUT_MS = 1_000;
 
-// Each evaluation gets its own stamp attribute and binds the helper to it; the
-// binding is declared here so `MCP_INPAGE_HELPERS` stays self-contained.
-export const MCP_INPAGE_HELPERS = `let __browserpawRefAttr = '';
-const mcp = (() => {
-  // Snapshot indexes live in the extension's isolated world, which page-world code
-  // cannot read. While an evaluation runs, the background stamps the elements behind
-  // the indexes the code mentions with an attribute private to that evaluation and
-  // binds the helper to it, so a numeric ref resolves through the DOM instead of the
-  // isolated caches. Overlapping evaluations cannot see each other's stamps.
-  const fromRefAttr = (id) => {
-    if (typeof __browserpawRefAttr !== 'string' || !__browserpawRefAttr) return undefined;
-    let el = null;
-    try {
-      el = document.querySelector('[' + __browserpawRefAttr + '="' + id + '"]');
-    } catch {
-      return undefined;
-    }
-    if (el && el.isConnected !== false) return el;
-    try {
-      const searchShadow = (root) => {
-        const walker = document.createTreeWalker(root, 1 /* NodeFilter.SHOW_ELEMENT */);
-        let curr = walker.nextNode();
-        while (curr) {
-          if (curr.shadowRoot) {
-            try {
-              const found = curr.shadowRoot.querySelector('[' + __browserpawRefAttr + '="' + id + '"]');
-              if (found && found.isConnected !== false) return found;
-            } catch {}
-            const deeper = searchShadow(curr.shadowRoot);
-            if (deeper) return deeper;
-          }
-          curr = walker.nextNode();
-        }
-        return null;
-      };
-      const foundInShadow = searchShadow(document);
-      if (foundInShadow) return foundInShadow;
-    } catch {}
-    return undefined;
-  };
-
-  const parseTargetIndex = (val) => {
-    if (typeof val === 'number') return Number.isSafeInteger(val) && val > 0 ? val : null;
-    if (typeof val === 'string') {
-      const m = val.trim().match(/^(?:ref_|e)?(\\d+)$/i);
-      if (m) {
-        const n = parseInt(m[1], 10);
-        return Number.isSafeInteger(n) && n > 0 ? n : null;
-      }
-    }
-    return null;
-  };
-
-  // Robust :has-text evaluator supporting:
-  // 1. Quotes with escaped characters: :has-text("Submit 'Now'")
-  // 2. Regular expressions: :has-text(/失效|无货/)
-  // 3. Comma-separated selectors: button:has-text("A"), button:has-text("B")
-  // 4. Non-terminal pseudo-selectors: tr:has-text("Order #123") button
-  // 5. Chained filters: div:has-text("A"):has-text("B")
-  // 6. Innermost element matching for single element queries
-  const splitTopLevelCommas = (selector) => {
-    const parts = [];
-    let current = '';
-    let inSingleQuote = false;
-    let inDoubleQuote = false;
-    let parenDepth = 0;
-
-    for (let i = 0; i < selector.length; i++) {
-      const ch = selector[i];
-      const prev = i > 0 ? selector[i - 1] : '';
-
-      if (ch === "'" && !inDoubleQuote && prev !== '\\\\') {
-        inSingleQuote = !inSingleQuote;
-        current += ch;
-      } else if (ch === '"' && !inSingleQuote && prev !== '\\\\') {
-        inDoubleQuote = !inDoubleQuote;
-        current += ch;
-      } else if (ch === '(' && !inSingleQuote && !inDoubleQuote) {
-        parenDepth++;
-        current += ch;
-      } else if (ch === ')' && !inSingleQuote && !inDoubleQuote) {
-        if (parenDepth > 0) parenDepth--;
-        current += ch;
-      } else if (ch === ',' && !inSingleQuote && !inDoubleQuote && parenDepth === 0) {
-        if (current.trim()) parts.push(current.trim());
-        current = '';
-      } else {
-        current += ch;
-      }
-    }
-    if (current.trim()) parts.push(current.trim());
-    return parts;
-  };
-
-  const extractFirstHasText = (sel) => {
-    const idx = sel.indexOf(':has-text(');
-    if (idx === -1) return null;
-
-    const prefix = sel.slice(0, idx).trim() || '*';
-    const afterOpen = sel.slice(idx + ':has-text('.length);
-
-    let inSingle = false;
-    let inDouble = false;
-    let closeIdx = -1;
-
-    for (let i = 0; i < afterOpen.length; i++) {
-      const ch = afterOpen[i];
-      const prev = i > 0 ? afterOpen[i - 1] : '';
-      if (ch === "'" && !inDouble && prev !== '\\\\') {
-        inSingle = !inSingle;
-      } else if (ch === '"' && !inSingle && prev !== '\\\\') {
-        inDouble = !inDouble;
-      } else if (ch === ')' && !inSingle && !inDouble) {
-        closeIdx = i;
-        break;
-      }
-    }
-
-    if (closeIdx === -1) return null;
-
-    const rawArg = afterOpen.slice(0, closeIdx).trim();
-    const suffix = afterOpen.slice(closeIdx + 1);
-
-    let pattern = rawArg;
-    const regexMatch = /^\\/(.+)\\/([gimsuy]*)$/.exec(rawArg);
-    if (regexMatch) {
-      try {
-        pattern = new RegExp(regexMatch[1], regexMatch[2]);
-      } catch {
-        pattern = rawArg;
-      }
-    } else if (
-      (rawArg.startsWith('"') && rawArg.endsWith('"')) ||
-      (rawArg.startsWith("'") && rawArg.endsWith("'"))
-    ) {
-      pattern = rawArg.slice(1, -1).replace(/\\\\(["'])/g, '$1');
-    }
-
-    return { prefix, pattern, suffix };
-  };
-
-  const elementMatchesPattern = (el, pattern) => {
-    const text = el.innerText || el.textContent || '';
-    if (pattern instanceof RegExp) {
-      return pattern.test(text);
-    }
-    return text.includes(pattern);
-  };
-
-  const queryHasTextSingleSelector = (root, selector, single) => {
-    const parsed = extractFirstHasText(selector);
-    if (!parsed) {
-      // extractFirstHasText found no closing paren, so this selector still
-      // carries :has-text(. The native engine rejects it and the patched
-      // prototypes would just recurse back here, so bail out instead.
-      if (selector.includes(':has-text(')) return [];
-      try {
-        return single
-          ? (root.querySelector(selector) ? [root.querySelector(selector)] : [])
-          : Array.from(root.querySelectorAll(selector));
-      } catch {
-        return [];
-      }
-    }
-
-    const { prefix, pattern, suffix } = parsed;
-    let baseCandidates;
-    try {
-      baseCandidates = Array.from(root.querySelectorAll(prefix));
-    } catch {
-      baseCandidates = [];
-    }
-
-    const matchedPrefix = baseCandidates.filter((el) => elementMatchesPattern(el, pattern));
-
-    const trimmedSuffix = suffix.trim();
-    if (!trimmedSuffix) {
-      if (single) {
-        if (matchedPrefix.length === 0) return [];
-        // Innermost match: element that does not contain another matched candidate
-        const innermost = matchedPrefix.find(
-          (el) => !matchedPrefix.some((other) => other !== el && el.contains(other)),
-        );
-        return [innermost || matchedPrefix[0]];
-      }
-      return matchedPrefix;
-    }
-
-    // Process suffix
-    const results = [];
-    const seen = new Set();
-
-    for (const parent of matchedPrefix) {
-      let childMatches;
-      if (trimmedSuffix.startsWith(':has-text(')) {
-        childMatches = queryHasTextSingleSelector(parent, '*' + trimmedSuffix, single);
-      } else {
-        const isCombinator = /^[>+~]/.test(trimmedSuffix);
-        const childSel = isCombinator ? \`:scope \${trimmedSuffix}\` : trimmedSuffix;
-        if (childSel.includes(':has-text(')) {
-          childMatches = queryHasTextSingleSelector(parent, childSel, single);
-        } else {
-          try {
-            childMatches = single
-              ? (parent.querySelector(childSel) ? [parent.querySelector(childSel)] : [])
-              : Array.from(parent.querySelectorAll(childSel));
-          } catch {
-            childMatches = [];
-          }
-        }
-      }
-
-      for (const m of childMatches) {
-        if (!seen.has(m)) {
-          seen.add(m);
-          results.push(m);
-          if (single) return results;
-        }
-      }
-    }
-
-    return results;
-  };
-
-  const queryWithHasText = (root, selector, single = false) => {
-    if (typeof selector !== 'string') return single ? null : [];
-    if (!selector.includes(':has-text(')) {
-      try {
-        return single ? root.querySelector(selector) : Array.from(root.querySelectorAll(selector));
-      } catch {
-        return single ? null : [];
-      }
-    }
-
-    const parts = splitTopLevelCommas(selector);
-    if (parts.length === 1) {
-      const res = queryHasTextSingleSelector(root, parts[0], single);
-      return single ? res[0] || null : res;
-    }
-
-    const combined = [];
-    const seen = new Set();
-    for (const part of parts) {
-      const res = queryHasTextSingleSelector(root, part, single);
-      for (const el of res) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          combined.push(el);
-          if (single) return el;
-        }
-      }
-    }
-    return single ? combined[0] || null : combined;
-  };
-
-  // Every evaluation owns exactly one hold on the shared prototype patch so
-  // overlapping evaluations never restore the prototypes out from under each
-  // other; the last holder restores the captured originals.
-  let hasTextPolyfillHeld = false;
-
-  // Ownership token. The marker lives on the page's globalThis, where a page
-  // may define a similarly shaped value of its own; only an object carrying
-  // this registry symbol is BrowserPaw state that may be adopted or deleted.
-  const POLYFILL_TOKEN = Symbol.for('browserpaw:has-text-polyfill:v1');
-  const isOwnedPolyfill = (value) =>
-    !!value &&
-    typeof value === 'object' &&
-    value[POLYFILL_TOKEN] === true &&
-    typeof value.count === 'number' &&
-    typeof value.docQS === 'function';
-
-  const restoreHasTextPolyfill = () => {
-    if (!hasTextPolyfillHeld) return;
-    hasTextPolyfillHeld = false;
-    const installed = globalThis.__mcpHasTextPolyfill;
-    if (!isOwnedPolyfill(installed)) return;
-    installed.count -= 1;
-    if (installed.count > 0) return;
-    Document.prototype.querySelector = installed.docQS;
-    Document.prototype.querySelectorAll = installed.docQSA;
-    Element.prototype.querySelector = installed.elQS;
-    Element.prototype.querySelectorAll = installed.elQSA;
-    delete globalThis.__mcpHasTextPolyfill;
-  };
-
-  const installHasTextPolyfill = () => {
-    if (typeof Document === 'undefined' || hasTextPolyfillHeld) return;
-    // Any marker that already exists belongs either to another evaluation
-    // (ours, shared through its reference count) or to the page. A foreign
-    // value is never overwritten or mutated, and no prototype patch is
-    // installed over it.
-    if ('__mcpHasTextPolyfill' in globalThis) {
-      const installed = globalThis.__mcpHasTextPolyfill;
-      if (isOwnedPolyfill(installed)) {
-        installed.count += 1;
-        hasTextPolyfillHeld = true;
-      }
-      return;
-    }
-    try {
-      const origDocQS = Document.prototype.querySelector;
-      const origDocQSA = Document.prototype.querySelectorAll;
-      const origElQS = Element.prototype.querySelector;
-      const origElQSA = Element.prototype.querySelectorAll;
-
-      const wrap = (orig, single) =>
-        function (sel) {
-          if (typeof sel === 'string' && sel.includes(':has-text(')) {
-            return queryWithHasText(this, sel, single);
-          }
-          return orig.call(this, sel);
-        };
-
-      // Publish the state before patching so a partial failure still restores
-      // whatever was already replaced.
-      globalThis.__mcpHasTextPolyfill = {
-        [POLYFILL_TOKEN]: true,
-        docQS: origDocQS,
-        docQSA: origDocQSA,
-        elQS: origElQS,
-        elQSA: origElQSA,
-        count: 1,
-      };
-      hasTextPolyfillHeld = true;
-
-      Document.prototype.querySelector = wrap(origDocQS, true);
-      Document.prototype.querySelectorAll = wrap(origDocQSA, false);
-      Element.prototype.querySelector = wrap(origElQS, true);
-      Element.prototype.querySelectorAll = wrap(origElQSA, false);
-    } catch {
-      restoreHasTextPolyfill();
-    }
-  };
-
-  installHasTextPolyfill();
-
-  const resolve = (t) => {
-    const targetIdx = parseTargetIndex(t);
-    if (targetIdx !== null) {
-      return fromRefAttr(targetIdx) || null;
-    }
-    if (typeof t === 'number') {
-      return null;
-    }
-    if (typeof t === 'string') {
-      const trimmed = t.trim();
-      if (/^(?:ref_|e)?\\d+$/i.test(trimmed)) {
-        return null;
-      }
-      if (trimmed.startsWith('#')) {
-        const byId = document.getElementById(trimmed.slice(1));
-        if (byId) return byId;
-      }
-      if (t.includes(':has-text(')) {
-        return queryWithHasText(document, t, true);
-      }
-      try {
-        return document.querySelector(t);
-      } catch {
-        return null;
-      }
-    }
-    return t instanceof Element ? t : null;
-  };
-
-  const isVisible = (t) => {
-    const el = resolve(t);
-    if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (
-      style.display === 'none' ||
-      style.visibility === 'hidden' ||
-      parseFloat(style.opacity || '1') <= 0
-    ) {
-      return false;
-    }
-    const r = el.getBoundingClientRect();
-    const hasSize =
-      (r && r.width > 0 && r.height > 0) ||
-      (typeof el.offsetWidth === 'number' && el.offsetWidth > 0 && el.offsetHeight > 0);
-    return hasSize;
-  };
-
-  return {
-    get: resolve,
-    run: async (fn) => {
-      if (typeof fn !== 'function') return fn;
-      return await fn(mcp);
-    },
-    query: (selector, textPattern) => {
-      if (textPattern !== undefined) {
-        let els;
-        if (typeof selector === 'string' && selector.includes(':has-text(')) {
-          els = queryWithHasText(document, selector, false);
-        } else {
-          try {
-            els = Array.from(document.querySelectorAll(selector));
-          } catch {
-            els = [];
-          }
-        }
-        const matched = els.find((el) => {
-          const txt = el.innerText || el.textContent || '';
-          return textPattern instanceof RegExp
-            ? textPattern.test(txt)
-            : txt.includes(String(textPattern));
-        });
-        return matched || null;
-      }
-      return resolve(selector);
-    },
-    queryAll: (selector, textPattern) => {
-      let els;
-      if (typeof selector === 'string' && selector.includes(':has-text(')) {
-        els = queryWithHasText(document, selector, false);
-      } else {
-        try {
-          els = Array.from(document.querySelectorAll(selector));
-        } catch {
-          els = [];
-        }
-      }
-      if (textPattern !== undefined) {
-        return els.filter((el) => {
-          const txt = el.innerText || el.textContent || '';
-          return textPattern instanceof RegExp
-            ? textPattern.test(txt)
-            : txt.includes(String(textPattern));
-        });
-      }
-      return els;
-    },
-    findByText: (textOrRegex, selector = '*') => {
-      let els;
-      if (typeof selector === 'string' && selector.includes(':has-text(')) {
-        els = queryWithHasText(document, selector, false);
-      } else {
-        try {
-          els = Array.from(document.querySelectorAll(selector));
-        } catch {
-          els = [];
-        }
-      }
-      const matched = els.find((el) => {
-        const txt = el.innerText || el.textContent || '';
-        return textOrRegex instanceof RegExp
-          ? textOrRegex.test(txt)
-          : txt.includes(String(textOrRegex));
-      });
-      return matched || null;
-    },
-    findAllByText: (textOrRegex, selector = '*') => {
-      let els;
-      if (typeof selector === 'string' && selector.includes(':has-text(')) {
-        els = queryWithHasText(document, selector, false);
-      } else {
-        try {
-          els = Array.from(document.querySelectorAll(selector));
-        } catch {
-          els = [];
-        }
-      }
-      return els.filter((el) => {
-        const txt = el.innerText || el.textContent || '';
-        return textOrRegex instanceof RegExp
-          ? textOrRegex.test(txt)
-          : txt.includes(String(textOrRegex));
-      });
-    },
-    isVisible,
-    click: async (t, options) => {
-      if (options?.waitFor) {
-        const timeout = typeof options.waitFor === 'number' ? options.waitFor : 5000;
-        await mcp.waitFor(t, timeout);
-      }
-      const el = resolve(t);
-      if (!el) throw new Error('Element not found: ' + t);
-      if (typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-      const r = el.getBoundingClientRect();
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
-      const init = {
-        bubbles: true,
-        cancelable: true,
-        clientX: x,
-        clientY: y,
-        button: 0,
-      };
-      el.dispatchEvent(new MouseEvent('mousemove', { ...init, buttons: 0 }));
-      el.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1 }));
-      el.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
-      if (typeof el.click === 'function') {
-        el.click();
-      } else {
-        el.dispatchEvent(new MouseEvent('click', { ...init, buttons: 0 }));
-      }
-      if (options?.double) {
-        el.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1, detail: 2 }));
-        el.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0, detail: 2 }));
-        if (typeof el.click === 'function') {
-          el.click();
-        } else {
-          el.dispatchEvent(new MouseEvent('click', { ...init, buttons: 0, detail: 2 }));
-        }
-        el.dispatchEvent(new MouseEvent('dblclick', { ...init, buttons: 0, detail: 2 }));
-      }
-      return true;
-    },
-    fill: async (t, text, clearFirst = true) => {
-      const el = resolve(t);
-      if (!el) throw new Error('Element not found: ' + t);
-      if (typeof el.focus === 'function') el.focus();
-      if ('value' in el) {
-        const val = String(text ?? '');
-        const isInput = typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement;
-        const isTextArea = typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement;
-        const proto = isInput
-          ? (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null)
-          : isTextArea
-            ? (typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement.prototype : null)
-            : Object.getPrototypeOf(el);
-        const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
-        if (clearFirst) {
-          if (nativeSetter) nativeSetter.call(el, '');
-          else el.value = '';
-        }
-        if (nativeSetter) {
-          nativeSetter.call(el, val);
-        } else {
-          el.value = val;
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      } else if (el.isContentEditable) {
-        if (clearFirst) el.innerText = '';
-        el.innerText = String(text ?? '');
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      return true;
-    },
-    check: async (t, checked = true) => {
-      const el = resolve(t);
-      if (!el) throw new Error('Element not found: ' + t);
-      if ('checked' in el && el.checked !== checked) {
-        const proto = typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null;
-        const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'checked')?.set : null;
-        if (nativeSetter) {
-          nativeSetter.call(el, checked);
-        } else {
-          el.checked = checked;
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      return true;
-    },
-    press: async (key, t) => {
-      const el = t ? resolve(t) : document.activeElement || document.body;
-      if (!el) throw new Error('Target not found for press');
-      const eventInit = { key, bubbles: true, cancelable: true };
-      el.dispatchEvent(new KeyboardEvent('keydown', eventInit));
-      el.dispatchEvent(new KeyboardEvent('keypress', eventInit));
-      el.dispatchEvent(new KeyboardEvent('keyup', eventInit));
-      return true;
-    },
-    scrollIntoView: (t, align = 'center') => {
-      const el = resolve(t);
-      if (!el) return false;
-      el.scrollIntoView({ block: align, inline: align, behavior: 'auto' });
-      return true;
-    },
-    extract: (t, prop = 'text') => {
-      const el = resolve(t);
-      if (!el) return null;
-      if (prop === 'text') return el.innerText || el.textContent || '';
-      if (prop === 'value') return el.value ?? '';
-      return el.getAttribute?.(prop) ?? el[prop] ?? null;
-    },
-    waitFor: async (t, msOrOpts = 5000, intervalMs = 100) => {
-      let ms = 5000;
-      let interval = 100;
-      let requireVisible = false;
-      if (typeof msOrOpts === 'number') {
-        ms = msOrOpts;
-        interval = typeof intervalMs === 'number' ? intervalMs : 100;
-      } else if (msOrOpts && typeof msOrOpts === 'object') {
-        ms = typeof msOrOpts.timeout === 'number' ? msOrOpts.timeout : 5000;
-        interval = typeof msOrOpts.interval === 'number' ? msOrOpts.interval : 100;
-        requireVisible = Boolean(msOrOpts.visible);
-      }
-      const start = Date.now();
-      while (Date.now() - start < ms) {
-        if (typeof t === 'function') {
-          try {
-            const res = await t();
-            if (res) return res;
-          } catch {}
-        } else {
-          const el = resolve(t);
-          if (el && el.isConnected) {
-            if (!requireVisible || isVisible(el)) return el;
-          }
-        }
-        await new Promise((r) => setTimeout(r, interval));
-      }
-      throw new Error(
-        'Timeout (' +
-          ms +
-          'ms) waiting for: ' +
-          (typeof t === 'function' ? 'predicate function' : t),
-      );
-    },
-    waitForText: async (textOrRegex, selector = '*', msOrOpts = 5000, intervalMs = 100) => {
-      let ms = 5000;
-      let interval = 100;
-      if (typeof msOrOpts === 'number') {
-        ms = msOrOpts;
-        interval = typeof intervalMs === 'number' ? intervalMs : 100;
-      } else if (msOrOpts && typeof msOrOpts === 'object') {
-        ms = typeof msOrOpts.timeout === 'number' ? msOrOpts.timeout : 5000;
-        interval = typeof msOrOpts.interval === 'number' ? msOrOpts.interval : 100;
-      }
-      const start = Date.now();
-      while (Date.now() - start < ms) {
-        const el = mcp.findByText(textOrRegex, selector);
-        if (el && el.isConnected) return el;
-        await new Promise((r) => setTimeout(r, interval));
-      }
-      throw new Error('Timeout (' + ms + 'ms) waiting for text: ' + textOrRegex);
-    },
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-    fetch: (url, opts) => window.fetch(url, opts),
-    installHasTextPolyfill,
-    restoreHasTextPolyfill,
-  };
-})();
-`;
-
 // ============================================================================
 // Types
 // ============================================================================
-
-type ExecutionEngine = 'cdp' | 'scripting';
-
-type ErrorKind =
-  | 'debugger_conflict'
-  | 'timeout'
-  | 'syntax_error'
-  | 'runtime_error'
-  | 'cdp_error'
-  | 'scripting_error';
 
 interface JavaScriptToolParams {
   code?: string;
@@ -704,76 +82,15 @@ interface JavaScriptToolParams {
   contextId?: number;
   timeoutMs?: number;
   maxOutputBytes?: number;
-}
-
-interface ExecutionError {
-  kind: ErrorKind;
-  message: string;
-  details?: {
-    url?: string;
-    lineNumber?: number;
-    columnNumber?: number;
-  };
-}
-
-interface ExecutionMetrics {
-  elapsedMs: number;
-}
-
-interface JavaScriptToolResult {
-  success: boolean;
-  tabId: number;
-  engine: ExecutionEngine;
-  status?: 'unknown';
-  outcome?: 'unknown';
-  retry?: false;
-  result?: string;
-  truncated?: boolean;
-  redacted?: boolean;
-  warnings?: string[];
-  error?: ExecutionError;
-  metrics?: ExecutionMetrics;
+  observeEffects?: 'navigation' | 'snapshot';
+  allowNavigation?: boolean;
 }
 
 interface ExecutionOptions {
   timeoutMs: number;
   maxOutputBytes: number;
-}
-
-// Discriminated union for execution results
-type ExecutionSuccess = {
-  ok: true;
-  engine: ExecutionEngine;
-  output: string;
-  truncated: boolean;
-  redacted: boolean;
-};
-
-type ExecutionFailure = {
-  ok: false;
-  engine: ExecutionEngine;
-  error: ExecutionError;
-  status?: 'unknown';
-  outcome?: 'unknown';
-  retry?: false;
-};
-
-type ExecutionResult = ExecutionSuccess | ExecutionFailure;
-
-function markOutcomeUnknown(result: ExecutionFailure): ExecutionFailure {
-  const message = result.error.message;
-  return {
-    ...result,
-    status: 'unknown',
-    outcome: 'unknown',
-    retry: false,
-    error: {
-      ...result.error,
-      message: /outcome unknown/i.test(message)
-        ? message
-        : `JavaScript outcome unknown; do not replay: ${message}`,
-    },
-  };
+  signal?: AbortSignal;
+  beforeDispatch?: () => Promise<void>;
 }
 
 // ============================================================================
@@ -798,21 +115,49 @@ function normalizePositiveInt(value: unknown, fallback: number): number {
   return Math.max(1, Math.floor(value));
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      reject(new TaskCancelledError('while evaluating JavaScript'));
+    };
     const timer = setTimeout(() => {
+      cleanup();
       reject(new TimeoutError(timeoutMs));
     }, timeoutMs);
 
-    promise
-      .then(resolve)
-      .catch(reject)
-      .finally(() => clearTimeout(timer));
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
   });
 }
 
-function isTimeoutError(error: unknown): error is TimeoutError {
-  return error instanceof Error && error.name === 'TimeoutError';
+function timeRemaining(deadline: number): number {
+  return Math.max(0, Math.ceil(deadline - performance.now()));
+}
+
+function assertEvaluationReady(deadline: number, signal?: AbortSignal): void {
+  throwIfAborted(signal, 'before evaluating JavaScript');
+  if (timeRemaining(deadline) === 0) throw new TimeoutError(0);
+}
+
+function isTimeoutError(error: unknown): error is Error {
+  return (
+    (error instanceof Error && error.name === 'TimeoutError') || isCdpDispatchTimeoutError(error)
+  );
 }
 
 function isDebuggerConflictError(error: unknown): boolean {
@@ -820,63 +165,6 @@ function isDebuggerConflictError(error: unknown): boolean {
   return /Debugger is already attached|Another debugger is already attached|Cannot attach to this target/i.test(
     message,
   );
-}
-
-/**
- * Detect if user code is a single expression, correctly handling trailing semicolons,
- * single-line comments, and multi-line comments. Returns the expression string to return,
- * or null if code contains declarations or multi-statement blocks.
- */
-export function detectSingleExpression(code: string): string | null {
-  const rawTrimmed = code.trim();
-  if (!rawTrimmed || rawTrimmed.startsWith('return ') || rawTrimmed === 'return') {
-    return null;
-  }
-
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-
-  const isEvalBlocked = (err: any) =>
-    err instanceof EvalError ||
-    /eval|unsafe-eval|CSP|call to Function/i.test(String(err?.message || ''));
-  const isStatement = (s: string) =>
-    /^(?:const|let|var|function|class|if|for|while|do|switch|try|throw|return|break|continue|debugger|import|export)\b/.test(
-      s,
-    );
-
-  // 1. Direct check after stripping trailing semicolons
-  const direct = rawTrimmed.replace(/;+$/, '').trim();
-  try {
-    new AsyncFunction('return (\n' + direct + '\n);');
-    return direct;
-  } catch (err: any) {
-    if (isEvalBlocked(err) && !isStatement(direct) && !direct.includes(';')) {
-      return direct;
-    }
-  }
-
-  // 2. Clean comments and semicolons
-  const cleaned = direct
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n')
-    .map((line) => line.replace(/\/\/.*$/, '').trim())
-    .filter(Boolean)
-    .join(' ')
-    .trim()
-    .replace(/;+$/, '')
-    .trim();
-
-  if (cleaned && cleaned !== direct) {
-    try {
-      new AsyncFunction('return (\n' + cleaned + '\n);');
-      return cleaned;
-    } catch (err: any) {
-      if (isEvalBlocked(err) && !isStatement(cleaned) && !cleaned.includes(';')) {
-        return cleaned;
-      }
-    }
-  }
-
-  return null;
 }
 
 /**
@@ -888,23 +176,8 @@ export function wrapUserCode(code: string, refAttr = ''): string {
     // No helpers are injected for empty code, so there is nothing to scope.
     return `(async () => {\n${code}\n})()`;
   }
-  const expr = detectSingleExpression(code);
-  if (expr !== null) {
-    return wrapInScopedEvaluation(`return (\n${expr}\n);\n`, refAttr);
-  }
-  const trimmed = code.trim();
-  const declMatch = /^\s*(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=([\s\S]+)$/.exec(
-    trimmed,
-  );
-  if (declMatch) {
-    const varName = declMatch[1];
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    try {
-      new AsyncFunction(`${trimmed}\nreturn ${varName};`);
-      return wrapInScopedEvaluation(`${trimmed}\nreturn ${varName};\n`, refAttr);
-    } catch {}
-  }
-  return wrapInScopedEvaluation(`${code}\n`, refAttr);
+  const { body } = prepareUserCodeBody(code);
+  return wrapInScopedEvaluation(body, refAttr);
 }
 
 /**
@@ -928,6 +201,7 @@ function wrapInScopedEvaluation(body: string, refAttr = ''): string {
 interface CDPRemoteObject {
   type?: string;
   subtype?: string;
+  className?: string;
   value?: unknown;
   unserializableValue?: string;
   description?: string;
@@ -958,6 +232,19 @@ function extractReturnValue(remoteObject?: CDPRemoteObject): unknown {
   if (typeof remoteObject.description === 'string') return remoteObject.description;
 
   return undefined;
+}
+
+function remoteEvaluationMeta(remoteObject?: CDPRemoteObject): EvaluationResultMeta | undefined {
+  if (remoteObject?.type === 'bigint') return { valueType: 'bigint', structuralTruncated: false };
+  const type =
+    remoteObject?.subtype === 'node'
+      ? 'DOM node'
+      : (remoteObject?.className ?? remoteObject?.subtype);
+  if (!type || ['Object', 'Array', 'array', 'null'].includes(type)) return undefined;
+  const known = ['Map', 'Set', 'Date', 'RegExp', 'Error', 'DOM node'].includes(type)
+    ? type
+    : 'non-plain object';
+  return { valueType: known, structuralTruncated: false, unsupportedType: known };
 }
 
 function parseExceptionDetails(details: CDPExceptionDetails): ExecutionError {
@@ -993,6 +280,7 @@ async function executeInFrameMainWorld(
   expression: string,
   deadline: number,
   execution: { dispatched: boolean },
+  options: ExecutionOptions,
 ): Promise<CDPEvaluateResult> {
   const frame = await chrome.webNavigation.getFrame({ tabId, frameId });
   if (!frame?.documentId) throw new Error(`Frame ${frameId} has no active document`);
@@ -1054,11 +342,16 @@ async function executeInFrameMainWorld(
       }
     }
     if (!remote) throw new Error(`Frame ${frameId} is not in this tab's confirmed sessions`);
+    await options.beforeDispatch?.();
     const active = await chrome.webNavigation.getFrame({ tabId, frameId });
     if (active?.documentId !== frame.documentId)
       throw new Error('Frame navigated before JavaScript execution');
-    if (performance.now() >= deadline) throw new TimeoutError(0);
+    assertEvaluationReady(deadline, options.signal);
     // ResolveNode's default realm belongs to this document, preserving page globals in MAIN.
+    const existingFrameDialog = cdpSessionManager.getPendingDialog(tabId);
+    if (existingFrameDialog) {
+      throw new DialogOpenedError(existingFrameDialog, 'before');
+    }
     execution.dispatched = true;
     const response = await cdpSessionManager.sendFrameCommand<CDPEvaluateResult>(
       tabId,
@@ -1105,34 +398,38 @@ async function executeViaCdp(
     // Restricted pages (chrome://, web store, cloud metadata) are just as
     // reachable through Runtime.evaluate as through the scripting fallback,
     // so the guard has to run on the primary path too.
-    await assertTabInjectable(tabId);
+    await withTimeout(assertTabInjectable(tabId), options.timeoutMs, options.signal);
+    assertEvaluationReady(deadline, options.signal);
 
-    const expression = wrapUserCode(code, refAttr);
+    const expression = `(async () => (${encodeEvaluationValue.toString()})(await (${wrapUserCode(code, refAttr)})))()`;
 
     const response = await withTimeout(
       cdpSessionManager.withSession(tabId, CDP_SESSION_KEY, async () => {
         if (frameId !== undefined)
-          return executeInFrameMainWorld(tabId, frameId, expression, deadline, execution);
+          return executeInFrameMainWorld(tabId, frameId, expression, deadline, execution, options);
+        await options.beforeDispatch?.();
+        assertEvaluationReady(deadline, options.signal);
         const evalParams: Record<string, any> = {
           expression,
           returnByValue: true,
           awaitPromise: true,
           includeCommandLineAPI: true,
           // CDP internal timeout (ms), dual protection with outer withTimeout
-          timeout: options.timeoutMs,
+          timeout: timeRemaining(deadline),
         };
         if (typeof contextId === 'number') {
           evalParams.contextId = contextId;
         }
         execution.dispatched = true;
-        return (await cdpSessionManager.sendCommand(
+        return (await raceCdp(
           tabId,
           'Runtime.evaluate',
           evalParams,
+          timeRemaining(deadline) + 500,
         )) as CDPEvaluateResult;
       }),
-      // Outer timeout slightly longer to give CDP margin for timeout response
-      options.timeoutMs + 1000,
+      timeRemaining(deadline),
+      options.signal,
     );
 
     if (!response?.result && !response?.exceptionDetails) {
@@ -1145,27 +442,29 @@ async function executeViaCdp(
         ok: false,
         engine: 'cdp',
         error: parseExceptionDetails(response.exceptionDetails),
+        dispatched: true,
       };
     }
 
-    // Extract and sanitize the result
-    const value = extractReturnValue(response?.result);
-    const sanitized = sanitizeAndLimitOutput(value, { maxBytes: options.maxOutputBytes });
-
-    return {
-      ok: true,
-      engine: 'cdp',
-      output: sanitized.text,
-      truncated: sanitized.truncated,
-      redacted: sanitized.redacted,
-    };
+    const remoteMeta = remoteEvaluationMeta(response?.result);
+    return formatEvaluationResult(
+      'cdp',
+      remoteMeta?.unsupportedType
+        ? (response?.result?.description ?? `[${remoteMeta.unsupportedType}]`)
+        : extractReturnValue(response?.result),
+      options.maxOutputBytes,
+      remoteMeta,
+    );
   } catch (error) {
-    if (isTimeoutError(error)) {
+    if (error instanceof DialogOpenedError) {
+      throw error;
+    }
+    if (isTimeoutError(error) || error instanceof TaskCancelledError) {
       const failure: ExecutionFailure = {
         ok: false,
         engine: 'cdp',
         error: {
-          kind: 'timeout',
+          kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout',
           message: error.message,
         },
       };
@@ -1197,12 +496,24 @@ async function executeViaCdp(
 
 interface ScriptingExecutionResult {
   ok: boolean;
+  pending?: boolean;
+  missing?: boolean;
+  slotKey?: string;
   value?: unknown;
   error?: {
     name?: string;
     message?: string;
     stack?: string;
   };
+}
+
+const SCRIPTING_ASYNC_MARKER = '/*__PAW_ASYNC__*/\n';
+
+function isStrictCspEvalError(errorName: string | undefined, rawMessage: string): boolean {
+  return (
+    errorName === 'EvalError' ||
+    /unsafe-eval|Content Security Policy|\bCSP\b|call to Function/i.test(rawMessage)
+  );
 }
 
 async function executeViaScripting(
@@ -1213,71 +524,98 @@ async function executeViaScripting(
   frameId?: number,
 ): Promise<ExecutionResult> {
   const execution = { dispatched: false };
+  const deadline = performance.now() + options.timeoutMs;
+  const target: chrome.scripting.InjectionTarget =
+    typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
+  let activeSlotKey: string | null = null;
+  let cancelled = false;
+
+  const cleanupSlot = async (slotKey: string): Promise<void> => {
+    try {
+      await withTimeout(
+        chrome.scripting.executeScript({
+          target,
+          world: 'MAIN',
+          func: (key: string) => {
+            const g = globalThis as Record<string, unknown>;
+            if (g && Object.prototype.hasOwnProperty.call(g, key)) {
+              delete g[key];
+            }
+          },
+          args: [slotKey],
+        }),
+        CLEANUP_TIMEOUT_MS,
+      );
+    } catch {}
+  };
+
   const innerExecute = async (): Promise<ExecutionResult> => {
     await assertTabInjectable(tabId);
+    const { body: preparedBody, needsAsync } = prepareUserCodeBody(code);
+    const taggedBody = needsAsync ? `${SCRIPTING_ASYNC_MARKER}${preparedBody}` : preparedBody;
+    await options.beforeDispatch?.();
+    assertEvaluationReady(deadline, options.signal);
     execution.dispatched = true;
-    const target: chrome.scripting.InjectionTarget =
-      typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
+
+    // Chrome (verified on 150) does NOT await a Promise returned by an injected
+    // async func: InjectionResult.result silently becomes undefined. Keep the
+    // injected start func strictly synchronous, returning immediately for sync
+    // results and stashing async promises on globalThis for background polling.
     const results = await chrome.scripting.executeScript({
       target,
       world: 'MAIN',
-      func: async (
-        userCode: string,
+      func: (
+        codeBody: string,
         inpageHelpers?: string,
         refAttrName?: string,
-      ): Promise<ScriptingExecutionResult> => {
+        resultEncoder?: string,
+      ): ScriptingExecutionResult => {
         try {
-          // Use AsyncFunction constructor to support top-level await
-          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-          let codeToRun = userCode;
-          const rawTrimmed = userCode.trim();
-          if (rawTrimmed && !rawTrimmed.startsWith('return ') && rawTrimmed !== 'return') {
-            const direct = rawTrimmed.replace(/;+$/, '').trim();
-            let validExpr: string | null = null;
-            try {
-              new AsyncFunction(`return (\n${direct}\n);`);
-              validExpr = direct;
-            } catch {}
-            if (!validExpr) {
-              let cleaned = direct;
-              let changed = true;
-              while (changed) {
-                const prev = cleaned;
-                cleaned = cleaned
-                  .replace(/\/\/[^\r\n]*$/, '')
-                  .replace(/\/\*[\s\S]*?\*\/\s*$/, '')
-                  .trim()
-                  .replace(/;+$/, '')
-                  .trim();
-                changed = cleaned !== prev;
-              }
-              if (cleaned && cleaned !== direct) {
-                try {
-                  new AsyncFunction(`return (\n${cleaned}\n);`);
-                  validExpr = cleaned;
-                } catch {}
-              }
-            }
-            if (validExpr !== null) {
-              codeToRun = `return (\n${validExpr}\n);`;
-            } else {
-              const declMatch =
-                /^\s*(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*([\s\S]+?);?\s*$/.exec(
-                  rawTrimmed,
-                );
-              if (declMatch && !declMatch[2].includes(';\n') && !declMatch[2].includes(';\r\n')) {
-                codeToRun = `${userCode}\nreturn ${declMatch[1]};`;
-              }
-            }
+          const asyncMarker = '/*__PAW_ASYNC__*/\n';
+          const isAsync = codeBody.startsWith(asyncMarker);
+          const bodyToRun = isAsync ? codeBody.slice(asyncMarker.length) : codeBody;
+          const fullBody = `${inpageHelpers || ''}\n__browserpawRefAttr = ${JSON.stringify(refAttrName || '')};\ntry {\n${bodyToRun}\n} finally {\ntry {\nmcp.restoreHasTextPolyfill();\n} catch {}\n}`;
+          const FnCtor = isAsync
+            ? Object.getPrototypeOf(async function () {}).constructor
+            : Function;
+          const fn = new FnCtor(fullBody);
+          const encode = resultEncoder
+            ? new Function(`return (${resultEncoder})`)()
+            : (value: unknown) => value;
+          const raw = fn();
+          const isThenable =
+            raw !== null &&
+            (typeof raw === 'object' || typeof raw === 'function') &&
+            typeof raw.then === 'function';
+          if (!isThenable) {
+            return { ok: true, value: encode(raw) };
           }
-          // Helpers share the generated function scope with the user code, so
-          // `mcp` is a local binding and the teardown never touches page globals.
-          // The ref binding is assigned here rather than passed through user code.
-          const fn = new AsyncFunction(
-            `${inpageHelpers || ''}\n__browserpawRefAttr = ${JSON.stringify(refAttrName || '')};\ntry {\n${codeToRun}\n} finally {\ntry {\nmcp.restoreHasTextPolyfill();\n} catch {}\n}`,
+          const slotKey = `__pawEval_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          const box: {
+            settled: boolean;
+            ok: boolean;
+            value?: unknown;
+            error?: { name?: string; message?: string; stack?: string };
+          } = { settled: false, ok: false };
+          (globalThis as Record<string, unknown>)[slotKey] = box;
+          Promise.resolve(raw).then(
+            (resolvedValue) => {
+              box.ok = true;
+              box.value = encode(resolvedValue);
+              box.settled = true;
+            },
+            (rejectedErr: unknown) => {
+              const errObj = rejectedErr as Error;
+              box.ok = false;
+              box.error = {
+                name: errObj?.name ?? undefined,
+                message: errObj?.message ?? String(rejectedErr),
+                stack: errObj?.stack ?? undefined,
+              };
+              box.settled = true;
+            },
           );
-          const value = await fn();
-          return { ok: true, value };
+          return { ok: false, pending: true, slotKey };
         } catch (err: unknown) {
           const error = err as Error;
           return {
@@ -1290,12 +628,67 @@ async function executeViaScripting(
           };
         }
       },
-      args: [code, MCP_INPAGE_HELPERS, refAttr],
+      args: [taggedBody, MCP_INPAGE_HELPERS, refAttr, encodeEvaluationValue.toString()],
     });
 
     // Extract the first result
     const firstFrame = results?.[0];
-    const result = (firstFrame as { result?: ScriptingExecutionResult })?.result;
+    let result = (firstFrame as { result?: ScriptingExecutionResult })?.result;
+
+    if (result?.pending && typeof result.slotKey === 'string') {
+      const slotKey = result.slotKey;
+      activeSlotKey = slotKey;
+      let delayMs = 10;
+      while (!cancelled) {
+        const pollResults = await chrome.scripting.executeScript({
+          target,
+          world: 'MAIN',
+          func: (key: string): ScriptingExecutionResult => {
+            const g = globalThis as Record<string, any>;
+            const box = g?.[key];
+            if (!box) {
+              return { ok: false, missing: true };
+            }
+            if (!box.settled) {
+              return { ok: false, pending: true, slotKey: key };
+            }
+            delete g[key];
+            return box.ok ? { ok: true, value: box.value } : { ok: false, error: box.error };
+          },
+          args: [slotKey],
+        });
+        const pollResult = (pollResults?.[0] as { result?: ScriptingExecutionResult })?.result;
+        if (!pollResult || typeof pollResult !== 'object') {
+          activeSlotKey = null;
+          return markOutcomeUnknown({
+            ok: false,
+            engine: 'scripting',
+            error: {
+              kind: 'scripting_error',
+              message: 'No result returned while polling async executeScript',
+            },
+          });
+        }
+        if (pollResult.missing) {
+          activeSlotKey = null;
+          return markOutcomeUnknown({
+            ok: false,
+            engine: 'scripting',
+            error: {
+              kind: 'scripting_error',
+              message: 'Async script state lost before completion (page may have navigated)',
+            },
+          });
+        }
+        if (!pollResult.pending) {
+          activeSlotKey = null;
+          result = pollResult;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        delayMs = Math.min(50, delayMs * 2);
+      }
+    }
 
     if (!result || typeof result !== 'object') {
       return markOutcomeUnknown({
@@ -1309,14 +702,19 @@ async function executeViaScripting(
       const rawMessage = result.error?.message ?? 'JavaScript execution failed';
       const rawStack = result.error?.stack;
 
-      const message = sanitizeText(rawMessage).text;
+      let message = sanitizeText(rawMessage).text;
       const sanitizedStack = rawStack ? sanitizeText(rawStack).text : undefined;
 
       const isSyntaxError = result.error?.name === 'SyntaxError' || /SyntaxError/i.test(rawMessage);
+      if (isStrictCspEvalError(result.error?.name, rawMessage)) {
+        message +=
+          " (Blocked by the page's strict Content Security Policy in the scripting fallback. Close DevTools or detach any other debugger on this tab so BrowserPaw can run via CDP Runtime.evaluate, which bypasses page CSP.)";
+      }
 
       return {
         ok: false,
         engine: 'scripting',
+        dispatched: true,
         error: {
           kind: isSyntaxError ? 'syntax_error' : 'runtime_error',
           message: sanitizedStack ? `${message}\n${sanitizedStack}` : message,
@@ -1324,26 +722,21 @@ async function executeViaScripting(
       };
     }
 
-    // Sanitize the successful result
-    const sanitized = sanitizeAndLimitOutput(result.value, { maxBytes: options.maxOutputBytes });
-
-    return {
-      ok: true,
-      engine: 'scripting',
-      output: sanitized.text,
-      truncated: sanitized.truncated,
-      redacted: sanitized.redacted,
-    };
+    return formatEvaluationResult('scripting', result.value, options.maxOutputBytes);
   };
 
   try {
-    return await withTimeout(innerExecute(), options.timeoutMs);
+    return await withTimeout(innerExecute(), options.timeoutMs, options.signal);
   } catch (error) {
-    if (isTimeoutError(error)) {
+    cancelled = true;
+    if (isTimeoutError(error) || error instanceof TaskCancelledError) {
       const failure: ExecutionFailure = {
         ok: false,
         engine: 'scripting',
-        error: { kind: 'timeout', message: error.message },
+        error: {
+          kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout',
+          message: error.message,
+        },
       };
       return execution.dispatched ? markOutcomeUnknown(failure) : failure;
     }
@@ -1355,12 +748,89 @@ async function executeViaScripting(
       error: { kind: 'scripting_error', message },
     };
     return execution.dispatched ? markOutcomeUnknown(failure) : failure;
+  } finally {
+    cancelled = true;
+    if (activeSlotKey) {
+      const slotToClean = activeSlotKey;
+      activeSlotKey = null;
+      await cleanupSlot(slotToClean);
+    }
   }
 }
 
 // ============================================================================
 // Snapshot Index Bridge
 // ============================================================================
+
+const JS_NUMBER_LITERAL_PATTERN =
+  /\b(?:0[xX][0-9a-fA-F][0-9a-fA-F_]*|0[bB][01][01_]*|0[oO][0-7][0-7_]*|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?n?)\b/g;
+
+function parseJsRefNumber(raw: string): number | null {
+  const normalized = raw.replace(/_/g, '').replace(/n$/i, '');
+  const value = Number(normalized);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Remove JS comments (and, when requested, string/template literals) so numeric
+ * data in prose or payload strings is not mistaken for a snapshot ref. String
+ * contents are kept when `stripStrings` is false so explicit `mcp.get("ref_123")`
+ * arguments can still be read.
+ */
+function stripJsCommentsAndStrings(code: string, stripStrings: boolean): string {
+  let output = '';
+  let index = 0;
+  while (index < code.length) {
+    const char = code[index];
+    const next = code[index + 1];
+    if (char === '/' && next === '/') {
+      index += 2;
+      while (index < code.length && code[index] !== '\n' && code[index] !== '\r') index++;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      index += 2;
+      while (index < code.length && !(code[index] === '*' && code[index + 1] === '/')) index++;
+      index = Math.min(code.length, index + 2);
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      const quote = char;
+      const start = index;
+      index++;
+      while (index < code.length) {
+        if (code[index] === '\\') {
+          index += 2;
+          continue;
+        }
+        if (code[index] === quote) {
+          index++;
+          break;
+        }
+        index++;
+      }
+      output += stripStrings ? ' ' : code.slice(start, index);
+      continue;
+    }
+    output += char;
+    index++;
+  }
+  return output;
+}
+
+function extractExplicitRefArguments(code: string): number[] {
+  const refs: number[] = [];
+  const explicitRefPattern =
+    /\b(?:mcp\s*\.\s*(?:get|query|queryAll|isVisible|isConnected|isEnabled|click|type|scrollIntoView)\s*|getElement\s*)\(\s*(?:(["'`])(?:ref_|e)?(\d[\d_]*)\1|(\d[\d_]*))\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = explicitRefPattern.exec(code))) {
+    const raw = match[2] ?? match[3];
+    if (!raw) continue;
+    const parsed = parseJsRefNumber(raw);
+    if (parsed !== null) refs.push(parsed);
+  }
+  return refs;
+}
 
 /**
  * Snapshot indexes live only in the extension's isolated world, but the helper
@@ -1386,13 +856,53 @@ async function bridgeSnapshotIndexes(
   code: string,
   deadline: number,
   frameId?: number,
-): Promise<{ refAttr: string; cleanup: () => Promise<void> }> {
+): Promise<{
+  refAttr: string;
+  cleanup: () => Promise<void>;
+  diagnostic: RefBridgeDiagnostic;
+}> {
   const noBridge = async () => {};
-  if (!/\bmcp\b/.test(code)) return { refAttr: '', cleanup: noBridge };
-  const indexes = [...new Set((code.match(/\d+/g) ?? []).map((raw) => Number.parseInt(raw, 10)))]
-    .filter((n) => Number.isSafeInteger(n) && n > 0)
-    .slice(0, REF_BRIDGE_MAX);
-  if (indexes.length === 0) return { refAttr: '', cleanup: noBridge };
+  const emptyDiagnostic: RefBridgeDiagnostic = {
+    explicitRefCount: 0,
+    numericRefCount: 0,
+    candidateCount: 0,
+    capped: false,
+    droppedCount: 0,
+  };
+  const codeWithoutComments = stripJsCommentsAndStrings(code, false);
+  const codeWithoutStrings = stripJsCommentsAndStrings(code, true);
+  if (!/\bmcp\b/.test(codeWithoutStrings) && !/\bgetElement\s*\(/.test(codeWithoutStrings)) {
+    return { refAttr: '', cleanup: noBridge, diagnostic: emptyDiagnostic };
+  }
+
+  // Explicit call arguments win over loose numeric literals: they express the
+  // intent to resolve a snapshot ref even when the value is formatted as a
+  // string such as "ref_123" or "e123".
+  const explicit = extractExplicitRefArguments(codeWithoutComments);
+  const numeric: number[] = [];
+  let numberMatch: RegExpExecArray | null;
+  JS_NUMBER_LITERAL_PATTERN.lastIndex = 0;
+  while ((numberMatch = JS_NUMBER_LITERAL_PATTERN.exec(codeWithoutStrings))) {
+    const parsed = parseJsRefNumber(numberMatch[0]);
+    if (parsed !== null) numeric.push(parsed);
+  }
+
+  const seen = new Set<number>();
+  const ordered: number[] = [];
+  for (const value of [...explicit, ...numeric]) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    ordered.push(value);
+  }
+  const diagnostic: RefBridgeDiagnostic = {
+    explicitRefCount: new Set(explicit).size,
+    numericRefCount: new Set(numeric).size,
+    candidateCount: ordered.length,
+    capped: ordered.length > REF_BRIDGE_MAX,
+    droppedCount: Math.max(0, ordered.length - REF_BRIDGE_MAX),
+  };
+  const indexes = ordered.slice(0, REF_BRIDGE_MAX);
+  if (indexes.length === 0) return { refAttr: '', cleanup: noBridge, diagnostic };
 
   const target: chrome.scripting.InjectionTarget =
     typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
@@ -1474,9 +984,9 @@ async function bridgeSnapshotIndexes(
     // Blocked renderer, restricted or closing tab: no bridge, and the evaluation
     // path reports its own timeout or error.
     await cleanup();
-    return { refAttr: '', cleanup: noBridge };
+    return { refAttr: '', cleanup: noBridge, diagnostic };
   }
-  return { refAttr: attr, cleanup };
+  return { refAttr: attr, cleanup, diagnostic };
 }
 
 // ============================================================================
@@ -1486,7 +996,7 @@ async function bridgeSnapshotIndexes(
 class JavaScriptTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.JAVASCRIPT;
 
-  async execute(args: JavaScriptToolParams): Promise<ToolResult> {
+  async execute(args: JavaScriptToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const startTime = performance.now();
 
     try {
@@ -1503,9 +1013,41 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       if (args.frameId !== undefined && args.contextId !== undefined) {
         return createErrorResponse('Specify frameId or contextId, not both');
       }
+      if (args.allowNavigation && (args.frameId || args.contextId !== undefined)) {
+        return createErrorResponse('allowNavigation requires a main-frame evaluation');
+      }
+      if (
+        args.observeEffects !== undefined &&
+        args.observeEffects !== 'navigation' &&
+        args.observeEffects !== 'snapshot'
+      ) {
+        return createErrorResponse('observeEffects must be navigation or snapshot');
+      }
+
+      // A raw CDP execution context is not tied to a verifiable frame. When a
+      // domain policy is active, allowing contextId would bypass the URL checks
+      // performed for the main frame and frameId targets.
+      if (args.contextId !== undefined) {
+        if (context?.taskExecutionGuard?.domainPolicy !== undefined) {
+          return createErrorResponse(
+            'The selected execution context cannot be verified against the task domain policy.',
+          );
+        }
+        if (context?.agentSitePolicy !== undefined) {
+          return createErrorResponse(
+            'The selected execution context cannot be verified against the BrowserPaw site policy.',
+          );
+        }
+      }
+
+      const timeoutMs = normalizePositiveInt(args.timeoutMs, DEFAULT_TIMEOUT_MS);
+      const deadline = startTime + timeoutMs;
+      const remainingMs = () => timeRemaining(deadline);
+      const signal = context?.signal;
+      assertEvaluationReady(deadline, signal);
 
       // Resolve target tab
-      const tab = await this.resolveTargetTab(args.tabId);
+      const tab = await withTimeout(this.resolveTargetTab(args.tabId), remainingMs(), signal);
       if (!tab) {
         return createErrorResponse(
           typeof args.tabId === 'number' ? `Tab not found: ${args.tabId}` : 'No active tab found',
@@ -1516,36 +1058,89 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         return createErrorResponse('Tab has no ID');
       }
       const tabId = tab.id;
-
-      // Normalize options
-      const options: ExecutionOptions = {
-        timeoutMs: normalizePositiveInt(args.timeoutMs, DEFAULT_TIMEOUT_MS),
-        maxOutputBytes: normalizePositiveInt(args.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES),
-      };
-      // One deadline for the whole call: bridge setup and evaluation share it, so
-      // `timeoutMs` bounds the call even when the renderer blocks one of the steps.
-      const deadline = performance.now() + options.timeoutMs;
-
+      const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
       const targetFrameId =
         typeof args.frameId === 'number' && args.frameId > 0 ? args.frameId : undefined;
-
+      const frameId = targetFrameId ?? 0;
       const warnings: string[] = [];
+      let previousUrl = frameId === 0 ? tab.url : undefined;
+      if (targetFrameId !== undefined) {
+        const frame = await withTimeout(
+          readEvaluationFrame(tabId, frameId),
+          remainingMs(),
+          signal,
+        ).catch(() => undefined);
+        previousUrl = frame?.url;
+      }
+      const snapshot =
+        args.observeEffects === 'snapshot' && args.contextId === undefined
+          ? await withTimeout(
+              captureEvaluationBaseline(tabId, frameId, remainingMs(), context),
+              remainingMs(),
+              signal,
+            ).catch(() => undefined)
+          : undefined;
+      if (args.observeEffects === 'snapshot' && !snapshot) {
+        warnings.push('JavaScript effects snapshot could not establish a baseline.');
+      }
+      assertEvaluationReady(deadline, signal);
 
       // The helper runs in the page world, so snapshot refs need a DOM bridge for
       // the duration of the evaluation; it is removed on every exit path.
-      const { refAttr, cleanup: clearRefBridge } = await bridgeSnapshotIndexes(
-        tabId,
-        code,
-        deadline,
-        targetFrameId,
-      );
+      const {
+        refAttr,
+        cleanup: clearRefBridge,
+        diagnostic: refBridgeDiagnostic,
+      } = await bridgeSnapshotIndexes(tabId, code, deadline, targetFrameId);
+      if (refBridgeDiagnostic.capped) {
+        warnings.push(
+          `Snapshot ref bridge found ${refBridgeDiagnostic.candidateCount} candidate indexes and kept ${REF_BRIDGE_MAX}; ${refBridgeDiagnostic.droppedCount} were not stamped. Use explicit mcp.get(...) refs to stay within the cap.`,
+        );
+      }
+      let watcher: ReturnType<typeof watchActionNavigation> | undefined;
       const remainingOptions = (): ExecutionOptions => ({
-        ...options,
-        timeoutMs: Math.max(1, Math.round(deadline - performance.now())),
+        timeoutMs: remainingMs(),
+        maxOutputBytes: Math.min(
+          MAX_OUTPUT_BYTES,
+          normalizePositiveInt(args.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES),
+        ),
+        signal,
+        beforeDispatch: async () => {
+          if (
+            args.contextId !== undefined &&
+            (context?.taskExecutionGuard?.domainPolicy !== undefined ||
+              context?.agentSitePolicy !== undefined)
+          ) {
+            throw new Error(
+              'The selected execution context cannot be verified against the active site policy.',
+            );
+          }
+          const guard = context?.taskExecutionGuard;
+          if (guard) {
+            const main = await readEvaluationFrame(tabId, 0);
+            if (guard.tabId !== tabId || main?.documentId !== guard.documentId) {
+              throw new Error('Main frame document changed before JavaScript execution');
+            }
+            if (guard.domainPolicy) {
+              assertTaskDomainUrl(guard.domainPolicy, main.url);
+              const current = await chrome.tabs.get(tabId);
+              assertTaskDomainUrl(guard.domainPolicy, current.url);
+              if (current.pendingUrl) assertTaskDomainUrl(guard.domainPolicy, current.pendingUrl);
+              if (targetFrameId !== undefined) {
+                const frame = await readEvaluationFrame(tabId, targetFrameId);
+                assertTaskDomainUrl(guard.domainPolicy, frame?.url);
+              }
+            }
+          }
+          assertEvaluationReady(deadline, signal);
+          if (args.contextId === undefined) watcher ??= watchActionNavigation(tabId, frameId);
+        },
       });
       try {
-        // Try CDP execution first
-        const cdpResult = await executeViaCdp(
+        let result = await executeViaCdp(
           tabId,
           code,
           remainingOptions(),
@@ -1554,37 +1149,80 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
           targetFrameId,
         );
 
-        if (cdpResult.ok) {
-          return this.buildSuccessResponse(tabId, cdpResult, startTime);
+        if (
+          !__BROWSERPAW_CWS_BUILD__ &&
+          !result.ok &&
+          result.error.kind === 'debugger_conflict' &&
+          !signal?.aborted &&
+          remainingMs()
+        ) {
+          warnings.push(
+            'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in MAIN world).',
+          );
+          result = await executeViaScripting(
+            tabId,
+            code,
+            remainingOptions(),
+            refAttr,
+            targetFrameId,
+          );
         }
-
-        // If not a debugger conflict, return the CDP error
-        if (cdpResult.error.kind !== 'debugger_conflict') {
-          return this.buildErrorResponse(tabId, cdpResult, startTime);
+        let effects: EvaluationEffects | undefined;
+        if (watcher && (result.ok || result.dispatched)) {
+          const activeWatcher: ReturnType<typeof watchActionNavigation> = watcher;
+          const canWaitForStart =
+            args.allowNavigation === true ||
+            (!result.ok &&
+              result.status === 'unknown' &&
+              /context|navigat/i.test(result.error.message));
+          try {
+            assertEvaluationReady(deadline, signal);
+            effects = await withTimeout(
+              observeEvaluationEffects(
+                tabId,
+                frameId,
+                previousUrl,
+                activeWatcher,
+                remainingMs,
+                canWaitForStart,
+                signal,
+                snapshot,
+              ),
+              remainingMs(),
+              signal,
+            );
+          } catch {
+            effects = {
+              navigation: frameId === 0 ? evaluationNavigation(activeWatcher.state) : undefined,
+              observationWarning: 'JavaScript effects observation did not finish.',
+            };
+          }
         }
-
-        // Debugger conflict - fallback to scripting API
-        warnings.push(
-          'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in MAIN world).',
-        );
-
-        const scriptingResult = await executeViaScripting(
-          tabId,
-          code,
-          remainingOptions(),
-          refAttr,
-          targetFrameId,
-        );
-
-        if (scriptingResult.ok) {
-          return this.buildSuccessResponse(tabId, scriptingResult, startTime, warnings);
-        }
-
-        return this.buildErrorResponse(tabId, scriptingResult, startTime, warnings);
+        return result.ok
+          ? buildJavaScriptSuccessResponse(
+              tabId,
+              result,
+              startTime,
+              warnings,
+              refBridgeDiagnostic,
+              effects,
+            )
+          : buildJavaScriptErrorResponse(
+              tabId,
+              result,
+              startTime,
+              warnings,
+              refBridgeDiagnostic,
+              effects,
+            );
       } finally {
+        watcher?.stop();
         await clearRefBridge();
       }
     } catch (error) {
+      if (error instanceof DialogOpenedError) {
+        return createDialogInterruptResponse(error);
+      }
       logUnexpectedToolError('JavaScriptTool.execute error:', error);
       return createErrorResponse(
         `JavaScript tool error: ${error instanceof Error ? error.message : String(error)}`,
@@ -1601,53 +1239,6 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
     } catch {
       return null;
     }
-  }
-
-  private buildSuccessResponse(
-    tabId: number,
-    result: ExecutionSuccess,
-    startTime: number,
-    warnings?: string[],
-  ): ToolResult {
-    const payload: JavaScriptToolResult = {
-      success: true,
-      tabId,
-      engine: result.engine,
-      result: result.output,
-      truncated: result.truncated || undefined,
-      redacted: result.redacted || undefined,
-      warnings: warnings?.length ? warnings : undefined,
-      metrics: { elapsedMs: Math.round(performance.now() - startTime) },
-    };
-
-    return {
-      content: [{ type: 'text', text: JSON.stringify(payload) }],
-      isError: false,
-    };
-  }
-
-  private buildErrorResponse(
-    tabId: number,
-    result: ExecutionFailure,
-    startTime: number,
-    warnings?: string[],
-  ): ToolResult {
-    const payload: JavaScriptToolResult = {
-      success: false,
-      tabId,
-      engine: result.engine,
-      status: result.status,
-      outcome: result.outcome,
-      retry: result.retry,
-      error: result.error,
-      warnings: warnings?.length ? warnings : undefined,
-      metrics: { elapsedMs: Math.round(performance.now() - startTime) },
-    };
-
-    return {
-      content: [{ type: 'text', text: JSON.stringify(payload) }],
-      isError: true,
-    };
   }
 }
 

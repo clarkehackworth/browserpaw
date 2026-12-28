@@ -1,54 +1,32 @@
 #!/usr/bin/env node
 import { reserveStdoutForProtocol } from './stdout-guard';
-import serverInstance from './server';
-import nativeMessagingHostInstance from './native-messaging-host';
-import { getChromeMcpPort, registerRuntimeExtensionId } from './constant';
+import server from './server';
+import host from './native-messaging-host';
+import { getBrowserPawPort } from './constant';
+import { claimTaskLedgerWriter } from './browser-task-ledger';
 
 reserveStdoutForProtocol();
-
-// Chrome launches the native host with the calling extension origin as the first
-// argument (for example `chrome-extension://<id>/`) after checking allowed_origins.
-// Registration must already include an unpacked ID; this admits that caller for HTTP.
-for (const arg of process.argv.slice(1)) {
-  const match = /^chrome-extension:\/\/([a-p]{32})\/?$/i.exec(arg);
-  if (match) {
-    registerRuntimeExtensionId(match[1]);
-  }
-}
-
 try {
-  serverInstance.setNativeHost(nativeMessagingHostInstance); // Server needs setNativeHost method
-  nativeMessagingHostInstance.setServer(serverInstance); // NativeHost needs setServer method
-  nativeMessagingHostInstance.start();
-  // Ensure Fastify HTTP bridge is listening on the configured port immediately
-  // (CHROME_MCP_PORT > MCP_HTTP_PORT > 12306), matching the clients that
-  // resolve the same environment variables.
-  serverInstance.start(getChromeMcpPort(), nativeMessagingHostInstance).catch((error) => {
-    console.error('Native bridge startup failed:', error);
-  });
+  claimTaskLedgerWriter();
 } catch (error) {
+  const message =
+    (error as NodeJS.ErrnoException).code === 'EBUSY'
+      ? 'A Native Host already owns this BrowserPaw home. Use a separate BROWSERPAW_HOME for another installation.'
+      : error;
+  console.error('BrowserPaw host startup failed:', message);
   process.exit(1);
 }
+host.setServer(server);
+host.start();
 
-process.on('error', (error) => {
-  process.exit(1);
-});
+void Promise.resolve()
+  .then(() => server.start(getBrowserPawPort(), host))
+  .catch((error: unknown) => {
+    console.error('BrowserPaw host startup failed:', error);
+  });
 
-// Handle process signals and uncaught exceptions
-process.on('SIGINT', () => {
-  process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-  process.exit(0);
-});
-
-process.on('exit', (code) => {});
-
-process.on('uncaughtException', (error) => {
-  process.exit(1);
-});
-
-process.on('unhandledRejection', (reason) => {
-  // Don't exit immediately, let the program continue running
-});
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    void server.stop().finally(() => process.exit(0));
+  });
+}

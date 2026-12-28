@@ -1,70 +1,41 @@
-# BrowserPaw Development Boundaries
+# BrowserPaw development
 
-Start here before changing behavior. [PROJECT.md](../../PROJECT.md) maps responsibilities; [QUALITY.md](../QUALITY.md) owns acceptance; [DOCUMENTATION.md](../DOCUMENTATION.md) owns documentation. Runtime method help and shared schemas resolve parameter questions.
+Run `pnpm install --frozen-lockfile` and `pnpm verify`. Builds stay in the repository. Package the verified build with `pnpm pack:native --pack-destination <directory>` from the repository root. The command rechecks the complete verification receipt, stages the Native assets, runs `npm pack --ignore-scripts`, and verifies the tarball contents. A direct `npm pack` still runs the receipt-protected `prepack`, but the repository command is the canonical release path.
 
-## Current release work
+The shared command registry drives help and generated Markdown. After editing it, run `pnpm build:shared`, `pnpm docs:commands`, and `node scripts/sync-skills.mjs`. Edit the Skill in the canonical directory.
 
-The latest published tag is 4.1.2. It adds interaction-scope parity across standard/fast/chained observation, explicit delayed page recovery, fast-observation fail-closed behavior, and unified expected-page restriction handling. Its complete local gate, deployment verification, loaded-runtime probe, Linux/Windows CI and release assets are recorded in the release archive.
+Run `pnpm test:e2e` with `BROWSERPAW_TEST_CHROME` pointing to Chrome for Testing. The fixture uses an isolated Chrome profile, Native state, and fixture pages. On Windows it uses a unique host name and port in its browser and CLI test copies, then removes its manifest and registration key. Point `BROWSERPAW_TEST_CLI` at an extracted npm package CLI to verify the packaged runtime. The runtime report records the build ID read from Chrome.
 
-Release asset filenames are version-independent: `browserpaw-extension.zip` and `browserpaw-skill.zip`. The release tag carries the version identity; do not add version numbers to future asset filenames.
+The fixture checks tab and dedicated-window creation and cleanup. Retain its report and receipts under `.artifacts/`. Tests that create a temporary browser profile, task ledger or package installation own its teardown.
 
-The reproduced ten-minute Native idle failure was caused by a diagnostic written to framed stdout. It was fixed by moving that diagnostic to stderr, passed the complete gate, and retained the same Native process and original MCP connection through a real 665-second idle test. Preserve the original failures and keep diagnostics off Native stdout.
+The extension build ID is derived from extension and shared build inputs, the manifest key and build mode. A Markdown edit can change the full verification fingerprint while the loaded extension build ID stays the same. When checking a ZIP, use the artifact hashes in `browserpaw-build.json` as well as the build ID. Build timestamps can differ between runs.
 
-Current work integrates bounded Jev judgments into the shared locator, task and skill execution paths. Deterministic targeting stays first, transient model failures pause inference while retaining the user's backend choice, and unknown browser dispatch is never replayed. `chrome_form_pipeline` fills only the exposed step; later Next/Submit/Enter actions must be listed explicitly. Source checks, real-model evaluation and loaded-runtime acceptance remain separate gates; implementation tests do not establish model accuracy or production readiness.
+The CLI prunes managed receipts in `~/.browserpaw/out` after artifact delivery. It removes eligible receipts older than seven days and keeps up to 200 eligible recent receipts, with a ten-minute grace period for concurrent output. The current command, active or paused tasks, and directories containing unrecognized entries are excluded. Explicit `--out` files belong to the caller.
 
-The 320-run M7 comparison is stopped by user decision. Preserve its frozen plans, historical results and costs; do not restart it as a routine gate or claim its population efficiency targets passed. Hermes end-user verification belongs to the user. Physical window testing was waived, not passed.
+Add commands to the shared registry, route them through the Native dispatcher, and reuse the existing extension executor where it fits. Add an example to offline help and a focused test for the behavior. Regenerate the command reference and skill mirrors with `pnpm docs:commands` and `node scripts/sync-skills.mjs`.
 
-Machine-local evidence is outside the repository under the workspace `.ego-research/`: `v4.1.0-delivery.json`, `v4.1.0-keepalive-live.json`, `v4.1.0-keepalive-live-2.json` and `v4.1.0-keepalive-process-audit.json`, `native-idle-fix-delivery.md` and `native-idle-live-stderr-fix-20261031.json`. These paths describe existing local evidence, not portable package dependencies. Read current records before relying on this dated status.
+Chrome serializes `scripting.executeScript({ func })` without its surrounding module. Keep inline functions self-contained and check the built extension when changing them. For example, object spread can introduce a build helper that is absent on the page after serialization. Use the existing in-page engine for functions that need imports or shared helpers.
 
-## Change boundaries
+Change shared browser behavior through existing locator, task, or extension executors. Preserve task ownership, document identity, framed Native stdout, and unknown dispatch receipts. Retain source and build evidence until the candidate has been verified.
 
-| Responsibility           | Authoritative source                                          | Required consumers to inspect                                                       |
-| ------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Tool contract            | `packages/shared/src/tools.ts`, types and profiles            | Native dispatch, extension executor, wrappers, method help and generated tools docs |
-| Browser behavior         | Extension shared locators, input, CDP and observation helpers | Atomic tools, batch/form paths, task/page facade and receipts                       |
-| Task and skill lifecycle | Native task, skill and service modules                        | MCP, CLI/REPL, persistence, cancellation and cleanup                                |
-| Static Agent Skill       | `skills/browserpaw`                                           | Plugin mirrors and Native packaged skill; regenerate with sync script               |
-| Client integration       | Each plugin's official manifest and adapter                   | Its package contents, contract tests and current official host documentation        |
+## Extension Build, Deploy, and Reload Rules
 
-- Fix the shared cause once. Search callers before editing; do not introduce another execution engine, fallback ladder or learning store.
-- Separate owned task pages, borrowed pages and user pages. Reconnect does not authorize taking over or closing an unrelated page.
-- Keep frame/document identity checks. Dispatch acknowledgement, trusted input and a download event are not business completion.
-- Unknown delivery stops the workflow. Cancellation stops future work and does not roll back dispatched work.
-- Preserve raw page content, receipts and non-text MCP content; namespace adaptation belongs to tool-owned help.
-- Native Host stdout is a binary framed protocol channel, including delayed callbacks and imported services. Send diagnostics to stderr; CLI/REPL output has a separate contract.
-- Keep credentials with their current owner. Do not print, copy into evidence, or persist cookies, tokens, temporary refs or user secrets in skills.
-- Prefer existing code, platform APIs and installed dependencies. Add only interfaces with a real caller, failure behavior, tests and distribution.
+Chrome MV3 extension reloads commonly appear to fail or keep serving old UI (for example showing retired v4/Jev popup chunks after clicking Reload) due to five concrete mechanics in this repository and Chrome MV3:
 
-## Verification and deployment
-
-1. Define the observable defect or success condition. For a bug, demonstrate failure before fixing it.
-2. Run focused tests while iterating. Documentation-only changes need documentation, link and generation checks; a generator change also needs its own regression and lint.
-3. Before a release or delivery claim, run the complete `pnpm verify` and `git diff --check`. Source changes invalidate the old gate fingerprint, including documentation changes.
-4. Push the exact release commit and wait for GitHub Actions `CI` to pass on both Linux and Windows. The remote run is mandatory release evidence; local success does not prove a clean-environment build. Tags must not be treated as released while the matching run is failed or pending.
-5. Deploy only when requested. After both local and remote gates pass, deploy the existing output with `node scripts/extension-artifacts.mjs --deploy` and run `pnpm verify:delivery`; avoid a redundant rebuild that changes build identity.
-6. Confirm the actual Native process path and loaded extension buildId. Where automated extension-management access is prohibited, ask for one manual reload after all artifacts are ready.
-7. Verify changed behavior in self-created pages and clean up only those resources. Record build, inputs, result, cleanup and limitations. A long-session fix needs an actual long-session test.
-
-Client plugin validation, installed package contents, runtime connection and real business execution are separate checks. Counts come from schemas and reports. Bytes, tokenizer estimates and cumulative Agent usage must keep their original units. One cold/reuse pair cannot establish a general speedup.
-
-## Workspace and cleanup
-
-| Location                                                                    | Treatment                                                                                 |
-| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Source, tests, fixtures, canonical skills and manifests                     | Keep; untracked does not mean disposable                                                  |
-| `dist/`, `.output/`, `.wxt/`                                                | Generated; rebuild through scripts, never hand-edit; preserve active Native/build outputs |
-| `.artifacts/verification/`                                                  | Keep the latest gate and evidence needed to explain a failed or delivered build           |
-| Test caches, bytecode, root scratch logs                                    | Remove when identified and unused; record significant cleanup                             |
-| `.claude/`, `.agents/`, linked worktrees and local deployment configuration | Inspect ownership; never delete wholesale as cache                                        |
-| External research, frozen benchmark builds and raw failures                 | Preserve for reproducibility; no bulk purge under a generic cleanup request               |
-| `$BROWSERPAW_HOME/skills` and live task/file ledgers                        | User runtime data, outside static skill synchronization and repository cleanup            |
-
-Use pwsh 7 and exact resolved paths. Reject symlink/junction cleanup targets and avoid traversing them. Never bypass a deletion rejected by policy. Do not commit, tag, push, publish, change Native registration or reload Chrome without task authorization.
-
-## Documentation maintenance
-
-- Put enforceable cross-cutting rules in root `AGENTS.md` Manual Notes; generated per-directory files remain navigation aids.
-- The generator preserves Manual Notes. Regenerate only changed directories; do not rewrite the entire tree for a small edit.
-- Keep README focused on installation and supported capabilities, PROJECT on ownership, QUALITY on gates, and this document on development boundaries/current handoff.
-- Keep historical comparison and milestone ledgers as dated evidence. Do not duplicate their chronology into current instructions or relabel old builds as current results.
-- Edit canonical skills and the Hermes-specific template at their source, then synchronize. Never hand-edit client installation caches.
+1. **Build is intentionally separated from deployment (`pnpm verify` and `pnpm build` do not sync `browserpaw.local.json`)**:
+   - `pnpm verify`, `pnpm build`, and `pnpm build:extension` build locally. They do not deploy when an extension target is configured.
+   - After `pnpm verify` passes, run `pnpm build:deploy` followed by `pnpm verify:delivery` to sync the verified build into Chrome's loaded unpacked folder. Configure the target with `browserpaw.local.json` `extensionSyncDir` or `BROWSERPAW_EXTENSION_SYNC_DIR`. Deploy checks the receipt before replacing the installed files and rejects files absent from the prior `browserpaw-build.json`. Delivery verification checks the exact file set and SHA-256 hashes.
+   - In-place deployment stops before replacing files if the existing and incoming manifests yield different extension IDs. On Windows, deployment and delivery verification also check the default Chrome user data directory for other IDs registered to the target path. Keep the unpacked manifest key stable. To migrate IDs, deploy to a fresh directory, load it in Chrome, and uninstall the old extension from `chrome://extensions`.
+2. **Split load paths across development and CLI setup**:
+   - Three directories can exist simultaneously: `app/chrome-extension/.output/chrome-mv3` (repo build output), the local sync target in `browserpaw.local.json`, and `~/.browserpaw/extension` (populated by `browserpaw setup`).
+   - Before reloading, confirm the exact directory shown under `chrome://extensions` (Details) or Chrome's `Preferences` / `Secure Preferences` matches the target you just deployed to, and never keep two unpacked copies of BrowserPaw enabled in the same Chrome profile.
+3. **v4 vs. v5 Native Host identity mismatch**:
+   - v4 registered `com.chromemcp.nativehost` (port `12306`), whereas v5 registers `com.browserpaw.nativehost` (port `12307`). A v5 extension without its registered host shows **Offline**.
+4. **Upgrades use a manual browser step**:
+   - Setup refreshes the Native Host, base Skills, and a managed unpacked extension when a verified bundle is available. Separately managed extension directories are updated with the matching ZIP. Close open popups and DevTools before reloading, and refresh existing test tabs when verifying updated content scripts.
+5. **Mandatory live `buildId` verification**:
+   - Disk copy logs and clicking Reload are never sufficient acceptance evidence. Always follow the full reload loop:
+     1. For local development, run `pnpm build`, then deploy to the actual loaded folder with `pnpm build:deploy && pnpm verify:delivery`. For a released build, use the extension ZIP for the matching CLI version.
+     2. Close any open BrowserPaw popup window and extension DevTools.
+     3. Click **Reload** in `chrome://extensions` (or remove the stale entry and **Load unpacked** if switching directories), and refresh existing test tabs if testing content scripts.
+     4. Reopen the popup and confirm that its version has no hover tooltip unless an update dot is shown. Use `browserpaw status` or `browserpaw doctor` to read the build ID and compare it with `browserpaw-build.json` in Chrome's loaded directory.

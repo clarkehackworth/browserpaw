@@ -3,12 +3,6 @@
  * Note: Native message types are imported from the shared package
  */
 
-// Message targets for routing
-export enum MessageTarget {
-  ContentScript = 'content_script',
-  Background = 'background',
-}
-
 // Background script message types
 export const BACKGROUND_MESSAGE_TYPES = {
   GET_SERVER_STATUS: 'get_server_status',
@@ -16,17 +10,34 @@ export const BACKGROUND_MESSAGE_TYPES = {
   SERVER_STATUS_CHANGED: 'server_status_changed',
 } as const;
 
-// Content script message types
-export const CONTENT_MESSAGE_TYPES = {
-  WEB_FETCHER_GET_TEXT_CONTENT: 'webFetcherGetTextContent',
-  WEB_FETCHER_GET_HTML_CONTENT: 'getHtmlContent',
-  NETWORK_CAPTURE_PING: 'network_capture_ping',
-  CLICK_HELPER_PING: 'click_helper_ping',
-  FILL_HELPER_PING: 'fill_helper_ping',
-  KEYBOARD_HELPER_PING: 'keyboard_helper_ping',
-  SCREENSHOT_HELPER_PING: 'screenshot_helper_ping',
-  WAIT_HELPER_PING: 'wait_helper_ping',
+// Opt-in human learning capture message types (content script -> background)
+export const LEARNING_MESSAGE_TYPES = {
+  CLICK_CANDIDATE: 'learning_click_candidate',
+  SYNC: 'learning_sync',
 } as const;
+
+export const NATIVE_CONNECTION_STATUS_KEY = 'nativeConnectionStatus';
+
+export type NativeConnectionIssue =
+  | 'host_missing'
+  | 'host_forbidden'
+  | 'host_start_failed'
+  | 'native_messaging_unavailable'
+  | 'native_disconnected'
+  | 'handshake_identity_mismatch'
+  | 'handshake_timeout'
+  | 'server_stopped'
+  | 'manual_disconnect';
+
+export interface NativeConnectionStatus {
+  connected: boolean;
+  serverStatus: {
+    isRunning: boolean;
+    port?: number;
+    lastUpdated: number;
+    issue?: NativeConnectionIssue;
+  };
+}
 
 // Tool action message types (for chrome.runtime.sendMessage)
 export const TOOL_MESSAGE_TYPES = {
@@ -68,33 +79,4 @@ export const TOOL_MESSAGE_TYPES = {
 // Type unions for type safety
 export type BackgroundMessageType =
   (typeof BACKGROUND_MESSAGE_TYPES)[keyof typeof BACKGROUND_MESSAGE_TYPES];
-export type ContentMessageType = (typeof CONTENT_MESSAGE_TYPES)[keyof typeof CONTENT_MESSAGE_TYPES];
 export type ToolMessageType = (typeof TOOL_MESSAGE_TYPES)[keyof typeof TOOL_MESSAGE_TYPES];
-
-// Legacy enum for backward compatibility
-export enum SendMessageType {
-  // Screenshot related message types
-  ScreenshotPreparePageForCapture = 'preparePageForCapture',
-  ScreenshotGetPageDetails = 'getPageDetails',
-  ScreenshotGetElementDetails = 'getElementDetails',
-  ScreenshotScrollPage = 'scrollPage',
-  ScreenshotResetPageAfterCapture = 'resetPageAfterCapture',
-
-  // Web content fetching related message types
-  WebFetcherGetHtmlContent = 'getHtmlContent',
-  WebFetcherGetTextContent = 'getTextContent',
-
-  // Click related message types
-  ClickElement = 'clickElement',
-
-  // Input filling related message types
-  FillElement = 'fillElement',
-
-  // Interactive elements related message types
-
-  // Network request capture related message types
-  NetworkSendRequest = 'sendPureNetworkRequest',
-
-  // Keyboard event related message types
-  SimulateKeyboard = 'simulateKeyboard',
-}

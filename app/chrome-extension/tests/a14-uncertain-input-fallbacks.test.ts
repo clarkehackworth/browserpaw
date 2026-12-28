@@ -6,8 +6,6 @@
  * NOT happen, while a definite failure still keeps the original fallback.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { computerTool } from '../entrypoints/background/tools/browser/computer';
-import { keyboardTool } from '../entrypoints/background/tools/browser/keyboard';
 import { performPhysicalFill } from '../entrypoints/background/tools/browser/fill-core';
 import * as fillCoreModule from '../entrypoints/background/tools/browser/fill-core';
 import { fillIndexTool } from '../entrypoints/background/tools/browser/fill-index';
@@ -15,7 +13,6 @@ import { batchActionsTool } from '../entrypoints/background/tools/browser/batch-
 import { smartScrollTool } from '../entrypoints/background/tools/browser/smart-scroll';
 import { interactIndexTool } from '../entrypoints/background/tools/browser/interact-index';
 import { clickTool } from '../entrypoints/background/tools/browser/interaction';
-import { fillTool } from '../entrypoints/background/tools/browser/interaction';
 import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 import * as raceCdpModule from '../utils/race-cdp';
 import { CdpDispatchTimeoutError } from '../utils/race-cdp';
@@ -28,21 +25,6 @@ const OUTCOME_UNKNOWN_MESSAGE =
 describe('core interaction tools expose the common not-dispatched contract', () => {
   it('click rejects a missing target before dispatch', async () => {
     const res = await clickTool.execute({});
-    const payload = JSON.parse((res.content[0] as any).text);
-
-    expect(res.isError).toBe(true);
-    expect(payload).toMatchObject({
-      status: 'blocked',
-      requestDispatched: false,
-      interaction: {
-        execution: { status: 'not_dispatched', dispatchedCount: 0 },
-        verification: { status: 'not_requested' },
-      },
-    });
-  });
-
-  it('fill rejects a missing target before dispatch', async () => {
-    const res = await fillTool.execute({ value: 'draft' });
     const payload = JSON.parse((res.content[0] as any).text);
 
     expect(res.isError).toBe(true);
@@ -87,106 +69,6 @@ function installActiveTabChrome(tabId: number) {
     debugger: { onEvent: { addListener: vi.fn(), removeListener: vi.fn() } },
   };
 }
-
-describe('A-14 computer.type: uncertain insertText must not fall back to DOM typing', () => {
-  const tabId = 9301;
-
-  beforeEach(() => {
-    installActiveTabChrome(tabId);
-    passthroughSession();
-  });
-
-  it('fails closed and never calls keyboardTool when insertText times out', async () => {
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(
-      new CdpDispatchTimeoutError('Input.insertText'),
-    );
-    const keyboardSpy = vi.spyOn(keyboardTool, 'execute').mockResolvedValue({
-      content: [{ type: 'text', text: '{"success":true}' }],
-      isError: false,
-    } as any);
-
-    const res = await computerTool.execute({
-      action: 'type',
-      text: 'hello world',
-      tabId,
-      autoGroup: false,
-    } as any);
-
-    expect(keyboardSpy).not.toHaveBeenCalled();
-    expect(res.isError).toBe(true);
-    expect((res.content[0] as any).text).toMatch(/outcome unknown/i);
-  });
-
-  it('keeps the DOM keyboard fallback when insertText fails definitively', async () => {
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(
-      new Error('Input.insertText rejected: debugger detached before dispatch'),
-    );
-    const keyboardSpy = vi.spyOn(keyboardTool, 'execute').mockResolvedValue({
-      content: [{ type: 'text', text: '{"success":true,"via":"dom_fallback"}' }],
-      isError: false,
-    } as any);
-
-    const res = await computerTool.execute({
-      action: 'type',
-      text: 'hello',
-      tabId,
-      autoGroup: false,
-    } as any);
-
-    expect(keyboardSpy).toHaveBeenCalledTimes(1);
-    expect(res.isError).toBe(false);
-  });
-});
-
-describe('A-14 computer.key: uncertain key dispatch must not fall back to DOM keyboard', () => {
-  const tabId = 9302;
-
-  beforeEach(() => {
-    installActiveTabChrome(tabId);
-    passthroughSession();
-  });
-
-  it('fails closed and never calls keyboardTool when key dispatch times out', async () => {
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(
-      new CdpDispatchTimeoutError('Input.dispatchKeyEvent'),
-    );
-    const keyboardSpy = vi.spyOn(keyboardTool, 'execute').mockResolvedValue({
-      content: [{ type: 'text', text: '{"success":true}' }],
-      isError: false,
-    } as any);
-
-    const res = await computerTool.execute({
-      action: 'key',
-      text: 'Enter',
-      tabId,
-      autoGroup: false,
-    } as any);
-
-    expect(keyboardSpy).not.toHaveBeenCalled();
-    expect(res.isError).toBe(true);
-    expect((res.content[0] as any).text).toMatch(/outcome unknown/i);
-  });
-
-  it('keeps the DOM keyboard fallback when key dispatch fails definitively', async () => {
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(
-      new Error('Input.dispatchKeyEvent rejected: target detached before dispatch'),
-    );
-    const keyboardSpy = vi.spyOn(keyboardTool, 'execute').mockResolvedValue({
-      content: [{ type: 'text', text: '{"success":true,"via":"dom_fallback"}' }],
-      isError: false,
-    } as any);
-
-    const res = await computerTool.execute({
-      action: 'key',
-      text: 'Enter',
-      tabId,
-      autoGroup: false,
-    } as any);
-
-    expect(keyboardSpy).toHaveBeenCalledTimes(1);
-    expect(res.isError).toBe(false);
-  });
-});
 
 describe('A-14 fill-core explicit submit: one click, never an Enter fallback', () => {
   const tabId = 9401;
@@ -373,13 +255,10 @@ describe('A-14 fill-core explicit submit: one click, never an Enter fallback', (
     expect(inPageFillCalls()).toHaveLength(0);
   });
 
-  it('native fill: keeps inPageFillIndex fallback when CDP typing fails definitively', async () => {
-    vi.mocked(raceCdpModule.raceCdp).mockImplementation(async (_tabId: number, method: string) => {
-      if (method === 'Input.insertText') {
-        throw new Error('Input.insertText rejected: element not focused');
-      }
-      return {} as any;
-    });
+  it('native fill: keeps fallback when the CDP session fails before typing', async () => {
+    vi.mocked(cdpSessionManager.withSession).mockRejectedValue(
+      new Error('CDP session unavailable'),
+    );
 
     const res = await performPhysicalFill({ tabId, target: 1, text: 'hello' });
 
@@ -662,8 +541,9 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
     (smartScrollTool as any).resolveAffinityTab = vi.fn().mockResolvedValue({ id: tabId });
     installActiveTabChrome(tabId);
     passthroughSession();
+    let scrollTop = 0;
     vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
-      async (_target: any, fnName: string) => {
+      async (_target: any, fnName: string, args) => {
         if (fnName === 'inPageFindSmartScrollTarget') {
           return [
             {
@@ -676,7 +556,7 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
                 width: 800,
                 height: 600,
                 scrollLeft: 0,
-                scrollTop: 0,
+                scrollTop,
                 scrollWidth: 800,
                 scrollHeight: 1200,
                 clientWidth: 800,
@@ -689,7 +569,11 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
             },
           ] as any;
         }
-        return [{ result: { success: true } }] as any;
+        if (fnName === 'inPagePerformSmartScroll') {
+          scrollTop += Number(args?.[3] ?? 0);
+          return [{ result: { success: true, newScrollTop: scrollTop } }] as any;
+        }
+        return [];
       },
     );
   });
@@ -728,5 +612,9 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
 
     expect(inPageScrollCalls()).toHaveLength(1);
     expect(res.isError).toBe(false);
+    expect(JSON.parse(res.content[0].text as string)).toMatchObject({
+      scrolledPixels: 500,
+      interaction: { verification: { status: 'verified' } },
+    });
   });
 });

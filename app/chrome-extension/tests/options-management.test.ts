@@ -1,0 +1,439 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NativeMessageType } from 'chrome-mcp-shared';
+import { formatDuration, resolveUiLanguage, translateMessage } from '../common/i18n';
+import { callManagement } from '../common/management-client';
+
+const extensionRoot = path.resolve(__dirname, '..');
+const optionsRoot = path.join(extensionRoot, 'entrypoints/options');
+const optionsSource = [
+  path.join(optionsRoot, 'App.vue'),
+  path.join(optionsRoot, 'composables/useOptionsCenter.ts'),
+  ...fs
+    .readdirSync(path.join(optionsRoot, 'components'))
+    .filter((file) => file.endsWith('Tab.vue'))
+    .sort()
+    .map((file) => path.join(optionsRoot, 'components', file)),
+]
+  .map((file) => fs.readFileSync(file, 'utf8'))
+  .join('\n');
+const chartsSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/components/InsightCharts.vue'),
+  'utf8',
+);
+const welcomeSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/components/WelcomeModal.vue'),
+  'utf8',
+);
+const welcomeFieldSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/components/WelcomeField.vue'),
+  'utf8',
+);
+const siteIconResolverSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/site-icon-resolver.ts'),
+  'utf8',
+);
+const i18nSource = fs.readFileSync(path.join(extensionRoot, 'common/i18n.ts'), 'utf8');
+
+type MessageListener = (
+  message: any,
+  sender: any,
+  sendResponse: (response: any) => void,
+) => unknown;
+
+function makePort(overrides: Record<string, any> = {}) {
+  return {
+    postMessage: vi.fn(),
+    disconnect: vi.fn(),
+    onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+    onDisconnect: { addListener: vi.fn(), removeListener: vi.fn() },
+    ...overrides,
+  } as any;
+}
+
+async function importNativeHost() {
+  vi.resetModules();
+  const runtime = chrome.runtime as any;
+  runtime.onStartup ??= { addListener: vi.fn(), removeListener: vi.fn() };
+  runtime.onInstalled ??= { addListener: vi.fn(), removeListener: vi.fn() };
+  runtime.getURL ??= vi.fn((value: string) => `chrome-extension://test/${value}`);
+  return import('../entrypoints/background/native-host');
+}
+
+async function loadListener(
+  nativeHost: typeof import('../entrypoints/background/native-host'),
+  port: any,
+  connect: boolean,
+): Promise<MessageListener> {
+  const runtime = chrome.runtime as any;
+  runtime.connectNative = vi.fn().mockReturnValue(port);
+  if (connect) {
+    nativeHost.connectNativeHost(12345);
+    port.postMessage.mockClear();
+  }
+  (chrome.runtime.onMessage.addListener as any).mockClear();
+  nativeHost.initNativeHostListener();
+  const calls = (chrome.runtime.onMessage.addListener as any).mock.calls;
+  return calls[calls.length - 1][0] as MessageListener;
+}
+
+const optionsSender = () => ({
+  id: chrome.runtime.id,
+  frameId: 0,
+  url: chrome.runtime.getURL('options.html?welcome=1#agent-control-settings'),
+  tab: { id: 1 },
+});
+
+describe('i18n bilingual resolution', () => {
+  it('resolves auto language and translates both dictionaries', () => {
+    expect(resolveUiLanguage('auto', 'zh-CN')).toBe('zh-CN');
+    expect(resolveUiLanguage('auto', 'en')).toBe('en');
+    expect(resolveUiLanguage('zh-CN', 'en')).toBe('zh-CN');
+    expect(translateMessage('zh-CN', 'agentControl')).toBe('代理控制');
+    expect(translateMessage('en', 'navOverview')).toBe('Overview');
+    expect(translateMessage('zh-CN', 'hostsCount', { count: 4 })).toContain('4');
+    expect(translateMessage('en', 'hostsCount', { count: 4 })).toContain('4');
+    expect(formatDuration(125, 'en')).toContain('minutes');
+    expect(i18nSource).toContain('uiLanguage');
+    expect(i18nSource).toContain('themePreference');
+    expect(i18nSource).toContain('chrome.storage.onChanged.addListener');
+  });
+});
+
+describe('typed management client', () => {
+  it('forwards the management action and params through runtime messaging', async () => {
+    vi.mocked(chrome.runtime.sendMessage).mockResolvedValueOnce({
+      ok: true,
+      data: { value: 7 },
+    });
+
+    const response = await callManagement<{ value: number }>('get_insights', { sample: true });
+
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+      type: NativeMessageType.MANAGEMENT_OPERATION,
+      payload: { action: 'get_insights', params: { sample: true } },
+    });
+    expect(response).toEqual({ ok: true, data: { value: 7 } });
+  });
+
+  it('returns a clean envelope when runtime messaging fails', async () => {
+    vi.mocked(chrome.runtime.sendMessage).mockRejectedValueOnce(
+      new Error('receiving end does not exist'),
+    );
+    const response = await callManagement('diagnostics_summary');
+    expect(response.ok).toBe(false);
+    expect(response.code).toBe('runtime_unavailable');
+    expect(response.error).toContain('receiving end');
+  });
+
+  it('returns a clean envelope when the background answers nothing', async () => {
+    vi.mocked(chrome.runtime.sendMessage).mockResolvedValueOnce(undefined);
+    const response = await callManagement('marketplace_list');
+    expect(response).toMatchObject({ ok: false, code: 'native_no_response' });
+  });
+});
+
+describe('Options and onboarding source contracts', () => {
+  it('keeps page navigation concurrent and returns details to the actual trigger', () => {
+    const stack = fs.readFileSync(path.join(optionsRoot, 'components/ViewStack.vue'), 'utf8');
+    expect(stack).toContain('prefers-reduced-motion');
+    expect(stack).toContain('@enter-cancelled');
+    expect(stack).toContain("element.setAttribute('inert'");
+    expect(optionsSource).not.toMatch(
+      /<Transition\b[^>]*name="(?:workspace|view-blur)"[^>]*mode="out-in"/,
+    );
+    expect(optionsSource).toContain(':data-open="showFeaturedStrip"');
+    expect(optionsSource).toContain('lastTriggerButton.getBoundingClientRect()');
+    expect(optionsSource).not.toContain('is-lifted');
+  });
+
+  it('wires all six sections and observability data sources', () => {
+    expect(optionsSource).toContain(
+      "type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics'",
+    );
+    expect(optionsSource).toContain('i-lucide-layout-dashboard');
+    expect(optionsSource).toContain('i-lucide-shield-check');
+    expect(optionsSource).toContain('LearningPanel');
+    expect(optionsSource).toContain('i-lucide-store');
+    expect(optionsSource).toContain('i-lucide-archive');
+    expect(optionsSource).toContain('i-lucide-activity');
+    expect(optionsSource).not.toMatch(/<select(?:\s|>)/);
+    expect(optionsSource.match(/<SettingsSelect\b/g)).toHaveLength(3);
+    expect(optionsSource).toContain('InsightCharts');
+    expect(optionsSource).toContain('WelcomeModal');
+    expect(optionsSource).toContain('marketplace_install');
+    expect(optionsSource).toContain('marketplace_preview_import');
+    expect(optionsSource).toContain('navMarketplaceInstalled');
+    expect(siteIconResolverSource).toContain('site_icon_fetch');
+    expect(optionsSource).toContain('backup_export');
+    expect(optionsSource).toContain('backup_import');
+    expect(optionsSource).toContain('diagnostics_doctor');
+    expect(optionsSource).toContain('diagnostics_clean_out');
+    expect(optionsSource).toContain("query.get('welcome') === '1'");
+    expect(optionsSource).toContain('welcomeCompleted');
+  });
+
+  it('renders clean line/bar insight surfaces without area, step, or achievement badges', () => {
+    expect(chartsSource).toContain('daily14');
+    expect(chartsSource).toContain('heatmap56');
+    expect(chartsSource).toContain('categories');
+    expect(chartsSource).toContain('topWorkflows');
+    expect(chartsSource).toContain('topDomains');
+    expect(chartsSource).not.toContain('chartShapeArea');
+    expect(chartsSource).not.toContain('chartShapeStep');
+    expect(chartsSource).not.toContain('bento-badges');
+    expect(chartsSource).toContain('viewBox');
+    expect(chartsSource).toContain('@mouseenter');
+  });
+
+  it('detects the toolbar pin live and persists welcome completion', () => {
+    expect(welcomeSource).toContain('chrome.action?.getUserSettings?.()');
+    expect(welcomeSource).toContain('setInterval');
+    expect(welcomeSource).toContain('welcomeCompleted');
+    expect(welcomeSource).toContain('welcomeAutoOpened');
+    expect(welcomeSource).toContain('WelcomeField');
+    expect(welcomeSource).toContain('changeStep(-1)');
+    expect(welcomeSource).toContain('prefers-reduced-motion');
+    expect(welcomeSource).toContain('toggleSite(site.key)');
+    expect(welcomeSource).toContain('learning.configure');
+    expect(welcomeSource).not.toContain('starterPluginIds');
+    expect(welcomeSource).toContain('mirrorEnabled');
+    expect(welcomeSource).toContain('diagnostics_doctor');
+    expect(welcomeSource).toContain('launchConfettiBurst');
+    expect(welcomeSource).toContain('card-resize-disclosure');
+    expect(welcomeSource).toContain('learn-hover-btn');
+    expect(welcomeSource).toContain('test-conn-btn');
+    expect(welcomeFieldSource).toContain('welcome-field-canvas');
+  });
+});
+
+describe('background management bridge', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    delete (chrome.runtime as any).connectNative;
+    delete (chrome.runtime as any).lastError;
+  });
+
+  it('forwards management requests from the Options tab and resolves the matching response', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const sendResponse = vi.fn();
+
+    expect(
+      listener(
+        {
+          type: NativeMessageType.MANAGEMENT_OPERATION,
+          payload: { action: 'get_insights', params: { scope: 'all' } },
+        },
+        optionsSender(),
+        sendResponse,
+      ),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+        ),
+      ).toBe(true);
+    });
+    const outbound = port.postMessage.mock.calls.find(
+      ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+    )?.[0];
+    expect(outbound.payload).toEqual({ action: 'get_insights', params: { scope: 'all' } });
+    expect(outbound.requestId).toBeTruthy();
+
+    const nativeMessages = port.onMessage.addListener.mock.calls[0][0];
+    await nativeMessages({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: outbound.requestId,
+      payload: { ok: true, data: { totalCommands: 3 } },
+    });
+
+    await vi.waitFor(() => {
+      expect(sendResponse).toHaveBeenCalledWith({ ok: true, data: { totalCommands: 3 } });
+    });
+  });
+
+  it('relays live install progress without resolving the final response or accepting late updates', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const finish = vi.fn();
+    const relay = vi.mocked(chrome.runtime.sendMessage).mockResolvedValue(undefined);
+    listener(
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        payload: { action: 'marketplace_install_media' },
+      },
+      optionsSender(),
+      finish,
+    );
+    await vi.waitFor(() => expect(port.postMessage).toHaveBeenCalled());
+    const outbound = port.postMessage.mock.calls.find(
+      ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+    )[0];
+    const receive = port.onMessage.addListener.mock.calls[0][0];
+    const progress = {
+      type: NativeMessageType.MEDIA_INSTALL_PROGRESS,
+      payload: { tool: 'yt-dlp', stage: 'downloading', percent: 41 },
+    };
+    const responseToRequestId = outbound.requestId;
+    await receive({ ...progress, responseToRequestId });
+    expect(relay).toHaveBeenCalledWith(progress);
+    expect(finish).not.toHaveBeenCalled();
+    await receive({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId,
+      payload: { ok: true },
+    });
+    expect(finish).toHaveBeenCalledTimes(1);
+    relay.mockClear();
+    await receive({ ...progress, responseToRequestId });
+    expect(relay).not.toHaveBeenCalledWith(progress);
+  });
+
+  it('rejects management requests outside the top-level Options page', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const message = {
+      type: NativeMessageType.MANAGEMENT_OPERATION,
+      payload: { action: 'marketplace_list' },
+    };
+    const sendResponse = vi.fn();
+    for (const sender of [
+      { ...optionsSender(), url: 'https://example.test/options.html' },
+      { ...optionsSender(), url: chrome.runtime.getURL('popup.html'), tab: undefined },
+      { ...optionsSender(), frameId: 1 },
+      { ...optionsSender(), id: 'other-extension' },
+    ]) {
+      expect(listener(message, sender, sendResponse)).toBe(false);
+    }
+    expect(port.postMessage).not.toHaveBeenCalled();
+    expect(sendResponse).not.toHaveBeenCalled();
+  });
+
+  it('rejects pending management calls when the Native Host disconnects', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const sendResponse = vi.fn();
+
+    listener(
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        payload: { action: 'marketplace_list' },
+      },
+      optionsSender(),
+      sendResponse,
+    );
+    await vi.waitFor(() => {
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+        ),
+      ).toBe(true);
+    });
+
+    const disconnect = port.onDisconnect.addListener.mock.calls[0][0];
+    disconnect();
+
+    expect(sendResponse).toHaveBeenCalledWith({
+      ok: false,
+      code: 'native_disconnected',
+      error: 'Native host disconnected',
+    });
+  });
+
+  it('syncs background learning capture settings immediately after Options learning.configure', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const sendResponse = vi.fn();
+    vi.mocked(chrome.storage.local.set).mockClear();
+
+    expect(
+      listener(
+        {
+          type: NativeMessageType.MANAGEMENT_OPERATION,
+          payload: {
+            action: 'learning.configure',
+            params: { clicksEnabled: true, hosts: ['example.com'] },
+          },
+        },
+        optionsSender(),
+        sendResponse,
+      ),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+        ),
+      ).toBe(true);
+    });
+    const outbound = port.postMessage.mock.calls.find(
+      ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+    )?.[0];
+
+    const nativeMessages = port.onMessage.addListener.mock.calls[0][0];
+    const updatedSettings = {
+      cliEnabled: false,
+      clicksEnabled: true,
+      hosts: ['example.com'],
+      schedule: 'nightly',
+      customTime: '02:00',
+      retention: 'week',
+    };
+    await nativeMessages({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: outbound.requestId,
+      payload: {
+        ok: true,
+        data: { settings: updatedSettings, eventCount: 0, suggestionCount: 0, sites: [] },
+      },
+    });
+
+    expect(sendResponse).toHaveBeenCalledWith({
+      ok: true,
+      data: { settings: updatedSettings, eventCount: 0, suggestionCount: 0, sites: [] },
+    });
+    await vi.waitFor(() => {
+      expect(chrome.storage.local.set).toHaveBeenCalledWith({
+        browserpawLearningSettings: updatedSettings,
+      });
+    });
+  });
+
+  it('opens options.html?welcome=1 only on first install', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const runtime = chrome.runtime as any;
+    runtime.connectNative = vi.fn().mockReturnValue(port);
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({});
+    nativeHost.initNativeHostListener();
+    const installListener = vi.mocked(chrome.runtime.onInstalled.addListener).mock.lastCall?.[0] as
+      ((details: chrome.runtime.InstalledDetails) => void) | undefined;
+    expect(installListener).toBeTypeOf('function');
+
+    installListener?.({ reason: 'install' } as chrome.runtime.InstalledDetails);
+
+    await vi.waitFor(() => {
+      expect(chrome.storage.local.set).toHaveBeenCalledWith({ welcomeAutoOpened: true });
+      expect(chrome.tabs.create).toHaveBeenCalledWith({
+        url: chrome.runtime.getURL('options.html?welcome=1'),
+      });
+    });
+
+    vi.mocked(chrome.tabs.create).mockClear();
+    vi.mocked(chrome.storage.local.get).mockResolvedValueOnce({ welcomeCompleted: true });
+    installListener?.({ reason: 'install' } as chrome.runtime.InstalledDetails);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+  });
+});

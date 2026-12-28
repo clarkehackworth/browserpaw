@@ -1,8 +1,12 @@
-import { execSync } from 'child_process';
+import { build } from 'tsup';
 import fs from 'fs';
 import path from 'path';
+import { listBundledRecipeFiles } from '../../scripts/bundled-recipes.cjs';
 
-const distDir = path.join(__dirname, '..', '..', 'dist');
+const distDir = path.join(__dirname, '..', '..', 'dist', 'v5');
+export const PORTABLE_SKILL_EXCLUDED_NAMES = Object.freeze(
+  new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md', '.DS_Store', 'Thumbs.db', 'desktop.ini']),
+);
 
 // QUAL-01: Ensure required host wrapper scripts are verified and copied fail-fast
 export function copyHostWrapperScripts(srcDir: string, destDir: string): void {
@@ -22,19 +26,38 @@ export function copyRecipeDataFiles(canonicalDir: string, destDir: string): void
   if (!fs.existsSync(canonicalDir)) {
     return;
   }
-  const ignored = new Set(['AGENTS.md', 'README.md', 'template.md']);
-  const entries = fs.readdirSync(canonicalDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (
-      !entry.isFile() ||
-      (!entry.name.endsWith('.md') && !entry.name.endsWith('.json')) ||
-      ignored.has(entry.name)
-    ) {
-      continue;
-    }
+  for (const name of listBundledRecipeFiles(canonicalDir)) {
     fs.mkdirSync(destDir, { recursive: true });
-    fs.copyFileSync(path.join(canonicalDir, entry.name), path.join(destDir, entry.name));
+    fs.copyFileSync(path.join(canonicalDir, name), path.join(destDir, name));
   }
+}
+
+export function assertBundledRecipeSet(sourceDir: string, destDir: string): string[] {
+  const expected = listBundledRecipeFiles(sourceDir);
+  const actual = fs.existsSync(destDir)
+    ? fs
+        .readdirSync(destDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .sort()
+    : [];
+  const actualSet = new Set(actual);
+  const expectedSet = new Set(expected);
+  const missing = expected.filter((name) => !actualSet.has(name));
+  const unexpected = actual.filter((name) => !expectedSet.has(name));
+  if (missing.length || unexpected.length || expected.length === 0) {
+    throw new Error(
+      `[RECIPES] Bundled recipe set mismatch (missing: [${missing.join(', ')}], unexpected: [${unexpected.join(', ')}])`,
+    );
+  }
+  for (const name of expected) {
+    if (
+      !fs.readFileSync(path.join(sourceDir, name)).equals(fs.readFileSync(path.join(destDir, name)))
+    ) {
+      throw new Error(`[RECIPES] Recipe content drift after copy: ${name}`);
+    }
+  }
+  return expected;
 }
 
 export function copyPortableSkill(canonicalDir: string, destDir: string): void {
@@ -42,11 +65,10 @@ export function copyPortableSkill(canonicalDir: string, destDir: string): void {
   if (!fs.existsSync(skillFile) || !fs.statSync(skillFile).isFile()) {
     throw new Error(`[SKILL] Canonical BrowserPaw skill is missing: ${skillFile}`);
   }
-  const ignored = new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md', '.DS_Store']);
   fs.rmSync(destDir, { recursive: true, force: true });
   const copy = (source: string, destination: string) => {
     for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
-      if (ignored.has(entry.name)) continue;
+      if (PORTABLE_SKILL_EXCLUDED_NAMES.has(entry.name)) continue;
       const from = path.join(source, entry.name);
       const to = path.join(destination, entry.name);
       const stat = fs.lstatSync(from);
@@ -66,21 +88,30 @@ export function copyPortableSkill(canonicalDir: string, destDir: string): void {
   copy(canonicalDir, destDir);
 }
 
-export function assertRequiredRecipeFiles(canonicalDir: string): void {
-  const required = [
-    'developer.mozilla.org.md',
-    'mdn-search.json',
-    'github-releases.json',
-    'npm-compare.json',
-    'x-search-thread.json',
-    'x-visible-thread.json',
-  ];
+export function verifyBuiltCliFiles(distDir: string): void {
+  for (const name of ['cli-files.cjs']) {
+    const filePath = path.join(distDir, name);
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) {
+      throw new Error(`[CLI] Required CLI module missing from build output: ${filePath}`);
+    }
+  }
+}
+
+export function assertRequiredRecipeFiles(canonicalDir: string): string[] {
+  const required = listBundledRecipeFiles(canonicalDir);
+  if (required.length === 0) {
+    throw new Error(
+      `[RECIPES] Required bundled recipe files missing: no bundled recipes found in ${canonicalDir}`,
+    );
+  }
   for (const filename of required) {
     const filePath = path.join(canonicalDir, filename);
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
       throw new Error(`[RECIPES] Required bundled recipe missing: ${filePath}`);
     }
   }
+  return required;
 }
 
 export function cleanDistDir(targetDir: string): void {
@@ -99,42 +130,38 @@ export function cleanDistDir(targetDir: string): void {
   }
 }
 
-export function runBuild(): void {
+export async function runBuild(): Promise<void> {
   // Clean previous build
-  console.log('清理上次构建...');
+  console.log('Cleaning previous build...');
   cleanDistDir(distDir);
 
   // Create dist directory
   fs.mkdirSync(distDir, { recursive: true });
   fs.mkdirSync(path.join(distDir, 'logs'), { recursive: true }); // Create logs directory
-  console.log('dist 和 dist/logs 目录已创建/确认存在');
+  console.log('Created dist and dist/logs directories');
 
-  // Compile TypeScript
-  console.log('编译TypeScript...');
-  execSync('tsc', { stdio: 'inherit' });
+  await build({
+    entry: { cli: 'src/cli.ts', host: 'src/index.ts', 'cli-files': 'src/cli-files.ts' },
+    config: false,
+    format: ['cjs'],
+    outDir: distDir,
+    outExtension: () => ({ js: '.cjs' }),
+    target: 'node22',
+    splitting: false,
+    clean: false,
+    noExternal: [/.*/],
+    // Safe minification: never mangle identifiers. test/live/chrome-cli.mjs
+    // pins `/\bDEFAULT_SERVER_PORT\s*=\s*12307\b/` in both cli.cjs and host.cjs,
+    // and the host is copied standalone by cli-setup.ts.
+    esbuildOptions(options) {
+      options.minifyWhitespace = true;
+      options.minifySyntax = true;
+      options.minifyIdentifiers = false;
+    },
+  });
 
-  // Copy configuration files
-  console.log('复制配置文件...');
-  const configSourcePath = path.join(__dirname, '..', 'mcp', 'stdio-config.json');
-  const configDestPath = path.join(distDir, 'mcp', 'stdio-config.json');
-
-  try {
-    // Ensure destination directory exists
-    fs.mkdirSync(path.dirname(configDestPath), { recursive: true });
-
-    if (fs.existsSync(configSourcePath)) {
-      fs.copyFileSync(configSourcePath, configDestPath);
-      console.log(`Copied stdio-config.json to ${configDestPath}`);
-    } else {
-      console.error(`Error: Configuration file not found: ${configSourcePath}`);
-    }
-  } catch (error) {
-    console.error('复制配置文件时出错:', error);
-  }
-
-  // Prepare package.json
-  console.log('准备package.json...');
-  const packageJson = require('../../package.json');
+  verifyBuiltCliFiles(distDir);
+  fs.copyFileSync(path.join(__dirname, '../../../..', 'NOTICE'), path.join(distDir, 'NOTICE'));
 
   // Copy installation instructions
   const pkgReadme = path.join(__dirname, '..', '..', 'README.md');
@@ -142,7 +169,7 @@ export function runBuild(): void {
     fs.copyFileSync(pkgReadme, path.join(distDir, 'README.md'));
   }
 
-  console.log('复制内置站点recipes...');
+  console.log('Copying built-in site recipes...');
   const canonicalRecipesDir = path.join(
     __dirname,
     '..',
@@ -156,47 +183,39 @@ export function runBuild(): void {
   );
   const distRecipesDir = path.join(distDir, 'recipes');
   try {
-    assertRequiredRecipeFiles(canonicalRecipesDir);
+    const recipeNames = assertRequiredRecipeFiles(canonicalRecipesDir);
     copyRecipeDataFiles(canonicalRecipesDir, distRecipesDir);
-    console.log(`Copied recipe data files to ${distRecipesDir}`);
+    assertBundledRecipeSet(canonicalRecipesDir, distRecipesDir);
+    console.log(`Copied ${recipeNames.length} recipe data files to ${distRecipesDir}`);
   } catch (error) {
-    console.error('复制内置站点recipes时出错:', error);
+    console.error('Error copying built-in site recipes:', error);
     throw error;
   }
 
-  console.log('复制客户端中立的 Agent Skill...');
+  console.log('Copying portable Agent Skill...');
   const canonicalSkillDir = path.join(__dirname, '..', '..', '..', '..', 'skills', 'browserpaw');
   const distSkillDir = path.join(distDir, 'skill', 'browserpaw');
   try {
     copyPortableSkill(canonicalSkillDir, distSkillDir);
     console.log(`Copied portable Agent Skill to ${distSkillDir}`);
   } catch (error) {
-    console.error('复制 Agent Skill 时出错:', error);
+    console.error('Error copying Agent Skill:', error);
     throw error;
   }
 
-  console.log('复制包装脚本...');
+  console.log('Copying wrapper scripts...');
   const scriptsSourceDir = path.join(__dirname, '.');
   try {
     copyHostWrapperScripts(scriptsSourceDir, distDir);
     console.log(`Copied wrapper scripts to ${distDir}`);
-
-    // Copy postinstall-guard.js so published npm package has it in dist/scripts
-    const guardSrc = path.join(scriptsSourceDir, 'postinstall-guard.js');
-    const guardDest = path.join(distDir, 'scripts', 'postinstall-guard.js');
-    if (fs.existsSync(guardSrc)) {
-      fs.mkdirSync(path.dirname(guardDest), { recursive: true });
-      fs.copyFileSync(guardSrc, guardDest);
-      console.log(`Copied ${guardSrc} to ${guardDest}`);
-    }
   } catch (error) {
-    console.error('复制包装脚本时出错:', error);
+    console.error('Error copying wrapper scripts:', error);
     process.exit(1);
   }
 
   // Add executable permissions for key JavaScript files and shell scripts
-  console.log('添加可执行权限...');
-  const filesToMakeExecutable = ['index.js', 'cli.js', 'run_host.sh']; // cli.js assumed at dist root
+  console.log('Adding executable permissions...');
+  const filesToMakeExecutable = ['host.cjs', 'cli.cjs', 'run_host.sh'];
 
   filesToMakeExecutable.forEach((file) => {
     const filePath = path.join(distDir, file); // filePath target
@@ -215,19 +234,17 @@ export function runBuild(): void {
   // Write node_path.txt immediately after build to ensure Chrome uses the correct Node.js version.
   // This is critical for development mode where dist is deleted on each rebuild.
   // The file points to the Node.js executable used during build/installation
-  console.log('写入 node_path.txt...');
+  console.log('Writing node_path.txt...');
   const nodePathFile = path.join(distDir, 'node_path.txt');
   fs.writeFileSync(nodePathFile, process.execPath, 'utf8');
   console.log(`Saved Node.js path: ${process.execPath}`);
 
-  console.log('✅ 构建完成');
+  console.log('Build completed successfully');
 }
 
-if (!process.env.JEST_WORKER_ID) {
-  try {
-    runBuild();
-  } catch (err) {
-    console.error('构建失败:', err);
-    process.exit(1);
-  }
+if (require.main === module) {
+  void runBuild().catch((err) => {
+    console.error('Build failed:', err);
+    process.exitCode = 1;
+  });
 }

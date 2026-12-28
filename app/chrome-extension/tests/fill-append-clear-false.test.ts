@@ -248,6 +248,169 @@ describe('clear:false appends through the real DOM fill functions', () => {
     expect(inPageFillIndex(6, 'US', false).success).toBe(true);
     expect(select.value).toBe('US');
   });
+
+  it.each([
+    { record: true, readback: true, mutationDocument: 'doc', recorded: true },
+    { record: true, readback: false, mutationDocument: 'doc', recorded: false },
+    { record: true, readback: true, mutationDocument: 'replacement', recorded: false },
+    { record: false, readback: true, mutationDocument: 'doc', recorded: false },
+  ])(
+    'records a select only after opted-in commitment in the same document ($record, $readback, $mutationDocument)',
+    async ({ record, readback, mutationDocument, recorded }) => {
+      const select = document.createElement('select');
+      select.id = 'region-choice';
+      select.innerHTML =
+        '<option value="local">Local</option><option value="global">Global</option>';
+      Object.defineProperty(select, 'selectedOptions', {
+        get: () => Array.from(select.options).filter((option) => option.selected),
+      });
+      attachBox(select);
+      document.body.append(select);
+      getIsolatedIndexMap().set(6, select);
+      const executeInPage = vi
+        .spyOn(inPageEngine, 'executeInPage')
+        .mockImplementation(async (scope, entrypoint, args) => {
+          const result = await dispatchRealInPage(scope, entrypoint, args);
+          if (entrypoint === 'inPageFillIndex') result[0].documentId = mutationDocument;
+          if (entrypoint === 'inPageVerifyInputCommitment' && !readback)
+            result[0].result = { committed: false };
+          return result;
+        });
+
+      const receipt = await performPhysicalFill({
+        tabId,
+        target: 6,
+        text: 'global',
+        selectValues: ['global'],
+        recordLocator: record,
+      });
+
+      expect(receipt, JSON.stringify(receipt)).toMatchObject({ committed: readback });
+      expect(receipt.recordedLocator).toEqual(
+        recorded ? { selector: '#region-choice' } : undefined,
+      );
+      expect(select.value).toBe('global');
+      const locator = executeInPage.mock.calls.findIndex(
+        ([, name]) => name === 'inPageRecordLocator',
+      );
+      const mutation = executeInPage.mock.calls.findIndex(([, name]) => name === 'inPageFillIndex');
+      expect(mutation).toBeGreaterThanOrEqual(0);
+      if (record) {
+        expect(executeInPage.mock.calls[locator]?.[0]).toEqual({ tabId, documentIds: ['doc'] });
+        expect(locator).toBeLessThan(mutation);
+      } else {
+        expect(locator).toBe(-1);
+      }
+    },
+  );
+
+  it.each(['checkbox', 'radio'] as const)(
+    'notifies delegated listeners once per real %s state change',
+    (type) => {
+      const previous = document.createElement('input');
+      previous.type = type;
+      previous.name = 'preference';
+      previous.checked = true;
+      const input = document.createElement('input');
+      input.type = type;
+      input.name = previous.name;
+      attachBox(input);
+      const form = document.createElement('form');
+      form.append(previous, input);
+      document.body.append(form);
+      getIsolatedIndexMap().set(7, input);
+      const events: string[] = [];
+      for (const name of ['click', 'input', 'change']) {
+        form.addEventListener(name, () => events.push(`${name}:${input.checked}`));
+      }
+
+      expect(inPageFillIndex(7, 'true')).toMatchObject({ success: true, committed: true });
+      expect(inPageFillIndex(7, 'true').success).toBe(true);
+      expect(previous.checked).toBe(type === 'checkbox');
+      expect(events).toEqual(['click:true', 'input:true', 'change:true']);
+
+      events.length = 0;
+      expect(inPageFillIndex(7, 'off')).toMatchObject({ success: true, committed: true });
+      expect(inPageFillIndex(7, 'off').success).toBe(true);
+      expect(input.checked).toBe(false);
+      expect(events).toEqual(
+        type === 'checkbox'
+          ? ['click:false', 'input:false', 'change:false']
+          : ['input:false', 'change:false'],
+      );
+    },
+  );
+
+  it('preserves a checkbox activation veto and does not issue synthetic follow-up events', () => {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    attachBox(input);
+    document.body.append(input);
+    getIsolatedIndexMap().set(7, input);
+    const cancel = vi.fn((event: Event) => event.preventDefault());
+    const change = vi.fn();
+    input.addEventListener('click', cancel);
+    input.addEventListener('input', change);
+    input.addEventListener('change', change);
+
+    expect(inPageFillIndex(7, 'true')).toMatchObject({ success: false, committed: false });
+    expect(input.checked).toBe(false);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it('requires a live hit before activating an indexed checkbox', () => {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    attachBox(input);
+    const overlay = document.createElement('div');
+    document.body.append(input, overlay);
+    getIsolatedIndexMap().set(7, input);
+    const click = vi.fn();
+    input.addEventListener('click', click);
+    const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => overlay,
+    });
+    try {
+      expect(inPageFillIndex(7, 'true')).toMatchObject({
+        success: false,
+        error: expect.stringContaining('occluded'),
+      });
+      expect(input.checked).toBe(false);
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(document, 'elementFromPoint', original);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
+  it('prefers exact option values and emits one bubbling event pair only when selection changes', () => {
+    const select = document.createElement('select');
+    select.innerHTML = [
+      '<option value="old">Old</option>',
+      '<option value="other">target</option>',
+      '<option value="target" label="Visible label">Different text</option>',
+      '<optgroup label="Unavailable" disabled><option value="disabled">Disabled</option></optgroup>',
+    ].join('');
+    attachBox(select);
+    const form = document.createElement('form');
+    form.append(select);
+    document.body.append(form);
+    getIsolatedIndexMap().set(8, select);
+    const events: string[] = [];
+    for (const name of ['input', 'change']) {
+      form.addEventListener(name, () => events.push(`${name}:${select.value}`));
+    }
+
+    expect(inPageFillIndex(8, 'target')).toMatchObject({ success: true, committed: true });
+    expect(inPageFillIndex(8, 'Visible label').success).toBe(true);
+    expect(inPageFillIndex(8, 'disabled').success).toBe(false);
+    expect(inPageFillIndex(8, 'missing').success).toBe(false);
+    expect(select.selectedIndex).toBe(2);
+    expect(events).toEqual(['input:target', 'change:target']);
+  });
 });
 
 describe('clear:false physical fill commitment', () => {
@@ -262,6 +425,103 @@ describe('clear:false physical fill commitment', () => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
     getIsolatedIndexMap().clear();
+  });
+
+  it('reports an unknown selector widget result without dispatching another mutation', async () => {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.id = 'preference';
+    attachBox(checkbox);
+    document.body.append(checkbox);
+    const dispatch = vi.mocked(inPageEngine.executeInPage);
+    dispatch.mockImplementation(async (...args) => {
+      const result = await dispatchRealInPage(...args);
+      return args[1] === 'inPageFillIndex' ? [] : result;
+    });
+    const change = vi.fn();
+    checkbox.addEventListener('change', change);
+
+    const result = await performPhysicalFill({ tabId, target: '#preference', text: 'true' });
+
+    expect(result).toMatchObject({
+      success: false,
+      committed: false,
+      status: 'unknown',
+      retry: false,
+    });
+    expect(checkbox.checked).toBe(true);
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls.filter(([, name]) => name === 'inPageFillIndex')).toHaveLength(1);
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it.each(['rollback', 'replacement'] as const)(
+    'checks a native selection after a microtask %s without selecting again',
+    async (behavior) => {
+      const select = document.createElement('select');
+      select.id = 'controlled-choice';
+      select.innerHTML =
+        '<option value="before">Before</option><option value="after">After</option>';
+      attachBox(select);
+      document.body.append(select);
+      const changed = vi.fn(() => {
+        queueMicrotask(() => {
+          if (behavior === 'replacement') select.replaceWith(select.cloneNode(true));
+          else select.value = 'before';
+        });
+      });
+      select.addEventListener('change', changed);
+
+      const result = await performPhysicalFill({
+        tabId,
+        target: '#controlled-choice',
+        text: 'After',
+      });
+
+      expect(result).toMatchObject({
+        success: false,
+        committed: false,
+        status: 'unknown',
+        retry: false,
+      });
+      expect(document.querySelector<HTMLSelectElement>('#controlled-choice')?.value).toBe('before');
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(
+        vi
+          .mocked(inPageEngine.executeInPage)
+          .mock.calls.filter(([, fn]) => fn === 'inPageFillIndex'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it('does not replay a synthetic fill when a controlled input restores its previous value', async () => {
+    const input = document.createElement('input');
+    input.value = 'before';
+    attachBox(input);
+    document.body.append(input);
+    getIsolatedIndexMap().set(1, input);
+    const changed = vi.fn(() => {
+      input.value = 'before';
+    });
+    input.addEventListener('input', changed);
+    vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      new Error('CDP session unavailable'),
+    );
+    vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue();
+
+    const result = await performPhysicalFill({ tabId, target: 1, text: 'after' });
+
+    expect(result).toMatchObject({
+      success: false,
+      committed: false,
+      status: 'unknown',
+      retry: false,
+    });
+    expect(input.value).toBe('before');
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(inPageEngine.executeInPage).mock.calls.filter(([, fn]) => fn === 'inPageFillIndex'),
+    ).toHaveLength(1);
   });
 
   it.each(['input', 'textarea'] as const)(
@@ -472,26 +732,18 @@ describe('clear:false physical fill commitment', () => {
     },
   );
 
-  it('allows synthetic append only when insertion failed before dispatch', async () => {
+  it('allows synthetic append when the CDP session fails before any input dispatch', async () => {
     const input = document.createElement('input');
     input.value = 'prefix';
     attachBox(input);
     document.body.appendChild(input);
     getIsolatedIndexMap().set(1, input);
-    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tabId, _caller, fn) =>
-      fn({} as any),
+    vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      new Error('CDP session unavailable'),
     );
     vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue();
     vi.spyOn(agentCursor, 'animateAgentCursorClick').mockResolvedValue();
-    vi.spyOn(raceCdpModule, 'raceCdp').mockImplementation(async (_tabId, method, params: any) => {
-      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
-        input.focus();
-      }
-      if (method === 'Input.insertText') {
-        throw new Error('Input.insertText rejected before dispatch');
-      }
-      return {} as any;
-    });
+    const dispatch = vi.spyOn(raceCdpModule, 'raceCdp').mockResolvedValue({} as any);
 
     const result = await performPhysicalFill({
       tabId,
@@ -503,6 +755,7 @@ describe('clear:false physical fill commitment', () => {
     expect(result.success).toBe(true);
     expect(result.method).toBe('synthetic_inpage');
     expect(input.value).toBe('prefix-suffix');
+    expect(dispatch).not.toHaveBeenCalled();
     expect(
       (inPageEngine.executeInPage as any).mock.calls.filter(
         ([, name]: any[]) => name === 'inPageFillIndex',

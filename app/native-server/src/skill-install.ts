@@ -2,27 +2,77 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isNewerVersion } from 'chrome-mcp-shared';
+
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_MAX_ATTEMPTS = 8;
+
+function sleepSync(milliseconds: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+  } catch {
+    const deadline = Date.now() + milliseconds;
+    while (Date.now() < deadline) {
+      // Busy-wait fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+function renameWithRetrySync(from: string, to: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt >= RENAME_MAX_ATTEMPTS) {
+        throw error;
+      }
+      sleepSync(15 * (attempt + 1));
+    }
+  }
+}
 
 export interface SkillInstallOptions {
+  scope?: string;
+  scopeHint?: InstalledSkillScope;
   targetRoot?: string;
+  cwd?: string;
   force?: boolean;
+  replaceUnmanaged?: boolean;
   sourceDir?: string;
   version?: string;
 }
 
+export type InstalledSkillScope = 'user' | 'project' | 'custom';
+
 export interface SkillInstallResult {
   installedPath: string;
   version: string;
+  scope: InstalledSkillScope;
+  backupPath?: string;
+}
+
+export class UnmanagedSkillError extends Error {
+  constructor(readonly skillPath: string) {
+    super(`Refusing to replace ${skillPath}: it has no BrowserPaw installation marker.`);
+  }
 }
 
 const markerName = '.browserpaw-skill.json';
 const skillName = 'browserpaw';
+const learnedStartMarker = '<!-- browserpaw:learned:start -->';
+const learnedEndMarker = '<!-- browserpaw:learned:end -->';
 
 function assertNoLinks(target: string): void {
   let current = path.resolve(target);
   while (true) {
     const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink()) {
+    const isMacSystemRootLink =
+      stat?.isSymbolicLink() &&
+      (current === '/var' || current === '/tmp' || current === '/etc') &&
+      path.resolve(path.dirname(current), fs.readlinkSync(current)) === `/private${current}`;
+    if (stat?.isSymbolicLink() && !isMacSystemRootLink) {
       throw new Error(`Refusing symlink or junction in target path: ${current}`);
     }
     const parent = path.dirname(current);
@@ -56,14 +106,27 @@ function assertSkillSource(root: string): void {
   assertPlainTree(root);
 }
 
-function readMarker(directory: string): { name?: string } | null {
+function readMarker(
+  directory: string,
+): (Partial<SkillInstallResult> & { name?: string; baseDescription?: string }) | null {
   const marker = path.join(directory, markerName);
   if (!fs.existsSync(marker)) return null;
   try {
-    return JSON.parse(fs.readFileSync(marker, 'utf8')) as { name?: string };
+    assertNoLinks(marker);
+    return JSON.parse(fs.readFileSync(marker, 'utf8'));
   } catch {
     return null;
   }
+}
+
+function extractFrontmatterDescription(markdown: string): string {
+  const frontmatter = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1];
+  if (!frontmatter) return '';
+  const raw = frontmatter.match(/^description:\s*(.+)\s*$/m)?.[1]?.trim() ?? '';
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1).replace(/\\"/g, '"').trim();
+  }
+  return raw;
 }
 
 function packageVersion(): string {
@@ -74,26 +137,65 @@ export function defaultSkillTargetRoot(): string {
   return path.join(os.homedir(), '.agents', 'skills');
 }
 
+export function projectSkillTargetRoot(cwd: string = process.cwd()): string {
+  return path.resolve(cwd, '.agents', 'skills');
+}
+
+export function resolveSkillTargetRoot(
+  options: {
+    scope?: string;
+    targetRoot?: string;
+    cwd?: string;
+  } = {},
+): { targetRoot: string; scope: InstalledSkillScope } {
+  if (options.scope && options.targetRoot) {
+    throw new Error('Use either --skill-scope or --skill-dir, not both.');
+  }
+  if (options.targetRoot) {
+    return { targetRoot: path.resolve(options.targetRoot), scope: 'custom' };
+  }
+  const normalized = (options.scope ?? 'user').toLowerCase();
+  if (normalized === 'user' || normalized === 'global') {
+    return { targetRoot: defaultSkillTargetRoot(), scope: 'user' };
+  }
+  if (normalized === 'project') {
+    return { targetRoot: projectSkillTargetRoot(options.cwd), scope: 'project' };
+  }
+  throw new Error('Use --skill-scope user or project.');
+}
+
 export function installSkill(options: SkillInstallOptions = {}): SkillInstallResult {
   const sourceDir = path.resolve(options.sourceDir ?? path.join(__dirname, 'skill', skillName));
   const version = options.version ?? packageVersion();
-  const targetRoot = path.resolve(options.targetRoot ?? defaultSkillTargetRoot());
+  const resolved = resolveSkillTargetRoot({
+    scope: options.scope,
+    targetRoot: options.targetRoot,
+    cwd: options.cwd,
+  });
+  const targetRoot = resolved.targetRoot;
   const destination = path.join(targetRoot, skillName);
+  let scope = options.scopeHint ?? resolved.scope;
   assertNoLinks(targetRoot);
   assertNoLinks(destination);
   assertSkillSource(sourceDir);
+  const baseDescription = extractFrontmatterDescription(
+    fs.readFileSync(path.join(sourceDir, 'SKILL.md'), 'utf8'),
+  );
 
+  let preserveBackup = false;
   if (fs.existsSync(destination)) {
+    if (!fs.statSync(destination).isDirectory())
+      throw new Error(`Existing Skill path is not a directory: ${destination}`);
     const marker = readMarker(destination);
-    if (!marker || marker.name !== skillName) {
-      throw new Error(
-        `Refusing to replace ${destination}: it has no BrowserPaw installation marker`,
-      );
-    }
-    if (!options.force) {
+    preserveBackup = marker?.name !== skillName;
+    if (preserveBackup && !options.replaceUnmanaged) throw new UnmanagedSkillError(destination);
+    if (!preserveBackup && !options.force) {
       throw new Error(
         `BrowserPaw skill already exists at ${destination}; use --force to replace it`,
       );
+    }
+    if (options.targetRoot && (marker?.scope === 'user' || marker?.scope === 'project')) {
+      scope = marker.scope;
     }
   }
 
@@ -115,7 +217,9 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
         {
           name: skillName,
           version,
+          scope,
           source: 'bundled:skills/browserpaw',
+          baseDescription,
           installedAt: new Date().toISOString(),
         },
         null,
@@ -130,19 +234,19 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
   const existed = fs.existsSync(destination);
   if (existed) {
     try {
-      fs.renameSync(destination, backup);
+      renameWithRetrySync(destination, backup);
     } catch (error) {
       fs.rmSync(staging, { recursive: true, force: true });
       throw error;
     }
   }
   try {
-    fs.renameSync(staging, destination);
+    renameWithRetrySync(staging, destination);
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true });
     if (existed && fs.existsSync(backup)) {
       try {
-        fs.renameSync(backup, destination);
+        renameWithRetrySync(backup, destination);
       } catch {
         // Preserve the backup if restoration is not possible rather than deleting the old install.
       }
@@ -150,9 +254,110 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
     throw error;
   }
   try {
-    fs.rmSync(backup, { recursive: true, force: true });
+    if (!preserveBackup) fs.rmSync(backup, { recursive: true, force: true });
   } catch {
     // A leftover backup is safer than failing a completed install.
   }
-  return { installedPath: destination, version };
+  return {
+    installedPath: destination,
+    version,
+    scope,
+    ...(preserveBackup ? { backupPath: backup } : {}),
+  };
+}
+
+export function upgradeInstalledSkill(
+  installedPath: string,
+  options: Pick<SkillInstallOptions, 'sourceDir' | 'version'>,
+): SkillInstallResult | undefined {
+  if (path.basename(installedPath) !== skillName || !fs.existsSync(installedPath)) return;
+  assertNoLinks(installedPath);
+  const marker = readMarker(installedPath);
+  const version = options.version ?? packageVersion();
+  if (marker?.name !== skillName || (marker.version && !isNewerVersion(version, marker.version)))
+    return;
+  return installSkill({
+    ...options,
+    version,
+    targetRoot: path.dirname(installedPath),
+    force: true,
+  });
+}
+
+export function syncInstalledSkillRouting(
+  installedSkillDir: string,
+  workflowCount: number,
+): boolean {
+  const targetDir = path.resolve(installedSkillDir);
+  if (!fs.existsSync(targetDir)) return false;
+  assertNoLinks(targetDir);
+  const marker = readMarker(targetDir);
+  if (!marker || marker.name !== skillName) return false;
+  const skillFile = path.join(targetDir, 'SKILL.md');
+  if (!fs.existsSync(skillFile)) return false;
+  assertNoLinks(skillFile);
+
+  const current = fs.readFileSync(skillFile, 'utf8');
+  const frontmatterMatch = current.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+  if (!frontmatterMatch) return false;
+
+  const updatedFrontmatter = frontmatterMatch[2].replace(
+    /^description:[ \t]*"(.*?) Learned workflows ready: .*"$/m,
+    (_line, base: string) => {
+      const description =
+        typeof marker.baseDescription === 'string' && marker.baseDescription.trim()
+          ? JSON.stringify(marker.baseDescription)
+          : `"${base}"`;
+      return `description: ${description}`;
+    },
+  );
+
+  let updated = `${frontmatterMatch[1]}${updatedFrontmatter}${frontmatterMatch[3]}${current.slice(
+    frontmatterMatch[0].length,
+  )}`;
+
+  const starts = [...updated.matchAll(new RegExp(learnedStartMarker, 'g'))];
+  const ends = [...updated.matchAll(new RegExp(learnedEndMarker, 'g'))];
+  if (
+    starts.length + ends.length > 0 &&
+    (starts.length !== 1 ||
+      ends.length !== 1 ||
+      starts[0].index === undefined ||
+      ends[0].index === undefined ||
+      starts[0].index > ends[0].index)
+  ) {
+    const error = new Error(
+      `Malformed BrowserPaw Learned Workflows markers in ${skillFile}. Keep at most one start marker followed by one end marker, then run setup again.`,
+    ) as NodeJS.ErrnoException;
+    error.code = 'ERR_BROWSERPAW_SKILL_MARKERS';
+    throw error;
+  }
+  const blockPattern = new RegExp(
+    `\\r?\\n?${learnedStartMarker}[\\s\\S]*?${learnedEndMarker}`,
+    'm',
+  );
+  const newline = frontmatterMatch[1].endsWith('\r\n') ? '\r\n' : '\n';
+  const section =
+    workflowCount > 0
+      ? [
+          learnedStartMarker,
+          `Run \`browserpaw recipe find <query> --url <url>\` to discover learned workflows (${workflowCount} indexed).`,
+          learnedEndMarker,
+        ].join(newline)
+      : '';
+  if (blockPattern.test(updated)) {
+    updated = updated.replace(blockPattern, section ? `${newline}${section}` : '');
+  } else if (section) {
+    updated = `${updated.trimEnd()}${newline}${newline}${section}${newline}`;
+  }
+  if (updated === current) return true;
+
+  const temporary = path.join(targetDir, `.SKILL.md.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, updated, { flag: 'wx', mode: 0o600 });
+    renameWithRetrySync(temporary, skillFile);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  return true;
 }

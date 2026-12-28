@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { screenshotTool } from '../entrypoints/background/tools/browser/screenshot';
-import { computerTool } from '../entrypoints/background/tools/browser/computer';
+import { interactIndexTool } from '../entrypoints/background/tools/browser/interact-index';
 import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 import * as agentCursor from '../entrypoints/background/tools/browser/agent-cursor';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
@@ -10,6 +10,7 @@ import {
   clearScreenshotValidity,
   createScreenshotCapture,
   inPageReadScreenshotState,
+  readScreenshotPageState,
   SCREENSHOT_CAPTURE_VALIDATION_BOUNDARY,
   validateScreenshotCapture,
   type ScreenshotPageState,
@@ -76,7 +77,9 @@ describe('Screenshot capture validity', () => {
     devicePixelRatio: 2,
   };
 
-  let currentState = { ...baseState };
+  let currentState: typeof baseState & Pick<ScreenshotPageState, 'scrollContainers'> = {
+    ...baseState,
+  };
   let probeQueue: Array<typeof baseState> = [];
   let dispatchedEvents: Array<{ method: string; params: any }> = [];
   let baseSendCommand: any;
@@ -138,6 +141,9 @@ describe('Screenshot capture validity', () => {
                 dpr: state.devicePixelRatio,
                 scrollX: state.scrollX,
                 scrollY: state.scrollY,
+                ...('scrollContainers' in state
+                  ? { scrollContainers: state.scrollContainers }
+                  : {}),
               },
             },
           ];
@@ -217,7 +223,7 @@ describe('Screenshot capture validity', () => {
     });
     vi.spyOn(screenshotTool as any, 'injectContentScript').mockResolvedValue(undefined);
     vi.spyOn(screenshotTool as any, 'sendMessageToTab').mockResolvedValue({ success: true });
-    vi.spyOn(computerTool as any, 'resolveAffinityTab').mockResolvedValue({
+    vi.spyOn(interactIndexTool as any, 'resolveAffinityTab').mockResolvedValue({
       id: tabId,
       windowId: 1,
       active: true,
@@ -235,6 +241,66 @@ describe('Screenshot capture validity', () => {
     probeQueue = [{ ...baseState }, { ...baseState }];
     return screenshotTool.execute({ tabId, format: 'png' });
   }
+
+  it.each([false, true])(
+    'checks full-page stability after restoration (layout drift: %s)',
+    async (drift) => {
+      const container = {
+        key: 'feed',
+        scrollTop: 8,
+        scrollLeft: 0,
+        rect: { x: 10, y: 20, width: 400, height: 200 },
+      };
+      currentState.scrollContainers = [container];
+      vi.spyOn(screenshotTool as any, 'injectScreenshotHelper').mockResolvedValue(undefined);
+      vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockImplementation(
+        async (_id, message: any) => {
+          if (message.action === 'getPageDetails') {
+            return {
+              totalWidth: 1000,
+              totalHeight: 2000,
+              viewportWidth: 1000,
+              viewportHeight: 800,
+              devicePixelRatio: 2,
+              currentScrollX: 12,
+              currentScrollY: 34,
+            };
+          }
+          if (message.action === 'resetPageAfterCapture') {
+            currentState.scrollY = baseState.scrollY;
+            currentState.scrollContainers = [
+              { ...container, rect: { ...container.rect, y: drift ? 80 : 20 } },
+            ];
+          }
+          return { success: true };
+        },
+      );
+      vi.spyOn(screenshotTool, '_captureFullPage').mockImplementation(async () => {
+        currentState.scrollY = 900;
+        currentState.scrollContainers = [{ ...container, rect: { ...container.rect, y: -846 } }];
+        return {
+          dataUrl: VALID_PNG,
+          widthCss: 1000,
+          heightCss: 2000,
+          originalCaptureWidth: 1000,
+          originalCaptureHeight: 2000,
+          coverage: {
+            capturedWidth: 1000,
+            capturedHeight: 2000,
+            totalWidth: 1000,
+            totalHeight: 2000,
+            truncated: false,
+            truncationReasons: [],
+          },
+        };
+      });
+
+      const result = await screenshotTool.execute({ tabId, fullPage: true, format: 'png' });
+      expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(2);
+      expect(result.isError).toBe(drift);
+      if (drift) expect(result.content[0].text).toMatch(/scroll container.*moved or resized/i);
+    },
+  );
 
   it('keeps viewport helper fallback free of scrollbar preparation mutations', async () => {
     vi.mocked(cdpSessionManager.sendCommand).mockImplementation(async (id, method, params) => {
@@ -297,6 +363,7 @@ describe('Screenshot capture validity', () => {
   it.each([
     ['document', { documentId: 'doc-replaced' }, /document changed/i],
     ['viewport', { viewportWidth: 1024 }, /viewport changed/i],
+    ['DPR', { devicePixelRatio: 3 }, /device pixel ratio changed/i],
     ['scroll position', { scrollY: 35 }, /page scrolled/i],
   ])('fails when the %s changes during capture', async (_label, patch, message) => {
     probeQueue = [{ ...baseState }, { ...baseState, ...patch }];
@@ -308,6 +375,7 @@ describe('Screenshot capture validity', () => {
   });
 
   it('fails when DOM changes during capture on the same document and viewport', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(cdpSessionManager.sendCommand).mockImplementation(
       async (tabId: number, method: string, params: any) => {
         if (method === 'Page.captureScreenshot') {
@@ -322,6 +390,67 @@ describe('Screenshot capture validity', () => {
 
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toMatch(/DOM changed during screenshot capture/i);
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(
+      vi
+        .mocked(cdpSessionManager.sendCommand)
+        .mock.calls.filter(([, method]) => method === 'Page.captureScreenshot'),
+    ).toHaveLength(3);
+  });
+
+  it('recaptures transient DOM changes and binds coordinates to the successful capture', async () => {
+    let captures = 0;
+    vi.mocked(cdpSessionManager.sendCommand).mockImplementation(async (id, method, params) => {
+      if (method === 'Page.captureScreenshot' && ++captures === 1) {
+        document.body.innerHTML = '<button id="replacement">Replacement</button>';
+        await Promise.resolve();
+      }
+      return baseSendCommand(id, method, params);
+    });
+    const result = await captureScreenshot();
+    expect(result.isError).toBeFalsy();
+    const payload = JSON.parse(result.content[0].text as string);
+    expect(payload.coordinateValidation.supported).toBe(true);
+    const state = await readScreenshotPageState(tabId);
+    expect(
+      validateScreenshotCapture(
+        payload.captureId,
+        tabId,
+        state,
+        screenshotContextManager.getContext(tabId)?.timestamp,
+        state.domRevision,
+      ).valid,
+    ).toBe(true);
+    expect(
+      vi
+        .mocked(cdpSessionManager.sendCommand)
+        .mock.calls.filter(([, method]) => method === 'Page.captureScreenshot'),
+    ).toHaveLength(2);
+  });
+
+  it('does not follow a replacement document between DOM retries', async () => {
+    const execute = vi.mocked(chrome.scripting.executeScript).getMockImplementation()!;
+    let probes = 0;
+    vi.mocked(chrome.scripting.executeScript).mockImplementation(async (options: any) => {
+      const results: any = await execute(options);
+      if (++probes >= 3) results[0].result.documentId = 'replacement-document';
+      return results;
+    });
+    vi.mocked(cdpSessionManager.sendCommand).mockImplementation(async (id, method, params) => {
+      if (method === 'Page.captureScreenshot') {
+        document.body.append(document.createElement('button'));
+        await Promise.resolve();
+      }
+      return baseSendCommand(id, method, params);
+    });
+    const result = await captureScreenshot();
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/document changed/i);
+    expect(
+      vi
+        .mocked(cdpSessionManager.sendCommand)
+        .mock.calls.filter(([, method]) => method === 'Page.captureScreenshot'),
+    ).toHaveLength(1);
   });
 
   it('validates captureId before click dispatch and marks only validated coordinates', async () => {
@@ -330,13 +459,15 @@ describe('Screenshot capture validity', () => {
     const { captureId } = capturePayload;
     dispatchedEvents = [];
 
-    const result = await computerTool.execute({
-      action: 'left_click',
+    const result = await interactIndexTool.execute({
+      action: 'click',
       captureId,
-      coordinates: { x: 100, y: 100 },
+      coordinateSpace: 'screenshot',
+      coordinate: { x: 100, y: 100 },
       tabId,
       autoSnap: false,
-      dwellMs: 0,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(false);
@@ -364,13 +495,15 @@ describe('Screenshot capture validity', () => {
     for (const state of invalidStates) {
       currentState = state;
       dispatchedEvents = [];
-      const result = await computerTool.execute({
-        action: 'left_click',
+      const result = await interactIndexTool.execute({
+        action: 'click',
         captureId,
         coordinateSpace: 'screenshot',
-        coordinates: { x: 100, y: 100 },
+        coordinate: { x: 100, y: 100 },
         tabId,
         autoSnap: false,
+        includeDelta: false,
+        skipLock: true,
       } as any);
 
       expect(result.isError).toBe(true);
@@ -384,13 +517,16 @@ describe('Screenshot capture validity', () => {
     currentState = { ...baseState, scrollY: 99 };
     dispatchedEvents = [];
 
-    const result = await computerTool.execute({
-      action: 'left_click_drag',
+    const result = await interactIndexTool.execute({
+      action: 'drag',
+      coordinateSpace: 'screenshot',
       captureId,
-      startCoordinates: { x: 100, y: 100 },
-      coordinates: { x: 200, y: 200 },
+      coordinate: { x: 100, y: 100 },
+      end: { coordinate: { x: 200, y: 200 } },
       tabId,
       autoSnap: false,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(true);
@@ -402,12 +538,14 @@ describe('Screenshot capture validity', () => {
     currentState = { ...baseState, scrollY: 99 };
     dispatchedEvents = [];
 
-    const result = await computerTool.execute({
-      action: 'left_click',
+    const result = await interactIndexTool.execute({
+      action: 'click',
       coordinateSpace: 'screenshot',
-      coordinates: { x: 100, y: 100 },
+      coordinate: { x: 100, y: 100 },
       tabId,
       autoSnap: false,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(true);
@@ -424,12 +562,15 @@ describe('Screenshot capture validity', () => {
     currentState = { ...baseState };
     dispatchedEvents = [];
 
-    const result = await computerTool.execute({
-      action: 'left_click',
+    const result = await interactIndexTool.execute({
+      action: 'click',
       captureId: firstId,
-      coordinates: { x: 100, y: 100 },
+      coordinateSpace: 'screenshot',
+      coordinate: { x: 100, y: 100 },
       tabId,
       autoSnap: false,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(true);
@@ -443,12 +584,15 @@ describe('Screenshot capture validity', () => {
     await Promise.resolve();
     dispatchedEvents = [];
 
-    const result = await computerTool.execute({
-      action: 'left_click',
+    const result = await interactIndexTool.execute({
+      action: 'click',
       captureId,
-      coordinates: { x: 100, y: 100 },
+      coordinateSpace: 'screenshot',
+      coordinate: { x: 100, y: 100 },
       tabId,
       autoSnap: false,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(true);
@@ -496,12 +640,15 @@ describe('Screenshot capture validity', () => {
       reason: expect.stringMatching(/cropped screenshots/i),
     });
     dispatchedEvents = [];
-    const result = await computerTool.execute({
-      action: 'left_click',
+    const result = await interactIndexTool.execute({
+      action: 'click',
       captureId: payload.captureId,
-      coordinates: { x: 50, y: 50 },
+      coordinateSpace: 'screenshot',
+      coordinate: { x: 50, y: 50 },
       tabId,
       autoSnap: false,
+      includeDelta: false,
+      skipLock: true,
     } as any);
 
     expect(result.isError).toBe(true);

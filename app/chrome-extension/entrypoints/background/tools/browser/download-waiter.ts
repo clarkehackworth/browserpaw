@@ -3,6 +3,7 @@ import type { ToolResult } from '@/common/tool-handler';
 import { downloadsWatchdog } from '../../watchdogs';
 
 export interface WaitForDownloadOptions {
+  id?: number;
   filenameContains?: string;
   waitForComplete?: boolean;
   timeoutMs?: number;
@@ -60,6 +61,7 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
 
     const matches = (item: chrome.downloads.DownloadItem) => {
       if (!item) return false;
+      if (opts.id !== undefined && opts.id !== item.id) return false;
       if (!filenameContains) return true;
       const name = (item.filename || '').split(/[/\\]/).pop() || '';
       return name.includes(filenameContains) || (item.url || '').includes(filenameContains);
@@ -71,8 +73,8 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
       cleanup();
 
       try {
-        const [found] = await chrome.downloads.search({ id: item.id });
-        const out = found || item;
+        const recent = await chrome.downloads.search({ id: item.id });
+        const out = recent.find((candidate) => candidate.id === item.id) ?? item;
         resolve({
           id: out.id,
           filename: out.filename,
@@ -106,6 +108,7 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
     const onChanged = (delta: chrome.downloads.DownloadDelta) => {
       try {
         if (isSettled || !delta || typeof delta.id !== 'number') return;
+        if (opts.id !== undefined && opts.id !== delta.id) return;
         chrome.downloads
           .search({ id: delta.id })
           .then((arr) => {
@@ -132,11 +135,11 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
 
     chrome.downloads.onCreated.addListener(onCreated);
     chrome.downloads.onChanged.addListener(onChanged);
+    timer = setTimeout(() => onError(new Error('Download wait timed out')), timeoutMs);
     if (opts.signal) {
       opts.signal.addEventListener('abort', onAbort);
       if (opts.signal.aborted) onAbort();
     }
-    timer = setTimeout(() => onError(new Error('Download wait timed out')), timeoutMs);
 
     // Initial check: search for already-running (in_progress) or recently completed matching downloads
     // Lookback window: 30s when filename specified, 5s when unspecified to prevent capturing stale downloads
@@ -144,11 +147,12 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
     const searchStartTime = callTime - lookbackMs;
 
     chrome.downloads
-      .search({ orderBy: ['-startTime'], limit: 30 })
+      .search(opts.id === undefined ? { orderBy: ['-startTime'], limit: 30 } : { id: opts.id })
       .then((arr) => {
         if (isSettled) return;
         const matching = (arr || []).filter((d) => {
           if (!matches(d)) return false;
+          if (opts.id !== undefined) return true;
           const itemStartTime = d.startTime ? new Date(d.startTime).getTime() : 0;
           const itemEndTime = (d as any).endTime ? new Date((d as any).endTime).getTime() : 0;
           const latestActivityTime = Math.max(itemStartTime, itemEndTime);
@@ -676,30 +680,4 @@ function observeScopedDownload(
         fail(message, undefined, 'trigger-unknown');
       });
   });
-}
-
-/**
- * Polls chrome.downloads.search to resolve the full disk filepath of a download item.
- * Avoids returning a temporary or relative filename before Chrome has determined the target path.
- */
-export async function resolveDownloadedFilePath(
-  downloadId: number,
-  fallbackFilename: string,
-  maxWaitMs = 1500,
-): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    try {
-      const [item] = await chrome.downloads.search({ id: downloadId });
-      if (item?.filename && item.filename.length > 0) {
-        return item.filename;
-      }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  try {
-    const [item] = await chrome.downloads.search({ id: downloadId });
-    if (item?.filename) return item.filename;
-  } catch {}
-  return fallbackFilename;
 }

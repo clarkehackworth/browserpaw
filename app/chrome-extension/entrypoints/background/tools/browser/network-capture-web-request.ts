@@ -1,8 +1,10 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { LIMITS, NETWORK_FILTERS } from '@/common/constants';
+import { LIMITS } from '@/common/constants';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import { assertAgentSiteUrl, readAgentControl } from '@/common/agent-policy';
+import { matchesExcludedNetworkUrl, matchesRequestUrlPattern } from './network-url-matcher';
 
 // Static resource file extensions
 const STATIC_RESOURCE_EXTENSIONS = [
@@ -43,8 +45,8 @@ const STATIC_RESOURCE_EXTENSIONS = [
   '.pptx', // Documents
 ];
 
-// Ad and analytics domain list
-const AD_ANALYTICS_DOMAINS = NETWORK_FILTERS.EXCLUDED_DOMAINS;
+const TERMINAL_RESULT_TTL_MS = 5 * 60 * 1000;
+const MAX_TERMINAL_RESULTS = 10;
 
 interface NetworkCaptureStartToolParams {
   url?: string; // URL to navigate to or focus. If not provided, uses active tab.
@@ -52,6 +54,7 @@ interface NetworkCaptureStartToolParams {
   maxCaptureTime?: number; // Maximum capture time (milliseconds)
   inactivityTimeout?: number; // Inactivity timeout (milliseconds)
   includeStatic?: boolean; // Whether to include static resources
+  requestUrlPattern?: string;
 }
 
 interface NetworkRequestInfo {
@@ -85,7 +88,11 @@ interface CaptureInfo {
   maxCaptureTime: number;
   inactivityTimeout: number;
   includeStatic: boolean;
+  requestUrlPattern?: string;
   limitReached?: boolean; // Whether request count limit is reached
+  capturedCount: number;
+  filteredOutCount: number;
+  limitDroppedCount: number;
 }
 
 // One listener set per captured tab. webRequest listeners are not tab-scoped by themselves, so
@@ -105,12 +112,49 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
   name = 'chrome_network_capture_start';
   public static instance: NetworkCaptureStartTool | null = null;
   public captureData: Map<number, CaptureInfo> = new Map(); // tabId -> capture data
+  public terminalResults = new Map<number, { result: any; expiresAt: number }>();
   private captureTimers: Map<number, NodeJS.Timeout> = new Map(); // tabId -> max capture timer
   private inactivityTimers: Map<number, NodeJS.Timeout> = new Map(); // tabId -> inactivity timer
   private lastActivityTime: Map<number, number> = new Map(); // tabId -> timestamp of last activity
-  private requestCounters: Map<number, number> = new Map(); // tabId -> count of captured requests
+  public requestCounters: Map<number, number> = new Map(); // tabId -> count of captured requests
   public static MAX_REQUESTS_PER_CAPTURE = LIMITS.MAX_NETWORK_REQUESTS; // Maximum capture request count
   private listeners: Map<number, TabRequestListeners> = new Map(); // tabId -> request listeners
+
+  private pruneTerminalResults(now = Date.now()): void {
+    for (const [tabId, entry] of this.terminalResults) {
+      if (entry.expiresAt <= now) this.terminalResults.delete(tabId);
+    }
+  }
+
+  private retainTerminalResult(tabId: number, result: any): void {
+    this.pruneTerminalResults();
+    this.terminalResults.set(tabId, {
+      result,
+      expiresAt: Date.now() + TERMINAL_RESULT_TTL_MS,
+    });
+    while (this.terminalResults.size > MAX_TERMINAL_RESULTS) {
+      const oldest = this.terminalResults.keys().next().value;
+      if (oldest === undefined) break;
+      this.terminalResults.delete(oldest);
+    }
+  }
+
+  public hasTerminalResult(tabId: number): boolean {
+    this.pruneTerminalResults();
+    return this.terminalResults.has(tabId);
+  }
+
+  public getTerminalResult(tabId: number) {
+    return this.hasTerminalResult(tabId) ? this.terminalResults.get(tabId)?.result : undefined;
+  }
+
+  public takeTerminalResult(tabId: number): any | undefined {
+    this.pruneTerminalResults();
+    const entry = this.terminalResults.get(tabId);
+    if (!entry) return undefined;
+    this.terminalResults.delete(tabId);
+    return entry.result;
+  }
 
   // Static resource MIME types list (for filtering)
   private static STATIC_MIME_TYPES_TO_FILTER = [
@@ -166,6 +210,39 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       console.log(`NetworkCaptureV2: Tab ${tabId} was closed, cleaning up resources.`);
       this.cleanupCapture(tabId);
     }
+    this.terminalResults.delete(tabId);
+  }
+
+  /**
+   * Auto-capture extends the opener's capture to a newly created child tab.
+   * Respect the current BrowserPaw site policy so a blocked popup is never
+   * attached to the webRequest listeners. Empty/about:blank creation URLs are
+   * allowed to proceed because there is nothing to classify yet.
+   */
+  private async isChildTabAllowedBySitePolicy(tab: chrome.tabs.Tab): Promise<boolean> {
+    let sitePolicy;
+    try {
+      sitePolicy = (await readAgentControl()).sitePolicy;
+    } catch {
+      console.warn(
+        `NetworkCaptureV2: Site policy could not be verified; skipping auto-capture for tab ${tab.id}.`,
+      );
+      return false;
+    }
+    if (!sitePolicy) return true;
+
+    const urls = [tab.pendingUrl, tab.url].filter(
+      (url): url is string => typeof url === 'string' && url.length > 0 && url !== 'about:blank',
+    );
+    try {
+      for (const url of urls) assertAgentSiteUrl(sitePolicy, url);
+      return true;
+    } catch {
+      console.log(
+        `NetworkCaptureV2: Tab ${tab.id} is blocked by the BrowserPaw site policy; skipping auto-capture.`,
+      );
+      return false;
+    }
   }
 
   /**
@@ -199,11 +276,20 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       // Wait a short time to ensure the tab is ready
       await new Promise((resolve) => setTimeout(resolve, 500));
 
+      // The opener may have stopped or been removed during the wait. Re-read its
+      // capture info so we never start an orphan child capture that outlives it.
+      const latestOpenerInfo = this.captureData.get(openerTabId);
+      if (!latestOpenerInfo) return;
+
+      const childTab = await chrome.tabs.get(newTabId).catch(() => tab);
+      if (!(await this.isChildTabAllowedBySitePolicy(childTab ?? tab))) return;
+
       // Start capturing requests for the new tab
       await this.startCaptureForTab(newTabId, {
-        maxCaptureTime: openerCaptureInfo.maxCaptureTime,
-        inactivityTimeout: openerCaptureInfo.inactivityTimeout,
-        includeStatic: openerCaptureInfo.includeStatic,
+        maxCaptureTime: latestOpenerInfo.maxCaptureTime,
+        inactivityTimeout: latestOpenerInfo.inactivityTimeout,
+        includeStatic: latestOpenerInfo.includeStatic,
+        requestUrlPattern: latestOpenerInfo.requestUrlPattern,
       });
 
       console.log(`NetworkCaptureV2: Successfully extended capture to new tab ${newTabId}`);
@@ -216,12 +302,16 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
    * Determine whether a request should be filtered (based on URL)
    * Uses full URL substring match to support patterns like 'facebook.com/tr'
    */
-  private shouldFilterRequest(url: string, includeStatic: boolean): boolean {
-    const normalizedUrl = String(url || '').toLowerCase();
-    if (!normalizedUrl) return false;
+  private shouldFilterRequest(
+    url: string,
+    includeStatic: boolean,
+    skipAdAnalyticsExclusion = false,
+  ): boolean {
+    if (!String(url || '').trim()) return false;
 
-    // Check if it's an ad or analytics domain (full URL substring match)
-    if (AD_ANALYTICS_DOMAINS.some((pattern) => normalizedUrl.includes(pattern))) {
+    // An explicit positive URL filter is the user's intent and takes
+    // precedence over the default ad/analytics denylist.
+    if (!skipAdAnalyticsExclusion && matchesExcludedNetworkUrl(url)) {
       return true;
     }
 
@@ -330,7 +420,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
     if (!captureInfo) return;
 
     console.log(`NetworkCaptureV2: Stopping capture due to inactivity for tab ${tabId}`);
-    await this.stopCapture(tabId);
+    await this.stopCapture(tabId, 'inactivity_timeout');
   }
 
   /**
@@ -375,7 +465,16 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       const captureInfo = this.captureData.get(details.tabId);
       if (!captureInfo) return;
 
-      if (this.shouldFilterRequest(details.url, captureInfo.includeStatic)) {
+      const hasPositiveFilter = Boolean(captureInfo.requestUrlPattern?.trim());
+      if (
+        hasPositiveFilter &&
+        !matchesRequestUrlPattern(details.url, captureInfo.requestUrlPattern)
+      ) {
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
+        return;
+      }
+      if (this.shouldFilterRequest(details.url, captureInfo.includeStatic, hasPositiveFilter)) {
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
         return;
       }
 
@@ -385,6 +484,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
           `NetworkCaptureV2: Request limit (${NetworkCaptureStartTool.MAX_REQUESTS_PER_CAPTURE}) reached for tab ${details.tabId}, ignoring new request: ${details.url}`,
         );
         captureInfo.limitReached = true;
+        captureInfo.limitDroppedCount = (captureInfo.limitDroppedCount ?? 0) + 1;
         return;
       }
 
@@ -406,6 +506,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
             captureInfo.requests[details.requestId].requestBody = requestBody;
           }
         }
+        captureInfo.capturedCount = (captureInfo.capturedCount ?? 0) + 1;
 
         console.log(
           `NetworkCaptureV2: Captured request ${currentCount + 1}/${NetworkCaptureStartTool.MAX_REQUESTS_PER_CAPTURE} for tab ${details.tabId}: ${details.method} ${details.url}`,
@@ -447,6 +548,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         this.shouldFilterByMimeType(requestInfo.mimeType, captureInfo.includeStatic)
       ) {
         delete captureInfo.requests[details.requestId];
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
 
         const currentCount = this.requestCounters.get(details.tabId) || 0;
         if (currentCount > 0) {
@@ -558,9 +660,10 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       maxCaptureTime: number;
       inactivityTimeout: number;
       includeStatic: boolean;
+      requestUrlPattern?: string;
     },
   ): Promise<void> {
-    const { maxCaptureTime, inactivityTimeout, includeStatic } = options;
+    const { maxCaptureTime, inactivityTimeout, includeStatic, requestUrlPattern } = options;
 
     // If already capturing, stop first
     if (this.captureData.has(tabId)) {
@@ -573,6 +676,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
     try {
       // Get tab information
       const tab = await chrome.tabs.get(tabId);
+      this.terminalResults.delete(tabId);
 
       // Initialize capture data
       this.captureData.set(tabId, {
@@ -584,7 +688,11 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         maxCaptureTime,
         inactivityTimeout,
         includeStatic,
+        requestUrlPattern,
         limitReached: false,
+        capturedCount: 0,
+        filteredOutCount: 0,
+        limitDroppedCount: 0,
       });
 
       // Initialize request counter
@@ -608,7 +716,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
             console.log(
               `NetworkCaptureV2: Max capture time (${maxCaptureTime}ms) reached for tab ${tabId}.`,
             );
-            await this.stopCapture(tabId);
+            await this.stopCapture(tabId, 'max_capture_time');
           }, maxCaptureTime),
         );
       }
@@ -630,6 +738,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
    */
   public async stopCapture(
     tabId: number,
+    autoStopReason?: 'max_capture_time' | 'inactivity_timeout',
   ): Promise<{ success: boolean; message?: string; data?: any }> {
     const captureInfo = this.captureData.get(tabId);
     if (!captureInfo) {
@@ -691,11 +800,17 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         commonResponseHeaders,
         requests: processedRequests,
         requestCount: processedRequests.length,
+        capturedCount: processedRequests.length,
+        filteredOutCount: captureInfo.filteredOutCount ?? 0,
+        limitDroppedCount: captureInfo.limitDroppedCount ?? 0,
         totalRequestsReceived: this.requestCounters.get(tabId) || 0,
         requestLimitReached: captureInfo.limitReached || false,
         tabUrl: captureInfo.tabUrl,
         tabTitle: captureInfo.tabTitle,
+        ...(autoStopReason ? { autoStopped: true, stoppedReason: autoStopReason } : {}),
       };
+
+      this.retainTerminalResult(tabId, resultData);
 
       // Clean up resources
       this.cleanupCapture(tabId);
@@ -783,6 +898,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       maxCaptureTime = 3 * 60 * 1000, // Default 3 minutes
       inactivityTimeout = 60 * 1000, // Default 1 minute of inactivity before auto-stop
       includeStatic = false, // Default: don't include static resources
+      requestUrlPattern,
     } = args;
 
     console.log(`NetworkCaptureStartTool: Executing with args:`, args);
@@ -841,6 +957,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
           maxCaptureTime,
           inactivityTimeout,
           includeStatic,
+          requestUrlPattern,
         });
       } catch (error: any) {
         return createErrorResponse(
@@ -860,6 +977,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
               maxCaptureTime,
               inactivityTimeout,
               includeStatic,
+              requestUrlPattern,
               maxRequests: NetworkCaptureStartTool.MAX_REQUESTS_PER_CAPTURE,
             }),
           },
@@ -890,7 +1008,7 @@ class NetworkCaptureStopTool extends BaseBrowserToolExecutor {
     NetworkCaptureStopTool.instance = this;
   }
 
-  async execute(args?: { tabId?: number }): Promise<ToolResult> {
+  async execute(args?: { tabId?: number; keepResult?: boolean }): Promise<ToolResult> {
     console.log(`NetworkCaptureStopTool: Executing`);
 
     try {
@@ -906,14 +1024,15 @@ class NetworkCaptureStopTool extends BaseBrowserToolExecutor {
         `NetworkCaptureStopTool: Found ${ongoingCaptures.length} ongoing captures: ${ongoingCaptures.join(', ')}`,
       );
 
-      if (ongoingCaptures.length === 0) {
-        return createErrorResponse('No active network captures found in any tab.');
-      }
-
       let primaryTabId: number;
 
       if (typeof args?.tabId === 'number') {
         if (!startTool.captureData.has(args.tabId)) {
+          const retained = args.keepResult
+            ? startTool.hasTerminalResult(args.tabId) &&
+              startTool.terminalResults.get(args.tabId)?.result
+            : startTool.takeTerminalResult(args.tabId);
+          if (retained) return this.makeStopResponse(startTool, args.tabId, retained);
           return createErrorResponse(`No active network captures found on tab ${args.tabId}.`);
         }
         primaryTabId = args.tabId;
@@ -922,10 +1041,28 @@ class NetworkCaptureStopTool extends BaseBrowserToolExecutor {
         const activeTabId = activeTabs[0]?.id;
         if (activeTabId && startTool.captureData.has(activeTabId)) {
           primaryTabId = activeTabId;
+        } else if (activeTabId && startTool.hasTerminalResult(activeTabId)) {
+          return this.makeStopResponse(
+            startTool,
+            activeTabId,
+            startTool.takeTerminalResult(activeTabId)!,
+          );
         } else if (ongoingCaptures.length === 1) {
           primaryTabId = ongoingCaptures[0];
-        } else {
+        } else if (ongoingCaptures.length > 1) {
           primaryTabId = ongoingCaptures[0];
+        } else {
+          const retainedTabId = Array.from(startTool.terminalResults.keys())
+            .reverse()
+            .find((tabId) => startTool.hasTerminalResult(tabId));
+          if (retainedTabId === undefined) {
+            return createErrorResponse('No active network captures found in any tab.');
+          }
+          return this.makeStopResponse(
+            startTool,
+            retainedTabId,
+            startTool.takeTerminalResult(retainedTabId)!,
+          );
         }
       }
 
@@ -937,38 +1074,48 @@ class NetworkCaptureStopTool extends BaseBrowserToolExecutor {
         );
       }
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              success: true,
-              message: `Capture complete. ${stopResult.data?.requestCount || 0} requests captured.`,
-              tabId: primaryTabId,
-              tabUrl: stopResult.data?.tabUrl || 'N/A',
-              tabTitle: stopResult.data?.tabTitle || 'Unknown Tab',
-              requestCount: stopResult.data?.requestCount || 0,
-              commonRequestHeaders: stopResult.data?.commonRequestHeaders || {},
-              commonResponseHeaders: stopResult.data?.commonResponseHeaders || {},
-              requests: stopResult.data?.requests || [],
-              captureStartTime: stopResult.data?.captureStartTime,
-              captureEndTime: stopResult.data?.captureEndTime,
-              totalDurationMs: stopResult.data?.totalDurationMs,
-              settingsUsed: stopResult.data?.settingsUsed || {},
-              totalRequestsReceived: stopResult.data?.totalRequestsReceived || 0,
-              requestLimitReached: stopResult.data?.requestLimitReached || false,
-              remainingCaptures: Array.from(startTool.captureData.keys()),
-            }),
-          },
-        ],
-        isError: false,
-      };
+      return this.makeStopResponse(startTool, primaryTabId, stopResult.data);
     } catch (error: any) {
       console.error('NetworkCaptureStopTool: Critical error:', error);
       return createErrorResponse(
         `Error in NetworkCaptureStopTool: ${error.message || String(error)}`,
       );
     }
+  }
+
+  private makeStopResponse(
+    startTool: NetworkCaptureStartTool,
+    tabId: number,
+    data: any,
+  ): ToolResult {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            message: `Capture complete. ${data?.requestCount || 0} requests captured.`,
+            tabId,
+            tabUrl: data?.tabUrl || 'N/A',
+            tabTitle: data?.tabTitle || 'Unknown Tab',
+            requestCount: data?.requestCount || 0,
+            commonRequestHeaders: data?.commonRequestHeaders || {},
+            commonResponseHeaders: data?.commonResponseHeaders || {},
+            requests: data?.requests || [],
+            captureStartTime: data?.captureStartTime,
+            captureEndTime: data?.captureEndTime,
+            totalDurationMs: data?.totalDurationMs,
+            settingsUsed: data?.settingsUsed || {},
+            totalRequestsReceived: data?.totalRequestsReceived || 0,
+            requestLimitReached: data?.requestLimitReached || false,
+            autoStopped: data?.autoStopped === true,
+            stoppedReason: data?.stoppedReason,
+            remainingCaptures: Array.from(startTool.captureData.keys()),
+          }),
+        },
+      ],
+      isError: false,
+    };
   }
 }
 
