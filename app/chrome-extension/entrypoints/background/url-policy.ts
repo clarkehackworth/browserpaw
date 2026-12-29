@@ -148,7 +148,7 @@ const ID_BOOTSTRAP = 1,
   ID_BRIDGE = 2,
   ID_DENY = 3;
 // Priorities: higher wins; at equal priority allow beats block, so tiers never share a priority.
-const PRI = { bridge: 200, bootstrap: 100, block: 50, allow: 40, deny: 1 };
+const PRI = { bridge: 200, bootstrap: 100, authHeader: 60, block: 50, allow: 40, deny: 1 };
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const labels = new Map<number, string>(); // DNR rule id → label for the log
@@ -499,10 +499,59 @@ function registerListeners() {
   });
 }
 
+// ---------- bearer logins (MControlProgram's login plugin) ----------
+
+const ID_AUTH = 1_000_000;
+
+/**
+ * Send `value` as the Authorization header to exactly these hosts (`*.` = any subdomain), or stop with `value: null`.
+ * Session rules: they end with the browser, and the token is never written to disk. A header rule outranks the policy's
+ * allow rules, which would otherwise cancel it; block rules still win, since Chrome decides blocking first.
+ */
+export async function setAuthHeader(p: { hosts?: unknown; https?: unknown; value?: unknown }) {
+  const hosts = Array.isArray(p?.hosts) ? p.hosts : [];
+  if (!hosts.length || hosts.some((h) => typeof h !== 'string' || !/^(\*\.)?[a-z0-9.-]+$/i.test(h)))
+    throw new Error('invalid hosts');
+  const { value } = p;
+  if (value !== null && (typeof value !== 'string' || !/^[\x20-\x7e]+$/.test(value)))
+    throw new Error('invalid header value');
+  const filters = (hosts as string[]).map((h) => {
+    const name = h.toLowerCase().replace(/^\*\./, '').replace(/\./g, '\\.');
+    return `^${p.https === false ? 'https?' : 'https'}://${h.startsWith('*.') ? '[a-z0-9.-]+\\.' : ''}${name}(:[0-9]+)?/`;
+  });
+  const rules = await chrome.declarativeNetRequest.getSessionRules();
+  const next = Math.max(ID_AUTH, ...rules.map((r) => r.id)) + 1;
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: rules
+      .filter((r) => r.id > ID_AUTH && filters.includes(r.condition.regexFilter ?? ''))
+      .map((r) => r.id),
+    addRules:
+      value === null
+        ? []
+        : filters.map((regexFilter, i) => ({
+            id: next + i,
+            priority: PRI.authHeader,
+            action: {
+              type: 'modifyHeaders' as chrome.declarativeNetRequest.RuleActionType,
+              requestHeaders: [
+                {
+                  header: 'authorization',
+                  operation: 'set' as chrome.declarativeNetRequest.HeaderOperation,
+                  value: value as string,
+                },
+              ],
+            },
+            condition: { regexFilter, resourceTypes: RESOURCE_TYPES },
+          })),
+  });
+  return { hosts: hosts.length };
+}
+
 /** Native-messaging entry point (native server routes /url-policy*). */
 export async function handleUrlPolicyMessage(type: string, payload: any) {
   await ready.catch(() => {}); // never race the startup load (it could otherwise reinstall block-all over a fresh push)
   if (type === 'url_policy_set') return setPolicy(payload);
+  if (type === 'url_policy_auth_header') return setAuthHeader(payload);
   if (type === 'url_policy_state') return policyState();
   if (type === 'url_policy_events')
     return takeEvents(

@@ -739,11 +739,16 @@ export class Server {
     const [type, payload] =
       request.method === 'PUT' && url.pathname === '/url-policy'
         ? ['url_policy_set', await readJsonBody(request)]
-        : request.method === 'GET' && url.pathname === '/url-policy/state'
-          ? ['url_policy_state', {}]
-          : request.method === 'GET' && url.pathname === '/url-policy/events'
-            ? ['url_policy_events', { after: query.after, epoch: query.epoch, limit: query.limit }]
-            : [];
+        : request.method === 'PUT' && url.pathname === '/url-policy/auth-header'
+          ? ['url_policy_auth_header', await readJsonBody(request)]
+          : request.method === 'GET' && url.pathname === '/url-policy/state'
+            ? ['url_policy_state', {}]
+            : request.method === 'GET' && url.pathname === '/url-policy/events'
+              ? [
+                  'url_policy_events',
+                  { after: query.after, epoch: query.epoch, limit: query.limit },
+                ]
+              : [];
     if (!type) return send(reply, 404, { code: 'not_found' });
     if (!this.host?.isConnected)
       return send(reply, 503, { status: 'error', error: 'Browser extension is disconnected.' });
