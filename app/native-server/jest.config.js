@@ -18,7 +18,7 @@ module.exports = {
       },
     ],
     // jsdom's parser packages are ES modules only, which Jest cannot require.
-    [`/node_modules/(${ESM_ONLY})/.+\\.js$`]: [
+    [`[/\\\\]node_modules[/\\\\](${ESM_ONLY})[/\\\\].+\\.js$`]: [
       'ts-jest',
       {
         diagnostics: false,
