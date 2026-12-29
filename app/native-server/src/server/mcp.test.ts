@@ -173,6 +173,11 @@ describe('/mcp and /url-policy', () => {
     extension.mockImplementation(async (payload, type) => ({ status: 'success', type, payload }));
     const put = await http('/url-policy', { method: 'PUT', body: JSON.stringify({ rev: 3 }) });
     expect(await put.json()).toMatchObject({ type: 'url_policy_set', payload: { rev: 3 } });
+    const header = await http('/url-policy/auth-header', { method: 'PUT', body: '{"value":null}' });
+    expect(await header.json()).toMatchObject({
+      type: 'url_policy_auth_header',
+      payload: { value: null },
+    });
     const events = await http('/url-policy/events?after=7&epoch=e&limit=5');
     expect(await events.json()).toMatchObject({
       type: 'url_policy_events',

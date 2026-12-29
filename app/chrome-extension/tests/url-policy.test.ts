@@ -11,6 +11,7 @@ const ev = () => {
 
 function fakeChrome() {
   let dyn: any[] = [];
+  let session: any[] = [];
   const store: Record<string, any> = { local: {}, session: {} };
   const area = (k: string) => ({
     get: async (key: string) => ({ [key]: store[k][key] }),
@@ -24,6 +25,10 @@ function fakeChrome() {
       updateDynamicRules: async ({ removeRuleIds, addRules }: any) => {
         dyn = dyn.filter((r) => !removeRuleIds.includes(r.id)).concat(addRules);
       },
+      getSessionRules: async () => session,
+      updateSessionRules: async ({ removeRuleIds, addRules }: any) => {
+        session = session.filter((r) => !removeRuleIds.includes(r.id)).concat(addRules);
+      },
       isRegexSupported: async ({ regex }: any) =>
         /\(\?[=!<]/.test(regex)
           ? { isSupported: false, reason: 'syntaxError' }
@@ -33,6 +38,9 @@ function fakeChrome() {
     webRequest: { onBeforeRequest: ev() },
     webNavigation: { onBeforeNavigate: ev(), onCreatedNavigationTarget: ev() },
     tabs: { onCreated: ev(), onRemoved: ev(), onReplaced: ev(), update: vi.fn(async () => {}) },
+    get session() {
+      return session;
+    },
     get dyn() {
       return dyn;
     },
@@ -56,6 +64,50 @@ const R = (
   kind: 'domain' | 'url' | 'regex',
   value: string,
 ) => ({ id, action, kind, value });
+
+describe('auth header', () => {
+  const set = (hosts: string[], value: string | null, https = true) =>
+    m.handleUrlPolicyMessage('url_policy_auth_header', { hosts, https, value });
+  const sentTo = (url: string) =>
+    c.session
+      .filter((r) => new RegExp(r.condition.regexFilter).test(url))
+      .map((r) => r.action.requestHeaders[0].value);
+
+  it('goes to exactly the named hosts, and never over http for an https login', async () => {
+    await set(['api.x.com', '*.y.com'], 'Bearer t');
+    for (const url of ['https://api.x.com/', 'https://api.x.com:8443/a', 'https://a.b.y.com/'])
+      expect(sentTo(url)).toEqual(['Bearer t']);
+    for (const url of [
+      'http://api.x.com/',
+      'https://x.com/',
+      'https://sub.api.x.com/',
+      'https://apixxxcom/',
+      'https://api.x.com.evil.com/',
+      'https://evil.com/https://api.x.com/',
+      'https://api.x.com@evil.com/',
+      'https://y.com/',
+      'https://evily.com/',
+    ])
+      expect(sentTo(url), url).toEqual([]);
+    await set(['plain.lan'], 'Bearer p', false);
+    expect(sentTo('http://plain.lan/')).toEqual(['Bearer p']);
+  });
+
+  it('is replaced and removed per host, and refuses bad input', async () => {
+    await set(['a.com'], 'Bearer 1');
+    await set(['b.com'], 'Bearer 2');
+    await set(['a.com'], 'Bearer 3');
+    expect([sentTo('https://a.com/'), sentTo('https://b.com/')]).toEqual([
+      ['Bearer 3'],
+      ['Bearer 2'],
+    ]);
+    await set(['a.com'], null);
+    expect([sentTo('https://a.com/'), sentTo('https://b.com/')]).toEqual([[], ['Bearer 2']]);
+    await expect(set([], 'x')).rejects.toThrow('invalid hosts');
+    await expect(set(['a.com/|.*'], 'x')).rejects.toThrow('invalid hosts');
+    await expect(set(['a.com'], 'x\r\nEvil: 1')).rejects.toThrow('invalid header value');
+  });
+});
 
 describe('browserVerdict', () => {
   const rules = [R(1, 'block', 'domain', 'evil.com'), R(2, 'allow', 'domain', 'ok.com')];
