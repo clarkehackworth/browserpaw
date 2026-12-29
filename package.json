@@ -13,7 +13,7 @@
     "url": "https://github.com/GoldenLoaf24h/browserpaw/issues"
   },
   "type": "module",
-  "packageManager": "pnpm@12.6.0",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=22.6.0"
   },

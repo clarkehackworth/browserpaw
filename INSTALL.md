@@ -13,7 +13,7 @@ Complete setup, client plugin, upgrade, and troubleshooting reference for Browse
   - **Google Chrome** — install from the [Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) (Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac`).
   - **Microsoft Edge** — install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) (Extension ID `kicdjjpdheljnbcoepjpaaecjlinobfo`, automatically registered by `browserpaw setup --browser edge` or `--browser all`).
   - **Chromium** — use `browserpaw setup --browser chromium` with the staged unpacked extension below.
-- **Optional:** `pnpm` (`12.6.0`) only if building from source or installing `dsh-browserpaw` via the `dsh` CLI (DeepSeek Harness Desktop manages plugin installs independently).
+- **Optional:** `pnpm` (`12.30.1`) only if building from source or installing `dsh-browserpaw` via the `dsh` CLI (DeepSeek Harness Desktop manages plugin installs independently).
 
 ### Platform Path Reference
 
